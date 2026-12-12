@@ -263,6 +263,10 @@ private final class SettingsTabViewController: NSTabViewController {
     private func addTab<V: View>(title: String, symbol: String, view: V) {
         let hosting = NSHostingController(rootView: view.environment(model))
         hosting.sizingOptions = .preferredContentSize
+        // The tab controller owns the window title. Without these, every SwiftUI update pushes the
+        // hosted view's (empty) title to the window, which flickers to "Untitled" on macOS 26.
+        hosting.title = title
+        hosting.sceneBridgingOptions = []
         let item = NSTabViewItem(viewController: hosting)
         item.label = title
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
