@@ -1,0 +1,61 @@
+name: Parity
+options:
+  bundleIdPrefix: com.bencolson
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  ParityCore:
+    path: Packages/ParityCore
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: "2.10.1"
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa
+    from: "9.37.0"
+
+targets:
+  Parity:
+    type: application
+    platform: macOS
+    sources:
+      - path: Parity
+        excludes: [Info.plist, Parity.entitlements]
+    configFiles:
+      Debug: Config/Parity.xcconfig
+      Release: Config/Parity.xcconfig
+    dependencies:
+      - package: ParityCore
+      - package: Sparkle
+      - package: Sentry
+        product: Sentry
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bencolson.Parity
+        PRODUCT_NAME: Parity
+        CODE_SIGN_ENTITLEMENTS: Parity/Parity.entitlements
+        CODE_SIGN_STYLE: Automatic
+        INFOPLIST_FILE: Parity/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        COMBINE_HIDPI_IMAGES: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+
+schemes:
+  Parity:
+    build:
+      targets:
+        Parity: all
+    run:
+      config: Debug
+    archive:
+      config: Release

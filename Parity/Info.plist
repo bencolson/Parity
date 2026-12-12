@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Parity</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.photography</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Ben Colson</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Parity asks Capture One which session is open so it can watch it for incomplete transfers.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Parity reads camera cards to verify every shot reached your Capture One session.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Parity checks Capture One sessions stored on your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Parity checks Capture One sessions stored in Documents.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Parity checks Capture One sessions stored on network volumes.</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/bencolson/Parity/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$(SPARKLE_PUBLIC_KEY)</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>43200</integer>
+	<key>SentryDSN</key>
+	<string>$(SENTRY_DSN)</string>
+</dict>
+</plist>

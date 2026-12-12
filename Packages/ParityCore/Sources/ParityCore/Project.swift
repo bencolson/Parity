@@ -1,0 +1,303 @@
+import Foundation
+
+// MARK: - Sessions
+
+public enum Bucket: String, Codable, Sendable {
+    case capture, selects, trash, other
+}
+
+public struct SessionRef: Hashable, Codable, Sendable, Identifiable {
+    public var url: URL
+    public var name: String
+    public var id: String { url.path }
+    public var captureFolder: URL { url.appendingPathComponent("Capture", isDirectory: true) }
+    /// Where Parity puts shots that never transferred.
+    public var recoveredFolder: URL { captureFolder.appendingPathComponent("Recovered", isDirectory: true) }
+
+    public init(url: URL) {
+        self.url = url.standardizedFileURL.resolvingSymlinksInPath()
+        self.name = url.lastPathComponent
+    }
+}
+
+public struct SessionFile: Hashable, Sendable, Identifiable {
+    public var url: URL
+    public var session: SessionRef
+    public var bucket: Bucket
+    /// Folder relative to the session root, e.g. "Capture/StudioA".
+    public var relativeFolder: String
+    public var size: UInt64
+    public var created: Date?
+    public var modified: Date
+    /// nil when the file is an online-only cloud placeholder (not read, to avoid triggering a download).
+    public var inspection: Inspection?
+
+    public var id: String { url.path }
+    public var key: FrameKey? { inspection?.key }
+    public var health: FileHealth? { inspection?.health }
+    public var metadata: CaptureMetadata? { inspection?.metadata }
+    public var isOffline: Bool { inspection == nil }
+    public var isRecoveredCopy: Bool { url.pathComponents.contains("Recovered") }
+}
+
+public enum SessionLocator {
+    /// Finds Capture One sessions (folders holding a `.cosessiondb`) at or below each root.
+    public static func sessions(under roots: [URL], maxDepth: Int = 4) -> [SessionRef] {
+        var found: [String: SessionRef] = [:]
+        let fm = FileManager.default
+        func visit(_ dir: URL, depth: Int) {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+            if items.contains(where: { $0.pathExtension.lowercased() == "cosessiondb" }) {
+                let s = SessionRef(url: dir)
+                found[s.id] = s
+                return
+            }
+            guard depth < maxDepth else { return }
+            for item in items where (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                let name = item.lastPathComponent
+                if ["CaptureOne", "Output", "Cache", "DCIM"].contains(name) || name.hasSuffix(".app") { continue }
+                visit(item, depth: depth + 1)
+            }
+        }
+        for root in roots { visit(root.standardizedFileURL, depth: 0) }
+        return found.values.sorted { $0.url.path < $1.url.path }
+    }
+
+    /// Walks up from a file or folder to the session folder containing a `.cosessiondb`.
+    public static func session(containing url: URL) -> SessionRef? {
+        var dir = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
+        if url.pathExtension.lowercased() == "cosessiondb" { return SessionRef(url: url.deletingLastPathComponent()) }
+        for _ in 0..<6 {
+            if let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
+               items.contains(where: { $0.lowercased().hasSuffix(".cosessiondb") }) {
+                return SessionRef(url: dir)
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { break }
+            dir = parent
+        }
+        return nil
+    }
+}
+
+/// Files Parity never treats as images.
+enum Noise {
+    static let sidecarExtensions: Set<String> = ["cos", "cop", "cot", "cof", "comask", "ctg", "xmp", "ds_store"]
+    static func isNoise(_ name: String) -> Bool {
+        name.hasPrefix("._") || name == ".DS_Store" || name.hasPrefix(".") || sidecarExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+    static func isRaw(_ url: URL) -> Bool { url.pathExtension.lowercased() == "cr3" && !isNoise(url.lastPathComponent) }
+}
+
+// MARK: - Project snapshot
+
+public struct ProjectSnapshot: Sendable {
+    public let sessions: [SessionRef]
+    public let files: [SessionFile]
+    public let clock: ClockModel
+    public let window: ShootWindow
+    public let scannedAt: Date
+    public let byKey: [FrameKey: [SessionFile]]
+    public let byMoment: [String: [SessionFile]]
+    /// Per body, non-trash identified frames sorted by camera time (for neighbour lookups).
+    public let byBody: [String: [SessionFile]]
+
+    public init(sessions: [SessionRef], files: [SessionFile], scannedAt: Date = Date()) {
+        self.sessions = sessions
+        self.files = files
+        self.scannedAt = scannedAt
+        let clock = ClockModel.calibrate(files)
+        self.clock = clock
+        self.window = ShootWindow.build(files: files, clock: clock)
+        var byKey: [FrameKey: [SessionFile]] = [:]
+        var byMoment: [String: [SessionFile]] = [:]
+        var byBody: [String: [SessionFile]] = [:]
+        for f in files {
+            guard let k = f.key else { continue }
+            byKey[k, default: []].append(f)
+            byMoment[k.moment, default: []].append(f)
+            if f.bucket != .trash { byBody[k.body, default: []].append(f) }
+        }
+        for (b, list) in byBody {
+            byBody[b] = list.sorted { ($0.metadata?.cameraTime ?? 0) < ($1.metadata?.cameraTime ?? 0) }
+        }
+        self.byKey = byKey
+        self.byMoment = byMoment
+        self.byBody = byBody
+    }
+
+    public var stubs: [SessionFile] { files.filter { $0.health == .proxyStub } }
+    public var damaged: [SessionFile] { files.filter { $0.health == .corrupt || $0.health == .truncated } }
+    public var offline: [SessionFile] { files.filter(\.isOffline) }
+    public var identifiedCount: Int { files.reduce(0) { $0 + ($1.key == nil ? 0 : 1) } }
+
+    public func realTime(_ f: SessionFile) -> Date? {
+        guard let m = f.metadata, let t = m.cameraTime else { return nil }
+        return clock.realTime(cameraTime: t, body: m.bodyID)
+    }
+}
+
+public enum ProjectScanner {
+    public struct Progress: Sendable { public var done: Int; public var total: Int }
+
+    /// Scans every session, reusing cached inspections for unchanged files. Proxy stubs are always
+    /// re-inspected in case Capture One finished the transfer in the background.
+    public static func scan(sessions: [SessionRef], store: IndexStore?, progress: (@Sendable (Progress) -> Void)? = nil) -> ProjectSnapshot {
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
+        struct Pending: Sendable { var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date? }
+        var found: [Pending] = []
+
+        for session in sessions {
+            guard let e = FileManager.default.enumerator(at: session.url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            for case let url as URL in e {
+                let name = url.lastPathComponent
+                if name == "CaptureOne" || name == "Output" { e.skipDescendants(); continue }
+                guard Noise.isRaw(url), let rv = try? url.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
+                found.append(Pending(session: session, url: url, size: UInt64(rv.fileSize ?? 0),
+                                     mtime: rv.contentModificationDate, created: rv.creationDate))
+            }
+        }
+
+        final class Accumulator: @unchecked Sendable {
+            let lock = NSLock()
+            var toStore: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)] = []
+            var done = 0
+        }
+        let pending = found
+        let total = pending.count
+        let acc = Accumulator()
+        var results = [SessionFile?](repeating: nil, count: total)
+
+        results.withUnsafeMutableBufferPointer { out in
+            nonisolated(unsafe) let out = out
+            DispatchQueue.concurrentPerform(iterations: total) { i in
+                let p = pending[i]
+                let mtime = p.mtime?.timeIntervalSince1970 ?? 0
+                var inspection: Inspection?
+                if isDataless(p.url) {
+                    inspection = nil
+                } else if let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub {
+                    inspection = c
+                } else {
+                    inspection = try? CR3Inspector.inspect(url: p.url)
+                    if let ins = inspection {
+                        acc.lock.lock(); acc.toStore.append((p.url.path, p.size, mtime, ins)); acc.lock.unlock()
+                    }
+                }
+                let folder = p.url.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents
+                let rootParts = p.session.url.pathComponents
+                let relFolder = folder.starts(with: rootParts) ? folder.dropFirst(rootParts.count).joined(separator: "/") : ""
+                let first = relFolder.split(separator: "/").first.map(String.init) ?? ""
+                let bucket: Bucket = first == "Trash" ? .trash : first == "Selects" ? .selects : first == "Capture" ? .capture : .other
+                out[i] = SessionFile(url: p.url, session: p.session, bucket: bucket, relativeFolder: relFolder, size: p.size,
+                                     created: p.created, modified: p.mtime ?? .distantPast, inspection: inspection)
+                acc.lock.lock(); acc.done += 1; let d = acc.done; acc.lock.unlock()
+                if d % 200 == 0 { progress?(Progress(done: d, total: total)) }
+            }
+        }
+        store?.storeInspections(acc.toStore)
+        progress?(Progress(done: total, total: total))
+        return ProjectSnapshot(sessions: sessions, files: results.compactMap { $0 })
+    }
+
+    /// True for online-only placeholders (iCloud, Dropbox/LucidLink File Provider): reading would download.
+    static func isDataless(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        let SF_DATALESS: UInt32 = 0x4000_0000
+        return st.st_flags & SF_DATALESS != 0
+    }
+}
+
+// MARK: - Clock skew
+
+public struct BodyClock: Sendable, Codable, Hashable {
+    public var body: String
+    public var label: String
+    /// realTime − cameraTime, in seconds.
+    public var offset: Double
+    public var samples: Int
+    /// Median absolute deviation of the per-file offsets.
+    public var spread: Double
+    public var isReliable: Bool { samples >= 3 && spread < 180 }
+    /// Worth telling the user about (beyond normal transfer latency).
+    public var isSignificant: Bool { isReliable && abs(offset) >= 120 }
+}
+
+/// Wireless tethering lands each file on the Mac seconds after exposure, so the file's creation time
+/// is a reliable reference clock. The median gap per body is that camera's clock error — e.g. a body
+/// set to the wrong timezone, or two weeks in the past.
+public struct ClockModel: Sendable {
+    public var bodies: [String: BodyClock]
+
+    public func offset(for body: String) -> Double {
+        guard let b = bodies[body], b.isReliable else { return 0 }
+        return abs(b.offset) < 90 ? 0 : b.offset
+    }
+
+    public func realTime(cameraTime: Double, body: String) -> Date {
+        // cameraTime is naive (UTC-interpreted) wall-clock; shift into local wall-clock first.
+        let naiveDate = Date(timeIntervalSince1970: cameraTime)
+        let local = naiveDate.addingTimeInterval(-Double(TimeZone.current.secondsFromGMT(for: naiveDate)))
+        return local.addingTimeInterval(offset(for: body))
+    }
+
+    static func calibrate(_ files: [SessionFile]) -> ClockModel {
+        var deltas: [String: [Double]] = [:]
+        var labels: [String: String] = [:]
+        for f in files where !f.isRecoveredCopy {
+            guard let m = f.metadata, let t = m.cameraTime, let created = f.created else { continue }
+            let naive = Date(timeIntervalSince1970: t)
+            let local = naive.addingTimeInterval(-Double(TimeZone.current.secondsFromGMT(for: naive)))
+            deltas[m.bodyID, default: []].append(created.timeIntervalSince(local))
+            labels[m.bodyID] = m.bodyLabel
+        }
+        var out: [String: BodyClock] = [:]
+        for (body, d) in deltas {
+            let med = median(d)
+            let mad = median(d.map { abs($0 - med) })
+            out[body] = BodyClock(body: body, label: labels[body] ?? body, offset: med, samples: d.count, spread: mad)
+        }
+        return ClockModel(bodies: out)
+    }
+
+    static func median(_ v: [Double]) -> Double {
+        guard !v.isEmpty else { return 0 }
+        let s = v.sorted()
+        return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+    }
+}
+
+// MARK: - Shoot window
+
+/// The days this project covers. Card files outside it (older shoots on reused cards) are ignored.
+public struct ShootWindow: Sendable {
+    public var intervals: [ClosedRange<Date>]
+    public var days: [Date]
+
+    public func contains(_ d: Date) -> Bool { intervals.contains { $0.contains(d) } }
+
+    static func build(files: [SessionFile], clock: ClockModel, buffer: TimeInterval = 3 * 3600) -> ShootWindow {
+        let cal = Calendar.current
+        var perDay: [Date: (Date, Date)] = [:]
+        for f in files {
+            guard let m = f.metadata, let t = m.cameraTime else { continue }
+            let real = clock.realTime(cameraTime: t, body: m.bodyID)
+            let day = cal.startOfDay(for: real)
+            let cur = perDay[day] ?? (real, real)
+            perDay[day] = (min(cur.0, real), max(cur.1, real))
+        }
+        var ranges: [ClosedRange<Date>] = perDay.map { day, span in
+            let dayEnd = cal.date(byAdding: .day, value: 1, to: day)!.addingTimeInterval(-0.001)
+            return min(day, span.0.addingTimeInterval(-buffer))...max(dayEnd, span.1.addingTimeInterval(buffer))
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [ClosedRange<Date>] = []
+        for r in ranges {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, r.upperBound)
+            } else { merged.append(r) }
+        }
+        ranges = merged
+        return ShootWindow(intervals: ranges, days: perDay.keys.sorted())
+    }
+}

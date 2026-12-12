@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          brew install xcodegen
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: Core tests
+        run: swift test --package-path Packages/ParityCore
+      - name: Build app (unsigned)
+        run: |
+          xcodegen generate
+          xcodebuild -project Parity.xcodeproj -scheme Parity -configuration Debug \
+            -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build

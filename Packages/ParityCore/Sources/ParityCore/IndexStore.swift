@@ -1,0 +1,236 @@
+import Foundation
+import SQLite3
+
+public enum ResolutionAction: String, Codable, Sendable {
+    case repaired, recovered, skipped, acknowledged, verified, deletedFromCard
+}
+
+public struct Resolution: Codable, Sendable, Hashable {
+    public var frameKey: String
+    public var action: ResolutionAction
+    public var detail: String?
+    public var at: Date
+
+    public init(frameKey: String, action: ResolutionAction, detail: String? = nil, at: Date = Date()) {
+        self.frameKey = frameKey; self.action = action; self.detail = detail; self.at = at
+    }
+}
+
+/// Persistent local state, stored outside any synced folder
+/// (~/Library/Application Support/Parity/parity.sqlite).
+///
+/// - file_cache: (path, size, mtime) → inspection, so rescans of a multi-day project are near-instant.
+/// - card_frames: every frame key seen on a scanned card (drives the "cards seen" timeline).
+/// - resolutions: repaired / recovered / skipped / verified decisions per frame.
+/// - pending_purges: Capture One preview caches to clear once Capture One quits.
+public final class IndexStore: @unchecked Sendable {
+    private var db: OpaquePointer?
+    private let lock = NSLock()
+    private var fileCache: [String: (size: UInt64, mtime: Double, inspection: Inspection)] = [:]
+    private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    public static var defaultDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("Parity", isDirectory: true)
+    }
+
+    public init(directory: URL = IndexStore.defaultDirectory) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("parity.sqlite").path
+        guard sqlite3_open(path, &db) == SQLITE_OK else { throw ParityError.io("Open index database", EIO) }
+        try exec("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS file_cache(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, inspection BLOB);
+            CREATE TABLE IF NOT EXISTS cards(card_id TEXT PRIMARY KEY, name TEXT, bodies TEXT, first_frame TEXT, last_frame TEXT, last_scanned REAL);
+            CREATE TABLE IF NOT EXISTS card_frames(card_id TEXT, frame_key TEXT, PRIMARY KEY(card_id, frame_key));
+            CREATE INDEX IF NOT EXISTS card_frames_key ON card_frames(frame_key);
+            CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
+            CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
+            """)
+        loadFileCache()
+    }
+
+    deinit { sqlite3_close(db) }
+
+    // MARK: file cache
+
+    public func cachedInspection(path: String, size: UInt64, mtime: Double) -> Inspection? {
+        lock.lock(); defer { lock.unlock() }
+        guard let c = fileCache[path], c.size == size, c.mtime == mtime else { return nil }
+        return c.inspection
+    }
+
+    public func storeInspections(_ items: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)]) {
+        guard !items.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        let enc = JSONEncoder()
+        try? execLocked("BEGIN")
+        for i in items {
+            fileCache[i.path] = (i.size, i.mtime, i.inspection)
+            guard let blob = try? enc.encode(i.inspection) else { continue }
+            run("INSERT OR REPLACE INTO file_cache VALUES(?,?,?,?)", [.text(i.path), .int(Int64(i.size)), .real(i.mtime), .blob(blob)])
+        }
+        try? execLocked("COMMIT")
+    }
+
+    private func loadFileCache() {
+        let dec = JSONDecoder()
+        query("SELECT path, size, mtime, inspection FROM file_cache") { s in
+            guard let p = sqlite3_column_text(s, 0), let b = sqlite3_column_blob(s, 3) else { return }
+            let data = Data(bytes: b, count: Int(sqlite3_column_bytes(s, 3)))
+            guard let ins = try? dec.decode(Inspection.self, from: data) else { return }
+            fileCache[String(cString: p)] = (UInt64(sqlite3_column_int64(s, 1)), sqlite3_column_double(s, 2), ins)
+        }
+    }
+
+    // MARK: cards
+
+    public func recordCardScan(cardID: String, name: String, bodies: [String], frameKeys: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
+        let sorted = frameKeys.sorted()
+        run("INSERT OR REPLACE INTO cards VALUES(?,?,?,?,?,?)",
+            [.text(cardID), .text(name), .text(bodies.joined(separator: ",")),
+             .text(sorted.first ?? ""), .text(sorted.last ?? ""), .real(Date().timeIntervalSince1970)])
+        for k in frameKeys { run("INSERT OR IGNORE INTO card_frames VALUES(?,?)", [.text(cardID), .text(k)]) }
+        try? execLocked("COMMIT")
+    }
+
+    public func seenFrameKeys() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        var out = Set<String>()
+        query("SELECT DISTINCT frame_key FROM card_frames") { s in
+            if let p = sqlite3_column_text(s, 0) { out.insert(String(cString: p)) }
+        }
+        return out
+    }
+
+    // MARK: resolutions
+
+    public func setResolution(_ r: Resolution) {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT OR REPLACE INTO resolutions VALUES(?,?,?,?)",
+            [.text(r.frameKey), .text(r.action.rawValue), r.detail.map { .text($0) } ?? .null, .real(r.at.timeIntervalSince1970)])
+    }
+
+    public func removeResolution(frameKey: String, action: ResolutionAction) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM resolutions WHERE frame_key=? AND action=?", [.text(frameKey), .text(action.rawValue)])
+    }
+
+    public func resolutions() -> [String: Set<ResolutionAction>] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: Set<ResolutionAction>] = [:]
+        query("SELECT frame_key, action FROM resolutions") { s in
+            guard let k = sqlite3_column_text(s, 0), let a = sqlite3_column_text(s, 1),
+                  let action = ResolutionAction(rawValue: String(cString: a)) else { return }
+            out[String(cString: k), default: []].insert(action)
+        }
+        return out
+    }
+
+    // MARK: pending preview purges
+
+    public func addPendingPurges(_ paths: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for p in paths { run("INSERT OR REPLACE INTO pending_purges VALUES(?,?)", [.text(p), .real(Date().timeIntervalSince1970)]) }
+    }
+
+    public func pendingPurges() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String] = []
+        query("SELECT path FROM pending_purges") { s in
+            if let p = sqlite3_column_text(s, 0) { out.append(String(cString: p)) }
+        }
+        return out
+    }
+
+    public func clearPendingPurges(_ paths: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for p in paths { run("DELETE FROM pending_purges WHERE path=?", [.text(p)]) }
+    }
+
+    // MARK: SQLite helpers (callers hold `lock`, except during init)
+
+    private enum Bind { case text(String), int(Int64), real(Double), blob(Data), null }
+
+    private func exec(_ sql: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        try execLocked(sql)
+    }
+
+    private func execLocked(_ sql: String) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
+            let msg = err.map { String(cString: $0) } ?? "sqlite error"
+            sqlite3_free(err)
+            throw ParityError.unsupported("Index database: \(msg)")
+        }
+    }
+
+    private func prepare(_ sql: String, _ binds: [Bind]) -> OpaquePointer? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        for (i, b) in binds.enumerated() {
+            let idx = Int32(i + 1)
+            switch b {
+            case .text(let s): sqlite3_bind_text(stmt, idx, s, -1, Self.transient)
+            case .int(let v): sqlite3_bind_int64(stmt, idx, v)
+            case .real(let v): sqlite3_bind_double(stmt, idx, v)
+            case .blob(let d): _ = d.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32(d.count), Self.transient) }
+            case .null: sqlite3_bind_null(stmt, idx)
+            }
+        }
+        return stmt
+    }
+
+    private func run(_ sql: String, _ binds: [Bind]) {
+        guard let stmt = prepare(sql, binds) else { return }
+        sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+    }
+
+    private func query(_ sql: String, _ binds: [Bind] = [], row: (OpaquePointer) -> Void) {
+        guard let stmt = prepare(sql, binds) else { return }
+        while sqlite3_step(stmt) == SQLITE_ROW { row(stmt) }
+        sqlite3_finalize(stmt)
+    }
+}
+
+/// Append-only JSONL audit trail of every byte Parity writes or deletes.
+public final class AuditLog: @unchecked Sendable {
+    public struct Entry: Codable, Sendable {
+        public var at: Date
+        public var action: String
+        public var cardID: String?
+        public var source: String?
+        public var destination: String?
+        public var frameKey: String?
+        public var xxh64: String?
+        public var note: String?
+    }
+
+    public let url: URL
+    private let lock = NSLock()
+
+    public init(directory: URL = IndexStore.defaultDirectory) {
+        url = directory.appendingPathComponent("audit.jsonl")
+    }
+
+    public func append(_ e: Entry) {
+        lock.lock(); defer { lock.unlock() }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard var line = try? enc.encode(e) else { return }
+        line.append(0x0A)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        guard let h = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? h.close() }
+        _ = try? h.seekToEnd()
+        try? h.write(contentsOf: line)
+        try? h.synchronize()
+    }
+}

@@ -1,0 +1,162 @@
+import Foundation
+
+public enum Verdict: String, Sendable, Codable, CaseIterable {
+    /// Same frame, intact, in Capture / Selects.
+    case intact
+    /// Same frame, intact, in the session Trash — deleted on purpose in Capture One. Never re-imported.
+    case trashed
+    /// The session only has a crxp proxy stub for this frame: rebuild it in place from the card.
+    case repair
+    /// Never arrived in any session.
+    case missing
+    /// Same moment + body but different bytes/size, or a damaged non-stub copy. Needs a human.
+    case anomaly
+    /// Outside the project's shoot days (older shoot on a reused card).
+    case ignored
+    /// Card file couldn't be read or identified.
+    case unreadable
+}
+
+public struct RecoveryPlan: Sendable, Hashable {
+    public var session: SessionRef
+    public var destination: URL
+    /// Where the frame sits in the shoot, e.g. "between StudioA/…0002 and StudioA/…0003".
+    public var neighborFolder: String?
+    public var before: String?
+    public var after: String?
+}
+
+public struct CardItem: Sendable, Identifiable, Hashable {
+    public var file: CardFile
+    public var verdict: Verdict
+    public var realTime: Date?
+    /// Session file this card file corresponds to (intact copy, trashed copy, stub to repair, or anomaly).
+    public var match: SessionFile?
+    public var plan: RecoveryPlan?
+    public var note: String?
+    public var id: String { file.id }
+}
+
+public struct CardReport: Sendable {
+    public var card: CardRef
+    public var items: [CardItem]
+    /// Session stubs from this card's bodies and time span that aren't on this card.
+    public var stubsNotOnCard: [SessionFile]
+    public var bodies: [String]
+    public var span: ClosedRange<Date>?
+
+    public func items(_ v: Verdict) -> [CardItem] { items.filter { $0.verdict == v } }
+    public func count(_ v: Verdict) -> Int { items.reduce(0) { $0 + ($1.verdict == v ? 1 : 0) } }
+    public var relevant: [CardItem] { items.filter { $0.verdict != .ignored } }
+}
+
+public struct FormatGate: Sendable {
+    public var blockers: [String]
+    public var isSafe: Bool { blockers.isEmpty }
+}
+
+public enum Reconciler {
+    public static func reconcile(card: CardRef, files: [CardFile], project: ProjectSnapshot) -> CardReport {
+        var items: [CardItem] = []
+        items.reserveCapacity(files.count)
+
+        for f in files {
+            guard let ins = f.inspection, let key = ins.key, let meta = ins.metadata, let t = meta.cameraTime else {
+                items.append(CardItem(file: f, verdict: .unreadable, note: f.error ?? "No capture metadata"))
+                continue
+            }
+            let real = project.clock.realTime(cameraTime: t, body: meta.bodyID)
+            var item = CardItem(file: f, verdict: .missing, realTime: real)
+            let candidates = project.byKey[key] ?? []
+
+            if ins.health != .intact {
+                // Card copy itself is damaged; never use it as a repair source.
+                item.verdict = candidates.isEmpty && !project.window.contains(real) ? .ignored : .unreadable
+                item.note = "Card file is \(ins.health.rawValue)"
+            } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
+                item.verdict = .intact; item.match = hit
+            } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket == .trash }) {
+                item.verdict = .trashed; item.match = hit
+            } else if let stub = candidates.first(where: { $0.health == .proxyStub }) {
+                item.verdict = .repair; item.match = stub
+            } else if let bad = candidates.first(where: { $0.health == .corrupt || $0.health == .truncated }) {
+                item.verdict = .anomaly; item.match = bad
+                item.note = "Session copy is \(bad.health?.rawValue ?? "damaged") (not a proxy stub)"
+            } else if let other = project.byMoment[key.moment]?.first {
+                item.verdict = .anomaly; item.match = other
+                item.note = "Same moment and body, different size (\(other.size) vs \(f.size) bytes)"
+            } else if !candidates.isEmpty, let offline = candidates.first(where: \.isOffline) {
+                item.verdict = .anomaly; item.match = offline
+                item.note = "Session copy is online-only; download it to verify"
+            } else if !project.window.contains(real) {
+                item.verdict = .ignored
+            } else {
+                item.verdict = .missing
+                item.plan = plan(for: meta, cameraTime: t, project: project)
+            }
+            items.append(item)
+        }
+
+        // Session stubs within this card's per-body span that the card doesn't hold.
+        let onCard = Set(files.compactMap { $0.key })
+        var spans: [String: ClosedRange<Double>] = [:]
+        for i in items where i.verdict != .ignored && i.verdict != .unreadable {
+            guard let m = i.file.metadata, let t = m.cameraTime else { continue }
+            let s = spans[m.bodyID]
+            spans[m.bodyID] = s.map { min($0.lowerBound, t)...max($0.upperBound, t) } ?? t...t
+        }
+        let stubsNotOnCard = project.stubs.filter { s in
+            guard let k = s.key, let t = s.metadata?.cameraTime, let span = spans[k.body] else { return false }
+            return span.contains(t) && !onCard.contains(k)
+        }
+        let realTimes = items.filter { $0.verdict != .ignored }.compactMap(\.realTime)
+        return CardReport(card: card, items: items, stubsNotOnCard: stubsNotOnCard,
+                          bodies: spans.keys.sorted(),
+                          span: realTimes.min().flatMap { lo in realTimes.max().map { lo...$0 } })
+    }
+
+    /// Suggests Capture/Recovered in the session whose neighbouring frames (same body) surround this one.
+    static func plan(for meta: CaptureMetadata, cameraTime t: Double, project: ProjectSnapshot) -> RecoveryPlan? {
+        let list = project.byBody[meta.bodyID] ?? []
+        var before: SessionFile?, after: SessionFile?
+        if !list.isEmpty {
+            var lo = 0, hi = list.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if (list[mid].metadata?.cameraTime ?? 0) < t { lo = mid + 1 } else { hi = mid }
+            }
+            before = lo > 0 ? list[lo - 1] : nil
+            after = lo < list.count ? list[lo] : nil
+        }
+        let anchor = before ?? after
+        guard let session = anchor?.session ?? project.sessions.first else { return nil }
+        let folder: String? = {
+            guard let b = before, let a = after else { return anchor?.relativeFolder }
+            return b.relativeFolder == a.relativeFolder ? b.relativeFolder : b.relativeFolder
+        }()
+        return RecoveryPlan(session: session, destination: session.recoveredFolder, neighborFolder: folder,
+                            before: before?.url.lastPathComponent, after: after?.url.lastPathComponent)
+    }
+
+    /// "Safe to Format" gate for one card.
+    public static func gate(_ r: CardReport, resolutions: [String: Set<ResolutionAction>], requireHashVerification: Bool) -> FormatGate {
+        var blockers: [String] = []
+        func resolved(_ i: CardItem, _ a: ResolutionAction) -> Bool {
+            i.file.key.map { resolutions[$0.description]?.contains(a) == true } ?? false
+        }
+        let repair = r.count(.repair)
+        if repair > 0 { blockers.append("\(repair) proxy file\(repair == 1 ? "" : "s") still to rebuild") }
+        let missing = r.items(.missing).filter { !resolved($0, .skipped) }.count
+        if missing > 0 { blockers.append("\(missing) missing shot\(missing == 1 ? "" : "s") to review") }
+        let anomalies = r.items.filter { ($0.verdict == .anomaly || $0.verdict == .unreadable) && !resolved($0, .acknowledged) }.count
+        if anomalies > 0 { blockers.append("\(anomalies) anomal\(anomalies == 1 ? "y" : "ies") to review") }
+        if !r.stubsNotOnCard.isEmpty {
+            blockers.append("\(r.stubsNotOnCard.count) proxy file\(r.stubsNotOnCard.count == 1 ? "" : "s") in this card's time range aren't on it — check the other slot")
+        }
+        if requireHashVerification {
+            let unverified = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !resolved($0, .verified) }.count
+            if unverified > 0 { blockers.append("\(unverified) shot\(unverified == 1 ? "" : "s") not yet xxHash-verified") }
+        }
+        return FormatGate(blockers: blockers)
+    }
+}
