@@ -1,50 +1,66 @@
 import SwiftUI
 import ParityCore
 
-/// One shoot day: a lane per camera body. Green = checked against a card, grey = no card seen yet,
-/// red = Capture One only has a proxy.
+/// One shoot day: a lane per camera body showing verified, unchecked, and incomplete segments.
 struct DayTimelineView: View {
     let day: DayTimeline
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(Fmt.day.string(from: day.day)).font(.subheadline.weight(.semibold))
-                Text(Fmt.plural(day.frames, "frame")).font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(Fmt.day.string(from: day.day))
+                    .font(.subheadline.weight(.semibold))
+                Text(Fmt.plural(day.frames, "frame"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
                 Spacer()
                 if day.proxies > 0 {
-                    Label(Fmt.plural(day.proxies, "proxy", "proxies"), systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.red)
+                    Label("\(day.proxies.formatted()) incomplete", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .monospacedDigit()
                 } else if day.unseen == 0 {
-                    Label("All cards seen", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                    Label("Verified", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
             }
+
             ForEach(day.lanes) { lane in
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack {
-                        Text(lane.label).font(.caption).foregroundStyle(.secondary)
+                        Text(lane.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Spacer()
                         if lane.unseen > 0 {
-                            Text("\(lane.unseen.formatted()) not on a scanned card").font(.caption2).foregroundStyle(.tertiary)
+                            Text("\(lane.unseen.formatted()) unchecked")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .monospacedDigit()
                         }
                     }
                     LaneBar(lane: lane, start: day.start, end: day.end)
-                        .frame(height: 12)
+                        .frame(height: 8)
                         .help(laneHelp(lane))
                 }
             }
+
             HStack {
                 Text(Fmt.time.string(from: day.start))
                 Spacer()
                 Text(Fmt.time.string(from: day.end))
             }
-            .font(.caption2).foregroundStyle(.tertiary)
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
         }
     }
 
     private func laneHelp(_ lane: BodyLane) -> String {
         lane.segments.filter { $0.coverage != .verified }.map {
-            "\(Fmt.range($0.start, $0.end)): \($0.coverage == .proxy ? "proxy" : "no card seen") (\($0.frames))"
+            "\(Fmt.range($0.start, $0.end)): \($0.coverage == .proxy ? "incomplete" : "unchecked") (\($0.frames.formatted()))"
         }.joined(separator: "\n")
     }
 }
@@ -56,10 +72,11 @@ struct LaneBar: View {
 
     var body: some View {
         Canvas { ctx, size in
-            ctx.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 3),
-                     with: .color(.secondary.opacity(0.1)))
+            let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: size.height / 2)
+            ctx.fill(track, with: .color(.secondary.opacity(0.12)))
+
             let span = max(end.timeIntervalSince(start), 60)
-            // Draw proxies last so they are never hidden.
+            // Draw incomplete segments last so they stay visible.
             for seg in lane.segments.sorted(by: { $0.coverage < $1.coverage }) {
                 let x0 = CGFloat(seg.start.timeIntervalSince(start) / span) * size.width
                 let x1 = CGFloat(seg.end.timeIntervalSince(start) / span) * size.width

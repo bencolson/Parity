@@ -187,7 +187,7 @@ public struct CaptureMetadata: Codable, Sendable, Hashable {
 
     public var bodyLabel: String {
         let m = (model ?? "Camera").replacingOccurrences(of: "Canon ", with: "")
-        if let s = bodySerial, s.count >= 4 { return "\(m) ·\(s.suffix(4))" }
+        if let s = bodySerial, s.count >= 4 { return "\(m) #\(s.suffix(4))" }
         return m
     }
 

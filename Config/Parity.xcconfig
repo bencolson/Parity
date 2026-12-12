@@ -1,8 +1,12 @@
-// Build-time secrets. Leave empty for local builds; CI passes them on the xcodebuild command line,
-// or put them in Config/Secrets.xcconfig (git-ignored). Note: in xcconfig "//" starts a comment, so
-// write URLs as  SENTRY_DSN = https:/$()/<key>@<org>.ingest.sentry.io/<project>
+// Build-time configuration. Leave empty for local debug builds; CI passes values on the
+// xcodebuild command line, or put them in Config/Secrets.xcconfig (git-ignored).
+// Note: in xcconfig "//" starts a comment, so write URLs as:
+//   SENTRY_DSN = https:/$()/<key>@<org>.ingest.sentry.io/<project>
 
+DEVELOPMENT_TEAM =
 SPARKLE_PUBLIC_KEY =
 SENTRY_DSN =
+SENTRY_ORG =
+SENTRY_PROJECT =
 
 #include? "Secrets.xcconfig"

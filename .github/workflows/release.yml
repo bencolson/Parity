@@ -62,13 +62,13 @@ jobs:
         run: ./scripts/release.sh appcast
 
       - name: Upload dSYMs to Sentry
-        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' }}
         env:
           SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
           brew install getsentry/tools/sentry-cli
-          sentry-cli debug-files upload --include-sources build/Parity.xcarchive/dSYMs
+          ./scripts/release.sh dsym
 
       - name: Publish GitHub Release
         env:

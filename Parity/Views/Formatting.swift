@@ -25,7 +25,7 @@ enum Fmt {
         "\(n.formatted()) \(n == 1 ? one : (many ?? one + "s"))"
     }
 
-    /// "14 days behind", "1 hr ahead"
+    /// e.g. "14 days behind", "1 hour ahead"
     static func clockOffset(_ seconds: Double) -> String {
         let f = DateComponentsFormatter()
         f.unitsStyle = .full
@@ -40,7 +40,7 @@ extension Coverage {
     var color: Color {
         switch self {
         case .verified: return .green
-        case .unseen: return Color.secondary.opacity(0.45)
+        case .unseen: return Color.secondary.opacity(0.35)
         case .proxy: return .red
         }
     }
@@ -49,52 +49,93 @@ extension Coverage {
 extension Verdict {
     var title: String {
         switch self {
-        case .intact: return "In session"
+        case .intact: return "In Session"
         case .trashed: return "In Trash"
-        case .repair: return "Proxy → rebuild"
-        case .missing: return "Never arrived"
+        case .repair: return "Incomplete"
+        case .missing: return "Missing"
         case .anomaly: return "Anomaly"
-        case .ignored: return "Other shoots"
+        case .ignored: return "Other Shoots"
         case .unreadable: return "Unreadable"
         }
     }
+
     var color: Color {
         switch self {
-        case .intact: return .green
-        case .trashed: return .gray
+        case .intact: return .secondary
+        case .trashed: return .secondary
         case .repair: return .red
         case .missing: return .orange
-        case .anomaly, .unreadable: return .purple
+        case .anomaly, .unreadable: return .orange
         case .ignored: return .secondary
         }
-    }
-}
-
-struct Chip: View {
-    let count: Int
-    let title: String
-    let color: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(count.formatted()).font(.system(.body, design: .rounded).weight(.semibold)).monospacedDigit()
-                .foregroundStyle(count == 0 ? .secondary : color)
-            Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.5)))
     }
 }
 
 struct SectionHeader: View {
     let title: String
     var trailing: String?
+
     var body: some View {
-        HStack {
-            Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
             Spacer()
-            if let trailing { Text(trailing).font(.caption).foregroundStyle(.secondary) }
+            if let trailing {
+                Text(trailing)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
         }
+    }
+}
+
+extension View {
+    /// Subtle grouped inset container matching native macOS popover cards.
+    func popoverGroup(padding: CGFloat = 10) -> some View {
+        self
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.quaternary.opacity(0.35))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
+            )
+    }
+}
+
+/// Native macOS menu-bar popover footer row with hover highlight and optional shortcut label.
+struct MenuFooterRow: View {
+    let title: String
+    var shortcut: String?
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                if let shortcut {
+                    Text(shortcut)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHovered ? Color.primary.opacity(0.08) : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

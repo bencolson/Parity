@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let view = MenuPanel(expanded: true).environment(model).background(Color(nsColor: .windowBackgroundColor))
                 let renderer = ImageRenderer(content: view)
                 renderer.scale = 2
-                renderer.proposedSize = ProposedViewSize(width: 440, height: 2400)
+                renderer.proposedSize = ProposedViewSize(width: 380, height: 2400)
                 if let cg = renderer.cgImage {
                     let rep = NSBitmapImageRep(cgImage: cg)
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
@@ -40,7 +40,7 @@ struct ParityApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("Missing Shots", id: "missing") {
+        Window("Missing Frames", id: "missing") {
             MissingReviewView()
                 .environment(delegate.model)
         }

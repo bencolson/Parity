@@ -180,8 +180,13 @@ final class AppModel {
         knownStubs = Set(settled.map(\.id))
         guard didInitialScan, !fresh.isEmpty, settings.notify else { return }
         let bodies = Set(fresh.compactMap { $0.metadata?.bodyLabel }).sorted().joined(separator: ", ")
-        Notifier.post("\(fresh.count) incomplete transfer\(fresh.count == 1 ? "" : "s")",
-                      "Capture One received only a proxy. Insert the card from \(bodies) to rebuild.")
+        let detail = bodies.isEmpty
+            ? "Insert the memory card to repair."
+            : "Insert the card from \(bodies) to repair."
+        Notifier.post(
+            "\(fresh.count.formatted()) Incomplete \(fresh.count == 1 ? "Transfer" : "Transfers")",
+            detail
+        )
     }
 
     // MARK: Cards
@@ -231,12 +236,18 @@ final class AppModel {
         guard settings.notify, let r = card.report else { return }
         let repair = r.count(.repair), missing = r.count(.missing)
         if repair + missing == 0 {
-            Notifier.post("\(card.ref.name) checked", "\(r.count(.intact)) shots safely in session. \(r.count(.ignored)) from other shoots ignored.")
+            let intact = r.count(.intact)
+            let ignored = r.count(.ignored)
+            var body = "\(intact.formatted()) \(intact == 1 ? "frame" : "frames") in session."
+            if ignored > 0 {
+                body += " \(ignored.formatted()) from other shoots ignored."
+            }
+            Notifier.post("\(card.ref.name) Verified", body)
         } else {
             var parts: [String] = []
-            if repair > 0 { parts.append("\(repair) proxy file\(repair == 1 ? "" : "s") can be rebuilt") }
-            if missing > 0 { parts.append("\(missing) shot\(missing == 1 ? "" : "s") never transferred") }
-            Notifier.post("\(card.ref.name): action needed", parts.joined(separator: " · "))
+            if repair > 0 { parts.append("\(repair.formatted()) incomplete \(repair == 1 ? "file" : "files") to repair") }
+            if missing > 0 { parts.append("\(missing.formatted()) missing \(missing == 1 ? "frame" : "frames")") }
+            Notifier.post("\(card.ref.name) Needs Attention", parts.joined(separator: ", ") + ".")
         }
     }
 
@@ -268,17 +279,21 @@ final class AppModel {
     func repairAll(_ card: CardModel) {
         guard let items = card.report?.items(.repair) else { return }
         Task {
-            let done = await run(card, label: "Rebuilding proxies", items: items) { op, item, id in try op.repair(item, cardID: id) }
+            let done = await run(card, label: "Repairing files", items: items) { op, item, id in try op.repair(item, cardID: id) }
             let repaired = done.compactMap(\.destination)
-            card.lastResult = "Rebuilt \(repaired.count) of \(items.count) proxy files (xxHash64 verified)"
+            card.lastResult = repaired.count == items.count
+                ? "Repaired \(repaired.count.formatted()) \(repaired.count == 1 ? "file" : "files")."
+                : "Repaired \(repaired.count.formatted()) of \(items.count.formatted()) files."
             regeneratePreviews(for: repaired)
         }
     }
 
     func recover(_ items: [CardItem], from card: CardModel) {
         Task {
-            let done = await run(card, label: "Recovering", items: items) { op, item, id in try op.recover(item, cardID: id) }
-            card.lastResult = "Copied \(done.count) of \(items.count) shots into Capture/Recovered (xxHash64 verified)"
+            let done = await run(card, label: "Recovering frames", items: items) { op, item, id in try op.recover(item, cardID: id) }
+            card.lastResult = done.count == items.count
+                ? "Recovered \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") to Capture/Recovered."
+                : "Recovered \(done.count.formatted()) of \(items.count.formatted()) frames to Capture/Recovered."
         }
     }
 
@@ -300,11 +315,13 @@ final class AppModel {
         guard let r = card.report else { return }
         let items = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !isResolved($0, .verified) }
         Task {
-            let done = await run(card, label: "Verifying (xxHash64)", items: items) { op, item, id in
+            let done = await run(card, label: "Verifying checksums", items: items) { op, item, id in
                 try op.verify(item, cardID: id) ? OperationRecord(action: .verified, source: item.file.url) : nil
             }
             let bad = items.count - done.count
-            card.lastResult = bad == 0 ? "All \(done.count) shots match byte-for-byte" : "\(bad) shot\(bad == 1 ? "" : "s") did not match — see details"
+            card.lastResult = bad == 0
+                ? "Verified \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames")."
+                : "\(bad.formatted()) \(bad == 1 ? "frame" : "frames") did not match."
         }
     }
 
@@ -323,10 +340,11 @@ final class AppModel {
         card.report?.items(.ignored) ?? []
     }
 
-    /// Clears verified shots and skipped shots, so the card goes back in camera empty.
+    /// Clears verified frames and skipped frames, so the card can return to the camera empty.
     func deleteVerified(_ card: CardModel) {
         let verified = deletableItems(card)
         let skipped = skippedItems(card)
+        let total = verified.count + skipped.count
         let hash = settings.hashBeforeDelete
         Task {
             let done = await run(card, label: "Clearing card", items: verified + skipped) { op, item, id in
@@ -334,7 +352,9 @@ final class AppModel {
                     ? try op.deleteUnmatchedFromCard(item, cardID: id)
                     : try op.deleteFromCard(item, cardID: id, hashVerify: hash)
             }
-            card.lastResult = "Deleted \(done.count) of \(verified.count + skipped.count) shots from \(card.ref.name)"
+            card.lastResult = done.count == total
+                ? "Cleared \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") from \(card.ref.name)."
+                : "Cleared \(done.count.formatted()) of \(total.formatted()) frames from \(card.ref.name)."
             scan(card)
         }
     }
@@ -342,10 +362,10 @@ final class AppModel {
     func deleteOtherShoots(_ card: CardModel) {
         let items = otherShootItems(card)
         Task {
-            let done = await run(card, label: "Deleting other shoots", items: items) { op, item, id in
+            let done = await run(card, label: "Removing other shoots", items: items) { op, item, id in
                 try op.deleteUnmatchedFromCard(item, cardID: id)
             }
-            card.lastResult = "Deleted \(done.count) files from other shoots"
+            card.lastResult = "Removed \(done.count.formatted()) \(done.count == 1 ? "file" : "files") from other shoots."
             scan(card)
         }
     }
@@ -396,8 +416,8 @@ final class AppModel {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Watch"
-        panel.message = "Choose a Capture One session, or a folder containing several shoot-day sessions."
+        panel.prompt = "Add"
+        panel.message = "Select a Capture One session or a folder containing sessions."
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
         for url in panel.urls where !settings.projectRoots.contains(url) { settings.projectRoots.append(url) }

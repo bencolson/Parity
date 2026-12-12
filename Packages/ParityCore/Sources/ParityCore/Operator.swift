@@ -36,9 +36,9 @@ public final class Operator: Sendable {
         guard src.key == key else { throw ParityError.preflight("Card file changed since scan") }
         let dst = try CR3Inspector.inspect(url: stub.url, noCache: true)
         guard dst.header == .crxpStub else {
-            throw ParityError.preflight("\(stub.url.lastPathComponent) is no longer a proxy stub — left untouched")
+            throw ParityError.preflight("\(stub.url.lastPathComponent) is no longer incomplete and was left unchanged")
         }
-        guard dst.key == key else { throw ParityError.preflight("EXIF identity of \(stub.url.lastPathComponent) doesn't match the card file") }
+        guard dst.key == key else { throw ParityError.preflight("\(stub.url.lastPathComponent) metadata does not match the card file") }
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: stub.url.path)
         let tmp = tempURL(beside: stub.url)
@@ -62,7 +62,7 @@ public final class Operator: Sendable {
     // MARK: Recover missing shot into <Session>/Capture/Recovered
 
     public func recover(_ item: CardItem, cardID: String, into folder: URL? = nil) throws -> OperationRecord {
-        guard item.verdict == .missing, let key = item.file.key else { throw ParityError.preflight("Not a missing shot") }
+        guard item.verdict == .missing, let key = item.file.key else { throw ParityError.preflight("Not a missing frame") }
         guard let dir = folder ?? item.plan?.destination else { throw ParityError.preflight("No destination session") }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -123,13 +123,13 @@ public final class Operator: Sendable {
         }
         let current = try CR3Inspector.inspect(url: match.url, noCache: true)
         guard current.health == .intact, current.key == key else {
-            throw ParityError.preflight("Session copy of \(item.file.cameraName) is not intact — kept on card")
+            throw ParityError.preflight("Session copy of \(item.file.cameraName) is not intact; file kept on card")
         }
         var hash: UInt64?
         if hashVerify {
             let a = try XXHash64.hashFile(item.file.url)
             let b = try XXHash64.hashFile(match.url)
-            guard a == b else { throw ParityError.verification("\(item.file.cameraName) differs from session copy — kept on card") }
+            guard a == b else { throw ParityError.verification("\(item.file.cameraName) differs from session copy; file kept on card") }
             hash = a
         }
         guard unlink(item.file.url.path) == 0 else { throw ParityError.io("Delete \(item.file.cameraName) from card", errno) }
@@ -142,7 +142,7 @@ public final class Operator: Sendable {
     /// or a file from another shoot). Not verifiable against a session copy — callers must confirm with the user.
     public func deleteUnmatchedFromCard(_ item: CardItem, cardID: String) throws -> OperationRecord {
         guard item.verdict == .missing || item.verdict == .ignored || item.verdict == .unreadable else {
-            throw ParityError.preflight("\(item.file.cameraName) has a session copy — use verified delete")
+            throw ParityError.preflight("\(item.file.cameraName) has a session copy and requires verified deletion")
         }
         let hash = try? XXHash64.hashFile(item.file.url)
         guard unlink(item.file.url.path) == 0 else { throw ParityError.io("Delete \(item.file.cameraName) from card", errno) }

@@ -12,14 +12,17 @@ fi
 
 "$GEN" --account Parity >/dev/null 2>&1 || true
 PUB=$("$GEN" --account Parity -p)
-PRIV_FILE=$(mktemp)
-"$GEN" --account Parity -x "$PRIV_FILE"
+PRIV_DIR=$(mktemp -d)
+chmod 700 "$PRIV_DIR"
+PRIV_FILE="$PRIV_DIR/sparkle.key"
+"$GEN" --account Parity -x "$PRIV_FILE" >/dev/null
 
 echo "SPARKLE_PUBLIC_KEY  = $PUB"
 echo
-echo "Add both as GitHub secrets (gh secret set …), then delete $PRIV_FILE:"
+echo "Add both as GitHub secrets (gh secret set …), then delete $PRIV_DIR:"
 echo "  gh secret set SPARKLE_PUBLIC_KEY --body '$PUB'"
 echo "  gh secret set SPARKLE_PRIVATE_KEY < '$PRIV_FILE'"
+echo "  rm -rf '$PRIV_DIR'"
 echo
 echo "For local signed builds, add to Config/Secrets.xcconfig:"
 echo "  SPARKLE_PUBLIC_KEY = $PUB"

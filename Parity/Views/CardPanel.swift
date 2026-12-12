@@ -7,87 +7,200 @@ struct CardPanel: View {
     let card: CardModel
     @State private var confirmDelete = false
     @State private var confirmOther = false
-    @State private var showDetails = false
+    @State private var showAnomalies = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+
             switch card.phase {
             case .scanning(let done, let total):
-                progress(total == 0 ? "Reading card…" : "Reading card · \(done.formatted()) of \(total.formatted())", done, total)
+                progress(
+                    total == 0
+                        ? "Scanning card…"
+                        : "Scanning card (\(done.formatted()) of \(total.formatted()))…",
+                    done, total
+                )
             case .working(let label, let done, let total):
-                progress("\(label) · \(done) of \(total)", done, total)
+                progress("\(label) (\(done.formatted()) of \(total.formatted()))…", done, total)
             case .ejecting:
                 progress("Ejecting…", 0, 0)
             case .failed(let msg):
-                Label(msg, systemImage: "xmark.octagon").font(.caption).foregroundStyle(.red)
+                Label(msg, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             case .ready:
                 EmptyView()
             }
-            if let r = card.report { summary(r) }
+
+            if let r = card.report {
+                summary(r)
+            }
+
             if let msg = card.lastResult, !card.isBusy {
-                Label(msg, systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+                Label(msg, systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+
             if !card.errors.isEmpty {
-                DisclosureGroup("\(Fmt.plural(card.errors.count, "problem"))") {
-                    ForEach(card.errors, id: \.self) { Text($0).font(.caption2).textSelection(.enabled) }
+                DisclosureGroup(Fmt.plural(card.errors.count, "Error")) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(card.errors, id: \.self) {
+                            Text($0)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
-                .font(.caption).foregroundStyle(.red)
+                .font(.caption)
+                .foregroundStyle(.red)
             }
-            if let r = card.report, case .ready = card.phase { actions(r) }
-            if let gate = model.gate(for: card) { gateView(gate) }
+
+            if let r = card.report, case .ready = card.phase {
+                actions(r)
+            }
+
+            if let gate = model.gate(for: card) {
+                Divider()
+                gateView(gate)
+            }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+        .popoverGroup(padding: 10)
     }
 
+    // MARK: Header
+
     private var header: some View {
-        HStack {
+        HStack(spacing: 8) {
             Image(systemName: "sdcard.fill")
-            VStack(alignment: .leading, spacing: 0) {
-                Text(card.ref.name).font(.subheadline.weight(.semibold))
-                if let r = card.report, let span = r.span {
-                    Text("\(Fmt.day.string(from: span.lowerBound)) \(Fmt.range(span.lowerBound, span.upperBound)) · \(bodyLabels(r))")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(card.ref.name)
+                    .font(.subheadline.weight(.semibold))
+                if let r = card.report, let subtitle = cardSubtitle(r) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
                 }
             }
             Spacer()
-            Button { model.eject(card) } label: { Image(systemName: "eject") }
-                .buttonStyle(.borderless).disabled(card.isBusy).help("Eject")
+            Button {
+                model.eject(card)
+            } label: {
+                Image(systemName: "eject")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(card.isBusy)
+            .help("Eject \(card.ref.name)")
         }
     }
 
-    private func bodyLabels(_ r: CardReport) -> String {
-        Set(r.relevant.compactMap { $0.file.metadata?.bodyLabel }).sorted().joined(separator: ", ")
+    private func cardSubtitle(_ r: CardReport) -> String? {
+        var parts: [String] = []
+        if let span = r.span {
+            parts.append("\(Fmt.day.string(from: span.lowerBound)), \(Fmt.range(span.lowerBound, span.upperBound))")
+        }
+        let bodies = Set(r.relevant.compactMap { $0.file.metadata?.bodyLabel }).sorted().joined(separator: ", ")
+        if !bodies.isEmpty { parts.append(bodies) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func progress(_ label: String, _ done: Int, _ total: Int) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if total > 0 { ProgressView(value: Double(done), total: Double(total)) } else { ProgressView().progressViewStyle(.linear) }
-            Text(label).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            if total > 0 {
+                ProgressView(value: Double(done), total: Double(total))
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
         }
     }
 
+    // MARK: Summary
+
+    private struct CountRow: Identifiable {
+        let id: String
+        let title: String
+        let count: Int
+        let tint: Color
+        let emphasized: Bool
+    }
+
+    private func summaryRows(_ r: CardReport) -> [CountRow] {
+        let anomalyCount = r.count(.anomaly) + r.count(.unreadable)
+        let all: [CountRow] = [
+            CountRow(id: "repair", title: "Incomplete", count: r.count(.repair), tint: .red, emphasized: true),
+            CountRow(id: "missing", title: "Missing", count: r.count(.missing), tint: .orange, emphasized: true),
+            CountRow(id: "anomaly", title: anomalyCount == 1 ? "Anomaly" : "Anomalies", count: anomalyCount, tint: .orange, emphasized: true),
+            CountRow(id: "intact", title: "In Session", count: r.count(.intact), tint: .primary, emphasized: false),
+            CountRow(id: "trashed", title: "In Trash", count: r.count(.trashed), tint: .secondary, emphasized: false),
+            CountRow(id: "ignored", title: "Other Shoots", count: r.count(.ignored), tint: .secondary, emphasized: false),
+        ]
+        return all.filter { $0.count > 0 }
+    }
+
     private func summary(_ r: CardReport) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                ForEach([Verdict.intact, .trashed, .repair, .missing, .anomaly, .ignored], id: \.self) { v in
-                    Chip(count: v == .anomaly ? r.count(.anomaly) + r.count(.unreadable) : r.count(v), title: v.title, color: v.color)
+        let rows = summaryRows(r)
+        let flagged = r.items.filter { $0.verdict == .anomaly || $0.verdict == .unreadable }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if rows.isEmpty {
+                Text("No frames found on this card.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(rows) { row in
+                        HStack {
+                            Text(row.title)
+                                .font(.callout)
+                                .foregroundStyle(row.emphasized ? .primary : .secondary)
+                            Spacer()
+                            Text(row.count.formatted())
+                                .font(.callout.weight(row.emphasized ? .semibold : .regular))
+                                .foregroundStyle(row.tint)
+                                .monospacedDigit()
+                        }
+                    }
                 }
             }
-            let flagged = r.items.filter { $0.verdict == .anomaly || $0.verdict == .unreadable }
+
             if !flagged.isEmpty {
-                DisclosureGroup(isExpanded: $showDetails) {
-                    VStack(alignment: .leading, spacing: 3) {
+                DisclosureGroup(isExpanded: $showAnomalies) {
+                    VStack(alignment: .leading, spacing: 4) {
                         ForEach(flagged) { i in
-                            Text("\(i.file.cameraName): \(i.note ?? i.verdict.title)").font(.caption2).textSelection(.enabled)
+                            Text("\(i.file.cameraName): \(i.note ?? i.verdict.title)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
-                        Button("Mark Reviewed") { model.acknowledge(flagged) }.controlSize(.small)
+                        Button("Mark Reviewed") { model.acknowledge(flagged) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 2)
                     }
-                } label: { Text("Anomalies").font(.caption) }
+                    .padding(.top, 2)
+                } label: {
+                    Text("Review Details")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
+
+    // MARK: Actions
 
     @ViewBuilder private func actions(_ r: CardReport) -> some View {
         let repair = r.count(.repair)
@@ -98,87 +211,121 @@ struct CardPanel: View {
         let others = model.otherShootItems(card)
         let clearable = deletable.count + skipped.count
 
-        VStack(alignment: .leading, spacing: 6) {
-            if repair > 0 {
-                Button {
-                    model.repairAll(card)
-                } label: {
-                    Label("Rebuild \(Fmt.plural(repair, "proxy file"))", systemImage: "wrench.and.screwdriver")
-                        .frame(maxWidth: .infinity)
+        let hasAnyAction = repair > 0
+            || !missing.isEmpty
+            || (model.settings.hashVerifyAll && !unverified.isEmpty)
+            || (model.settings.allowCardDeletion && (clearable > 0 || !others.isEmpty))
+
+        if hasAnyAction {
+            VStack(alignment: .leading, spacing: 6) {
+                if repair > 0 {
+                    Button {
+                        model.repairAll(card)
+                    } label: {
+                        Text("Repair \(Fmt.plural(repair, "Incomplete File"))")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if model.captureOne.isRunning {
+                        Text("Edits and ratings are preserved. Previews refresh when Capture One quits.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .buttonStyle(.borderedProminent).tint(.red)
-                if model.captureOne.isRunning {
-                    Text("Files are replaced atomically under their Capture One names, so edits and ratings stay. Previews refresh when Capture One quits.")
-                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+                if !missing.isEmpty {
+                    Button {
+                        model.reviewCardID = card.id
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "missing")
+                    } label: {
+                        Text("Review \(Fmt.plural(missing.count, "Missing Frame"))…")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
-            }
-            if !missing.isEmpty {
-                Button {
-                    model.reviewCardID = card.id
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "missing")
-                } label: {
-                    Label("Review \(Fmt.plural(missing.count, "missing shot"))…", systemImage: "photo.stack").frame(maxWidth: .infinity)
+
+                if model.settings.hashVerifyAll && !unverified.isEmpty {
+                    Button {
+                        model.verifyAll(card)
+                    } label: {
+                        Text("Verify \(Fmt.plural(unverified.count, "Frame"))")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
-            }
-            if model.settings.hashVerifyAll && !unverified.isEmpty {
-                Button {
-                    model.verifyAll(card)
-                } label: {
-                    Label("Verify \(Fmt.plural(unverified.count, "shot")) with xxHash64", systemImage: "checkmark.shield").frame(maxWidth: .infinity)
+
+                if model.settings.allowCardDeletion && clearable > 0 {
+                    Button(role: .destructive) {
+                        confirmDelete = true
+                    } label: {
+                        Text("Clear \(Fmt.plural(clearable, "Frame")) from Card…")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog(
+                        "Clear \(Fmt.plural(clearable, "Frame")) from \(card.ref.name)?",
+                        isPresented: $confirmDelete
+                    ) {
+                        Button("Clear Card", role: .destructive) { model.deleteVerified(card) }
+                    } message: {
+                        Text(deleteMessage(verified: deletable.count, skipped: skipped.count))
+                    }
                 }
-                .buttonStyle(.bordered)
-            }
-            if model.settings.allowCardDeletion && clearable > 0 {
-                Button(role: .destructive) {
-                    confirmDelete = true
-                } label: {
-                    Label("Clear \(Fmt.plural(clearable, "shot")) from Card", systemImage: "trash").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .confirmationDialog("Delete \(clearable) shots from \(card.ref.name)?", isPresented: $confirmDelete) {
-                    Button("Delete from Card", role: .destructive) { model.deleteVerified(card) }
-                } message: {
-                    Text(deleteMessage(verified: deletable.count, skipped: skipped.count))
-                }
-            }
-            if model.settings.allowCardDeletion && !others.isEmpty && clearable == 0 {
-                Button(role: .destructive) {
-                    confirmOther = true
-                } label: {
-                    Label("Delete \(Fmt.plural(others.count, "file")) from Other Shoots", systemImage: "trash.slash").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .confirmationDialog("Delete \(others.count) files from other shoots?", isPresented: $confirmOther) {
-                    Button("Delete Permanently", role: .destructive) { model.deleteOtherShoots(card) }
-                } message: {
-                    Text("These are from days outside this project, so Parity can't confirm they're backed up anywhere. Only continue if you know that job is safe.")
+
+                if model.settings.allowCardDeletion && !others.isEmpty && clearable == 0 {
+                    Button(role: .destructive) {
+                        confirmOther = true
+                    } label: {
+                        Text("Remove \(Fmt.plural(others.count, "File")) from Other Shoots…")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog(
+                        "Remove \(Fmt.plural(others.count, "File")) from Other Shoots?",
+                        isPresented: $confirmOther
+                    ) {
+                        Button("Remove Permanently", role: .destructive) { model.deleteOtherShoots(card) }
+                    } message: {
+                        Text("These files are outside this project's shoot days and cannot be verified. Make sure they are backed up elsewhere before continuing.")
+                    }
                 }
             }
         }
     }
 
     private func deleteMessage(verified: Int, skipped: Int) -> String {
-        var m = model.settings.hashBeforeDelete
-            ? "\(verified) shots are compared byte-for-byte (xxHash64) with their intact session copies first; anything that doesn't match stays on the card."
-            : "\(verified) shots have their session copies re-checked as intact CR3s first; anything that isn't stays on the card."
+        var message = model.settings.hashBeforeDelete
+            ? "Each session copy is verified byte-for-byte before its card file is removed. Any file that does not match stays on the card."
+            : "Each session copy is rechecked before its card file is removed. Any unverified file stays on the card."
         if skipped > 0 {
-            m += "\n\n\(skipped) shot\(skipped == 1 ? " you skipped in review is" : "s you skipped in review are") not in any session — this card holds the only copy."
+            let verb = skipped == 1 ? "exists" : "exist"
+            message += "\n\n\(Fmt.plural(skipped, "skipped frame")) \(verb) only on this card and will be permanently deleted."
         }
-        return m
+        return message
     }
+
+    // MARK: Format Gate
 
     private func gateView(_ gate: FormatGate) -> some View {
         Group {
             if gate.isSafe {
-                Label("Safe to format", systemImage: "checkmark.seal.fill")
-                    .font(.callout.weight(.semibold)).foregroundStyle(.green)
+                Label("Safe to Format", systemImage: "checkmark.circle.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.green)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Not safe to format yet", systemImage: "hand.raised.fill")
-                        .font(.callout.weight(.semibold)).foregroundStyle(.orange)
-                    ForEach(gate.blockers, id: \.self) { Text("• \($0)").font(.caption).foregroundStyle(.secondary) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Not Ready to Format", systemImage: "exclamationmark.circle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                    ForEach(gate.blockers, id: \.self) { blocker in
+                        Text(blocker)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 22)
+                    }
                 }
             }
         }

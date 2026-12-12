@@ -31,7 +31,7 @@
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Parity asks Capture One which session is open so it can watch it for incomplete transfers.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Parity reads camera cards to verify every shot reached your Capture One session.</string>
+	<string>Parity reads memory cards to verify every frame reached your Capture One session.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>Parity checks Capture One sessions stored on your Desktop.</string>
 	<key>NSDocumentsFolderUsageDescription</key>

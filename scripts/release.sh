@@ -1,32 +1,79 @@
 #!/usr/bin/env bash
-# Parity release pipeline. Used by .github/workflows/release.yml; also runnable locally.
+# Parity release pipeline. Used by .github/workflows/release.yml and runnable locally on macOS.
 #
-#   VERSION=v0.2.0 TEAM_ID=XXXXXXXXXX SPARKLE_PUBLIC_KEY=... ./scripts/release.sh build
-#   ASC_KEY_ID=... ASC_ISSUER_ID=... ASC_KEY_P8="$(cat AuthKey.p8)" ./scripts/release.sh notarize
-#   SPARKLE_PRIVATE_KEY=... ./scripts/release.sh appcast
+#   VERSION=v0.2.0 ./scripts/release.sh build
+#   VERSION=v0.2.0 ./scripts/release.sh notarize   # uses NOTARY_PROFILE or ASC_KEY_*
+#   VERSION=v0.2.0 ./scripts/release.sh dsym       # uses SENTRY_ORG + SENTRY_PROJECT
+#   VERSION=v0.2.0 ./scripts/release.sh appcast    # uses SPARKLE_PRIVATE_KEY or Keychain (--account Parity)
+#   VERSION=v0.2.0 ./scripts/release.sh all
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 REPO="bencolson/Parity"
-VERSION="${VERSION:?set VERSION, e.g. v0.2.0}"
-MARKETING="${VERSION#v}"
-BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(date +%Y%m%d%H%M)}}"
 OUT=build
 ARCHIVE="$OUT/Parity.xcarchive"
 APP="$OUT/export/Parity.app"
+SECRETS="Config/Secrets.xcconfig"
+
+# Read a key from Config/Secrets.xcconfig if present, expanding xcconfig URL escape /$()/ -> //.
+read_xcconfig() {
+  local key="$1"
+  [ -f "$SECRETS" ] || return 0
+  awk -F'=' -v k="$key" '
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+      sub("^[^=]*=[[:space:]]*", "")
+      sub("[[:space:]]*$", "")
+      gsub("/\\$\\(\\)/", "//")
+      print
+      exit
+    }
+  ' "$SECRETS"
+}
+
+detect_team_id() {
+  security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*Developer ID Application:.*(\([A-Z0-9]\{10\}\)).*/\1/p' \
+    | head -1
+}
+
+VERSION="${VERSION:-v$(awk -F'"' '/MARKETING_VERSION:/ { print $2; exit }' project.yml)}"
+MARKETING="${VERSION#v}"
+BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(date +%Y%m%d%H%M)}}"
 ZIP="$OUT/Parity-$MARKETING.zip"
 
+TEAM_ID="${TEAM_ID:-$(read_xcconfig DEVELOPMENT_TEAM)}"
+[ -n "$TEAM_ID" ] || TEAM_ID="$(detect_team_id)"
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-$(read_xcconfig SPARKLE_PUBLIC_KEY)}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-$(read_xcconfig NOTARY_PROFILE)}"
+SENTRY_DSN="${SENTRY_DSN:-$(read_xcconfig SENTRY_DSN)}"
+SENTRY_ORG="${SENTRY_ORG:-$(read_xcconfig SENTRY_ORG)}"
+SENTRY_PROJECT="${SENTRY_PROJECT:-$(read_xcconfig SENTRY_PROJECT)}"
+
 build() {
-  : "${TEAM_ID:?}" "${SPARKLE_PUBLIC_KEY:?}"
+  : "${TEAM_ID:?set TEAM_ID or install a Developer ID Application certificate in your keychain}"
   mkdir -p "$OUT"
   xcodegen generate
-  xcodebuild -project Parity.xcodeproj -scheme Parity -configuration Release \
-    -archivePath "$ARCHIVE" -derivedDataPath "$OUT/dd" \
-    DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Developer ID Application" \
-    MARKETING_VERSION="$MARKETING" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-    SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" SENTRY_DSN="${SENTRY_DSN:-}" \
-    OTHER_CODE_SIGN_FLAGS="--timestamp" \
-    archive
+
+  local args=(
+    -project Parity.xcodeproj
+    -scheme Parity
+    -configuration Release
+    -archivePath "$ARCHIVE"
+    -derivedDataPath "$OUT/dd"
+    DEVELOPMENT_TEAM="$TEAM_ID"
+    CODE_SIGN_STYLE=Manual
+    CODE_SIGN_IDENTITY="Developer ID Application"
+    MARKETING_VERSION="$MARKETING"
+    CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+    DEBUG_INFORMATION_FORMAT=dwarf-with-dsym
+    OTHER_CODE_SIGN_FLAGS="--timestamp"
+  )
+  [ -n "$SPARKLE_PUBLIC_KEY" ] && args+=(SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY")
+  [ -n "$SENTRY_DSN" ] && args+=(SENTRY_DSN="$SENTRY_DSN")
+
+  rm -rf "$ARCHIVE"
+  xcodebuild "${args[@]}" archive
+
   cat > "$OUT/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -37,39 +84,115 @@ build() {
   <key>signingCertificate</key><string>Developer ID Application</string>
 </dict></plist>
 EOF
+
+  rm -rf "$OUT/export"
   xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$OUT/export" -exportOptionsPlist "$OUT/ExportOptions.plist"
   codesign --verify --deep --strict --verbose=2 "$APP"
+
+  local dsyms="$ARCHIVE/dSYMs"
+  if [ ! -d "$dsyms/Parity.app.dSYM" ]; then
+    echo "error: expected dSYM missing at $dsyms/Parity.app.dSYM" >&2
+    exit 1
+  fi
+  echo "Verified dSYM: $dsyms/Parity.app.dSYM"
+  dwarfdump --uuid "$dsyms/Parity.app.dSYM"
+}
+
+dsym() {
+  local dsyms="$ARCHIVE/dSYMs"
+  if [ ! -d "$dsyms" ]; then
+    echo "error: no dSYMs directory at $dsyms — run './scripts/release.sh build' first" >&2
+    exit 1
+  fi
+  if ! command -v sentry-cli >/dev/null 2>&1; then
+    echo "error: sentry-cli not found (brew install getsentry/tools/sentry-cli)" >&2
+    exit 1
+  fi
+  : "${SENTRY_ORG:?set SENTRY_ORG in the environment or Config/Secrets.xcconfig}"
+  : "${SENTRY_PROJECT:?set SENTRY_PROJECT in the environment or Config/Secrets.xcconfig}"
+
+  SENTRY_ORG="$SENTRY_ORG" SENTRY_PROJECT="$SENTRY_PROJECT" \
+    sentry-cli debug-files upload --include-sources "$dsyms"
 }
 
 notarize() {
-  : "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
-  local key="$OUT/AuthKey.p8"
-  printf '%s' "$ASC_KEY_P8" > "$key"
+  if [ ! -d "$APP" ]; then
+    echo "error: exported app not found at $APP — run './scripts/release.sh build' first" >&2
+    exit 1
+  fi
+  rm -f "$OUT/notarize.zip" "$ZIP"
   ditto -c -k --keepParent "$APP" "$OUT/notarize.zip"
-  xcrun notarytool submit "$OUT/notarize.zip" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
+  if [ -n "$NOTARY_PROFILE" ]; then
+    xcrun notarytool submit "$OUT/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  else
+    : "${ASC_KEY_ID:?set NOTARY_PROFILE or ASC_KEY_ID/ASC_ISSUER_ID/ASC_KEY_P8}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
+    local key="$OUT/AuthKey.p8"
+    printf '%s' "$ASC_KEY_P8" > "$key"
+    trap 'rm -f "$key"' RETURN
+    xcrun notarytool submit "$OUT/notarize.zip" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
+  fi
+  rm -f "$OUT/notarize.zip"
   xcrun stapler staple "$APP"
-  rm -f "$key" "$OUT/notarize.zip"
+  xcrun stapler validate "$APP"
+  spctl --assess --type exec --verbose=2 "$APP"
   ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+  echo "Notarized archive: $ZIP"
 }
 
 appcast() {
-  : "${SPARKLE_PRIVATE_KEY:?}"
-  local tools="$OUT/sparkle"
-  if [ ! -x "$tools/bin/generate_appcast" ]; then
-    mkdir -p "$tools"
-    local ver
-    ver=$(grep -A3 'Sparkle' project.yml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-    curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/$ver/Sparkle-$ver.tar.xz" | tar -xJ -C "$tools"
+  if [ ! -f "$ZIP" ]; then
+    echo "error: notarized zip not found at $ZIP — run './scripts/release.sh notarize' first" >&2
+    exit 1
   fi
+  local bin
+  bin=$(find "$OUT/dd" .build ~/Library/Developer/Xcode/DerivedData -path '*artifacts/sparkle/Sparkle/bin/generate_appcast' -type f 2>/dev/null | head -1 || true)
+  if [ -z "$bin" ]; then
+    local tools="$OUT/sparkle"
+    if [ ! -x "$tools/bin/generate_appcast" ]; then
+      mkdir -p "$tools"
+      local ver
+      ver=$(grep -A3 'Sparkle' project.yml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+      curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/$ver/Sparkle-$ver.tar.xz" | tar -xJ -C "$tools"
+    fi
+    bin="$tools/bin/generate_appcast"
+  fi
+
   local stage="$OUT/appcast-stage"
   rm -rf "$stage" && mkdir -p "$stage"
   cp "$ZIP" "$stage/"
   # Keep history: start from the currently published appcast if there is one.
   curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$stage/appcast.xml" || true
-  printf '%s' "$SPARKLE_PRIVATE_KEY" | "$tools/bin/generate_appcast" --ed-key-file - \
-    --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
-    --link "https://github.com/$REPO" "$stage"
+  if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
+    printf '%s' "$SPARKLE_PRIVATE_KEY" | "$bin" --ed-key-file - \
+      --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+      --link "https://github.com/$REPO" "$stage"
+  else
+    local gen
+    gen="$(dirname "$bin")/generate_keys"
+    if [ -x "$gen" ]; then
+      local keydir
+      keydir=$(mktemp -d)
+      chmod 700 "$keydir"
+      trap 'rm -rf "$keydir"' RETURN
+      "$gen" --account Parity -x "$keydir/sparkle.key" >/dev/null
+      "$bin" --ed-key-file "$keydir/sparkle.key" \
+        --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+        --link "https://github.com/$REPO" "$stage"
+    else
+      "$bin" --account Parity \
+        --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+        --link "https://github.com/$REPO" "$stage"
+    fi
+  fi
   cp "$stage/appcast.xml" "$OUT/appcast.xml"
+  echo "Generated appcast: $OUT/appcast.xml"
 }
 
-"${1:?usage: release.sh build|notarize|appcast}"
+case "${1:?usage: release.sh build|notarize|dsym|appcast|all}" in
+  build)    build ;;
+  notarize) notarize ;;
+  dsym)     dsym ;;
+  appcast)  appcast ;;
+  all)      build && notarize && dsym && appcast ;;
+  *)        echo "usage: release.sh build|notarize|dsym|appcast|all" >&2; exit 1 ;;
+esac

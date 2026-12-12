@@ -1,7 +1,7 @@
 import SwiftUI
 import ParityCore
 
-/// Visual review of shots that never reached any session, before copying them into Capture/Recovered.
+/// Visual review of frames that did not transfer to any session, before recovering them to Capture/Recovered.
 struct MissingReviewView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -18,21 +18,41 @@ struct MissingReviewView: View {
         VStack(spacing: 0) {
             if let card, !items.isEmpty {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 16)], spacing: 16) {
                         ForEach(items) { tile($0) }
                     }
-                    .padding(16)
+                    .padding(20)
                 }
                 Divider()
                 footer(card)
             } else {
-                ContentUnavailableView("No missing shots", systemImage: "checkmark.circle",
-                                       description: Text("Every shot on this card is accounted for."))
+                ContentUnavailableView(
+                    "No Missing Frames",
+                    systemImage: "checkmark.circle",
+                    description: Text("All frames from this card are accounted for.")
+                )
             }
         }
-        .frame(minWidth: 560, minHeight: 400)
+        .frame(minWidth: 580, minHeight: 420)
+        .navigationTitle(card?.ref.name ?? "Missing Frames")
+        .navigationSubtitle(subtitle)
+        .toolbar {
+            if !items.isEmpty {
+                ToolbarItemGroup {
+                    Button("Select All") { selected = Set(items.map(\.id)) }
+                        .disabled(selected.count == items.count)
+                    Button("Deselect All") { selected = [] }
+                        .disabled(selected.isEmpty)
+                }
+            }
+        }
         .onAppear(perform: selectAll)
         .onChange(of: model.reviewCardID) { initialized = false; selectAll() }
+    }
+
+    private var subtitle: String {
+        guard !items.isEmpty else { return "" }
+        return "\(Fmt.plural(items.count, "missing frame")) · Capture/Recovered"
     }
 
     private func selectAll() {
@@ -45,53 +65,107 @@ struct MissingReviewView: View {
         let isOn = selected.contains(item.id)
         return VStack(alignment: .leading, spacing: 6) {
             Thumbnail(url: item.file.url)
-                .frame(height: 150)
+                .frame(height: 144)
                 .frame(maxWidth: .infinity)
-                .background(Color.black.opacity(0.85))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .background(Color.black.opacity(0.9))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isOn ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: isOn ? 2 : 0.5)
+                )
                 .overlay(alignment: .topTrailing) {
-                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                        .font(.title2).foregroundStyle(isOn ? Color.accentColor : .white).padding(6)
+                    ZStack {
+                        Circle()
+                            .fill(isOn ? Color.accentColor : Color.black.opacity(0.45))
+                            .frame(width: 22, height: 22)
+                        Image(systemName: isOn ? "checkmark" : "circle")
+                            .font(isOn ? .caption.weight(.bold) : .body)
+                            .foregroundStyle(.white)
+                    }
+                    .padding(8)
                 }
-            Text(item.file.cameraName).font(.callout.weight(.medium))
-            if let t = item.realTime {
-                Text("\(Fmt.day.string(from: t)) \(Fmt.time.string(from: t)) · \(item.file.metadata?.bodyLabel ?? "")")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let plan = item.plan {
-                Text("→ \(plan.session.name)/Capture/Recovered").font(.caption).foregroundStyle(.secondary)
-                if let folder = plan.neighborFolder, let b = plan.before {
-                    Text("Shot after \(b) in \(folder)").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.file.cameraName)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+
+                if let meta = metadataLine(item) {
+                    Text(meta)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+
+                if let context = contextLine(item) {
+                    Text(context)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
             }
+            .padding(.horizontal, 2)
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(isOn ? Color.accentColor.opacity(0.1) : .clear))
         .contentShape(Rectangle())
         .onTapGesture {
             if isOn { selected.remove(item.id) } else { selected.insert(item.id) }
         }
     }
 
+    private func metadataLine(_ item: CardItem) -> String? {
+        var parts: [String] = []
+        if let t = item.realTime {
+            parts.append("\(Fmt.day.string(from: t)), \(Fmt.time.string(from: t))")
+        }
+        if let body = item.file.metadata?.bodyLabel, !body.isEmpty {
+            parts.append(body)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func contextLine(_ item: CardItem) -> String? {
+        guard let plan = item.plan else { return nil }
+        var parts: [String] = []
+        if let b = plan.before {
+            parts.append("After \(b)")
+        }
+        if model.sessions.count > 1 {
+            parts.append(plan.session.name)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private func footer(_ card: CardModel) -> some View {
         let chosen = items.filter { selected.contains($0.id) }
         let skipped = items.filter { !selected.contains($0.id) }
-        return HStack {
-            Text("\(chosen.count) of \(items.count) selected").foregroundStyle(.secondary)
-            Button("Select All") { selected = Set(items.map(\.id)) }.buttonStyle(.link)
-            Button("None") { selected = [] }.buttonStyle(.link)
+
+        return HStack(spacing: 10) {
+            Text("\(chosen.count.formatted()) of \(items.count.formatted()) selected")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
             Spacer()
-            Button("Skip \(skipped.count) Unselected") { model.skip(skipped) }
-                .disabled(skipped.isEmpty)
-                .help("Marks them as reviewed (e.g. test shots) so the card can be cleared for format.")
-            Button("Recover \(chosen.count) into Recovered") {
+
+            Button(skipped.isEmpty ? "Skip Unselected" : "Skip \(skipped.count.formatted()) Unselected") {
+                model.skip(skipped)
+            }
+            .buttonStyle(.bordered)
+            .disabled(skipped.isEmpty)
+            .help("Mark unselected frames as reviewed so the card can be cleared for formatting.")
+
+            Button(chosen.isEmpty ? "Recover" : "Recover \(Fmt.plural(chosen.count, "Frame"))") {
                 model.recover(chosen, from: card)
                 if skipped.isEmpty { dismiss() }
             }
+            .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
             .disabled(chosen.isEmpty || card.isBusy)
         }
-        .padding(12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
     }
 }
 
@@ -102,9 +176,12 @@ struct Thumbnail: View {
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image).resizable().scaledToFit()
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView()
+                    .controlSize(.small)
             }
         }
         .task(id: url) {

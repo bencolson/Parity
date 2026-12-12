@@ -72,7 +72,7 @@ public enum Reconciler {
             if ins.health != .intact {
                 // Card copy itself is damaged; never use it as a repair source.
                 item.verdict = candidates.isEmpty && !project.window.contains(real) ? .ignored : .unreadable
-                item.note = "Card file is \(ins.health.rawValue)"
+                item.note = Self.cardHealthNote(ins.health)
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
                 item.verdict = .intact; item.match = hit
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket == .trash }) {
@@ -81,13 +81,15 @@ public enum Reconciler {
                 item.verdict = .repair; item.match = stub
             } else if let bad = candidates.first(where: { $0.health == .corrupt || $0.health == .truncated }) {
                 item.verdict = .anomaly; item.match = bad
-                item.note = "Session copy is \(bad.health?.rawValue ?? "damaged") (not a proxy stub)"
+                item.note = bad.health == .truncated ? "Session copy is truncated" : "Session copy is corrupted"
             } else if let other = project.byMoment[key.moment]?.first {
                 item.verdict = .anomaly; item.match = other
-                item.note = "Same moment and body, different size (\(other.size) vs \(f.size) bytes)"
+                let s1 = ByteCountFormatter.string(fromByteCount: Int64(other.size), countStyle: .file)
+                let s2 = ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)
+                item.note = "Size mismatch with session copy (\(s1) vs. \(s2))"
             } else if !candidates.isEmpty, let offline = candidates.first(where: \.isOffline) {
                 item.verdict = .anomaly; item.match = offline
-                item.note = "Session copy is online-only; download it to verify"
+                item.note = "Session copy is stored online only"
             } else if !project.window.contains(real) {
                 item.verdict = .ignored
             } else {
@@ -138,6 +140,16 @@ public enum Reconciler {
                             before: before?.url.lastPathComponent, after: after?.url.lastPathComponent)
     }
 
+    private static func cardHealthNote(_ health: FileHealth) -> String {
+        switch health {
+        case .intact: return "Intact"
+        case .proxyStub: return "Card file is incomplete"
+        case .corrupt: return "Card file is corrupted"
+        case .truncated: return "Card file is truncated"
+        case .notCR3: return "Unrecognized file format"
+        }
+    }
+
     /// "Safe to Format" gate for one card.
     public static func gate(_ r: CardReport, resolutions: [String: Set<ResolutionAction>], requireHashVerification: Bool) -> FormatGate {
         var blockers: [String] = []
@@ -145,17 +157,18 @@ public enum Reconciler {
             i.file.key.map { resolutions[$0.description]?.contains(a) == true } ?? false
         }
         let repair = r.count(.repair)
-        if repair > 0 { blockers.append("\(repair) proxy file\(repair == 1 ? "" : "s") still to rebuild") }
+        if repair > 0 { blockers.append("\(repair) incomplete \(repair == 1 ? "file" : "files") to repair") }
         let missing = r.items(.missing).filter { !resolved($0, .skipped) }.count
-        if missing > 0 { blockers.append("\(missing) missing shot\(missing == 1 ? "" : "s") to review") }
+        if missing > 0 { blockers.append("\(missing) missing \(missing == 1 ? "frame" : "frames") to review") }
         let anomalies = r.items.filter { ($0.verdict == .anomaly || $0.verdict == .unreadable) && !resolved($0, .acknowledged) }.count
-        if anomalies > 0 { blockers.append("\(anomalies) anomal\(anomalies == 1 ? "y" : "ies") to review") }
+        if anomalies > 0 { blockers.append("\(anomalies) \(anomalies == 1 ? "anomaly" : "anomalies") to review") }
         if !r.stubsNotOnCard.isEmpty {
-            blockers.append("\(r.stubsNotOnCard.count) proxy file\(r.stubsNotOnCard.count == 1 ? "" : "s") in this card's time range aren't on it — check the other slot")
+            let n = r.stubsNotOnCard.count
+            blockers.append("\(n) incomplete \(n == 1 ? "file" : "files") from this time range not on this card")
         }
         if requireHashVerification {
             let unverified = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !resolved($0, .verified) }.count
-            if unverified > 0 { blockers.append("\(unverified) shot\(unverified == 1 ? "" : "s") not yet xxHash-verified") }
+            if unverified > 0 { blockers.append("\(unverified) \(unverified == 1 ? "frame" : "frames") not yet verified") }
         }
         return FormatGate(blockers: blockers)
     }
