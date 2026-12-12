@@ -35,7 +35,9 @@ targets:
     platform: macOS
     sources:
       - path: Parity
-        excludes: [Info.plist, Parity.entitlements]
+        excludes: [Info.plist, Parity.entitlements, Parity.icon]
+      - path: Parity/Parity.icon
+        type: file
     configFiles:
       Debug: Config/Parity.xcconfig
       Release: Config/Parity.xcconfig
@@ -48,6 +50,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bencolson.Parity
         PRODUCT_NAME: Parity
+        ASSETCATALOG_COMPILER_APPICON_NAME: Parity
         CODE_SIGN_ENTITLEMENTS: Parity/Parity.entitlements
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: Parity/Info.plist

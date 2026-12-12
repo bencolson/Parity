@@ -158,11 +158,18 @@ final class AppModel {
         (project?.clock.bodies.values.filter(\.isSignificant) ?? []).sorted { $0.label < $1.label }
     }
 
-    var statusSymbol: String {
-        if cards.contains(where: \.isBusy) { return "sdcard.fill" }
-        if !settledStubs.isEmpty { return "exclamationmark.triangle.fill" }
-        if sessions.isEmpty { return "equal.circle" }
-        return "equal.circle.fill"
+    enum StatusIcon: Equatable {
+        case idle
+        case active
+        case busy
+        case alert
+    }
+
+    var statusIcon: StatusIcon {
+        if cards.contains(where: \.isBusy) { return .busy }
+        if !settledStubs.isEmpty { return .alert }
+        if sessions.isEmpty { return .idle }
+        return .active
     }
 
     func gate(for card: CardModel) -> FormatGate? {

@@ -8,7 +8,7 @@ import ParityCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     private var statusItem: NSStatusItem?
-    private var lastSymbol: String?
+    private var lastIcon: AppModel.StatusIcon?
     private lazy var popover: NSPopover = makePopover()
     private var settingsWindow: NSWindow?
     private var missingWindow: NSWindow?
@@ -93,27 +93,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(togglePopover(_:))
         }
         statusItem = item
-        updateStatusIcon(model.statusSymbol)
+        updateStatusIcon(model.statusIcon)
     }
 
     private func observeStatusSymbol() {
         withObservationTracking {
-            _ = model.statusSymbol
+            _ = model.statusIcon
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateStatusIcon(self.model.statusSymbol)
+                self.updateStatusIcon(self.model.statusIcon)
                 self.observeStatusSymbol()
             }
         }
     }
 
-    private func updateStatusIcon(_ symbol: String) {
-        guard symbol != lastSymbol, let button = statusItem?.button else { return }
-        lastSymbol = symbol
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Parity")
-        image?.isTemplate = true
-        button.image = image
+    private func updateStatusIcon(_ icon: AppModel.StatusIcon) {
+        guard icon != lastIcon, let button = statusItem?.button else { return }
+        lastIcon = icon
+        switch icon {
+        case .idle, .active:
+            if let img = NSImage(named: "MenuBarIcon")?.copy() as? NSImage {
+                img.size = NSSize(width: 18, height: 18)
+                img.isTemplate = true
+                button.image = img
+            } else {
+                let fallback = NSImage(systemSymbolName: icon == .idle ? "equal.circle" : "equal.circle.fill", accessibilityDescription: "Parity")
+                fallback?.isTemplate = true
+                button.image = fallback
+            }
+            button.appearsDisabled = (icon == .idle)
+        case .busy:
+            let img = NSImage(systemSymbolName: "sdcard.fill", accessibilityDescription: "Parity — Scanning Card")
+            img?.isTemplate = true
+            button.image = img
+            button.appearsDisabled = false
+        case .alert:
+            let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Parity — Incomplete Transfers")
+            img?.isTemplate = true
+            button.image = img
+            button.appearsDisabled = false
+        }
     }
 
     private func makePopover() -> NSPopover {

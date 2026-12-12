@@ -1,0 +1,93 @@
+{
+  "fill" : {
+    "automatic-gradient" : "srgb:0.23015,0.25758,0.33987,1.00000"
+  },
+  "groups" : [
+    {
+      "blur-material" : null,
+      "layers" : [
+        {
+          "image-name" : "parity-pupil.svg",
+          "name" : "parity-pupil"
+        },
+        {
+          "fill" : {
+            "solid" : "srgb:0.79441,0.79441,0.79441,1.00000"
+          },
+          "image-name" : "parity-eye.svg",
+          "name" : "parity-eye"
+        },
+        {
+          "blend-mode" : "overlay",
+          "fill" : {
+            "linear-gradient" : [
+              "extended-gray:1.00000,1.00000",
+              "extended-srgb:1.00000,0.80000,0.00000,1.00000"
+            ]
+          },
+          "glass" : true,
+          "hidden" : false,
+          "image-name" : "parity-menubar.svg",
+          "name" : "parity-tint",
+          "opacity" : 0.29
+        },
+        {
+          "fill" : {
+            "automatic-gradient" : "srgb:0.79885,0.79885,0.79885,1.00000"
+          },
+          "image-name" : "parity-cheek.svg",
+          "name" : "parity-cheek",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "fill" : {
+            "automatic-gradient" : "srgb:0.94332,0.79612,0.66345,1.00000"
+          },
+          "hidden" : false,
+          "image-name" : "parity-beak.svg",
+          "name" : "parity-beak"
+        },
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "extended-srgb:1.00000,0.21961,0.23529,1.00000",
+              "extended-srgb:0.00000,0.53333,1.00000,1.00000"
+            ]
+          },
+          "image-name" : "parity-menubar.svg",
+          "name" : "parity-base"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Group",
+      "position" : {
+        "scale" : 1.67,
+        "translation-in-points" : [
+          0,
+          0
+        ]
+      },
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.5
+      },
+      "specular" : false,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.5
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}
