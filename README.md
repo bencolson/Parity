@@ -34,3 +34,5 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 ## License
 
 Parity is licensed under the [GNU General Public License v3.0](LICENSE). It is free to use on personal and commercial shoots. For commercial licensing in closed-source products, please get in touch.
+
+Parity is an independent project and is not affiliated with, endorsed by, or sponsored by Capture One A/S or Canon Inc.
