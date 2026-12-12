@@ -162,12 +162,14 @@ final class AppModel {
         case idle
         case active
         case busy
+        case warning
         case alert
     }
 
     var statusIcon: StatusIcon {
-        if cards.contains(where: \.isBusy) { return .busy }
         if !settledStubs.isEmpty { return .alert }
+        if cards.contains(where: \.isBusy) || isVerifyingBackups { return .busy }
+        if settings.detectDroppedFrames && !gaps.isEmpty { return .warning }
         if sessions.isEmpty { return .idle }
         return .active
     }

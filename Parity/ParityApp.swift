@@ -8,6 +8,7 @@ import ParityCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     private var statusItem: NSStatusItem?
+    private var statusDot: StatusDotView?
     private var lastIcon: AppModel.StatusIcon?
     private lazy var popover: NSPopover = makePopover()
     private var settingsWindow: NSWindow?
@@ -91,6 +92,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let button = item.button {
             button.target = self
             button.action = #selector(togglePopover(_:))
+            if let img = NSImage(named: "MenuBarIcon")?.copy() as? NSImage {
+                img.size = NSSize(width: 18, height: 18)
+                img.isTemplate = true
+                button.image = img
+            } else {
+                let fallback = NSImage(systemSymbolName: "equal.circle", accessibilityDescription: "Parity")
+                fallback?.isTemplate = true
+                button.image = fallback
+            }
+
+            let dot = StatusDotView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.widthAnchor.constraint(equalToConstant: 6),
+                dot.heightAnchor.constraint(equalToConstant: 6),
+                dot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3),
+                dot.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -3),
+            ])
+            statusDot = dot
         }
         statusItem = item
         updateStatusIcon(model.statusIcon)
@@ -111,28 +132,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusIcon(_ icon: AppModel.StatusIcon) {
         guard icon != lastIcon, let button = statusItem?.button else { return }
         lastIcon = icon
+        button.appearsDisabled = (icon == .idle)
         switch icon {
         case .idle, .active:
-            if let img = NSImage(named: "MenuBarIcon")?.copy() as? NSImage {
-                img.size = NSSize(width: 18, height: 18)
-                img.isTemplate = true
-                button.image = img
-            } else {
-                let fallback = NSImage(systemSymbolName: icon == .idle ? "equal.circle" : "equal.circle.fill", accessibilityDescription: "Parity")
-                fallback?.isTemplate = true
-                button.image = fallback
-            }
-            button.appearsDisabled = (icon == .idle)
+            statusDot?.color = nil
+            button.setAccessibilityLabel("Parity")
         case .busy:
-            let img = NSImage(systemSymbolName: "sdcard.fill", accessibilityDescription: "Parity — Scanning Card")
-            img?.isTemplate = true
-            button.image = img
-            button.appearsDisabled = false
+            statusDot?.color = .controlAccentColor
+            button.setAccessibilityLabel("Parity — Working")
+        case .warning:
+            statusDot?.color = .systemOrange
+            button.setAccessibilityLabel("Parity — Dropped Frames")
         case .alert:
-            let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Parity — Incomplete Transfers")
-            img?.isTemplate = true
-            button.image = img
-            button.appearsDisabled = false
+            statusDot?.color = .systemRed
+            button.setAccessibilityLabel("Parity — Incomplete Transfers")
         }
     }
 
@@ -290,5 +303,32 @@ private final class SettingsTabViewController: NSTabViewController {
 private extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+/// Non-interactive colored status dot overlay for the menu bar icon (keeps the icon itself a pure template).
+@MainActor
+private final class StatusDotView: NSView {
+    var color: NSColor? {
+        didSet {
+            isHidden = (color == nil)
+            needsDisplay = true
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let color else { return }
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
     }
 }
