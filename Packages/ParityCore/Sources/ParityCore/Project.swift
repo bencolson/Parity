@@ -65,8 +65,10 @@ public enum SessionLocator {
 
     /// Walks up from a file or folder to the session folder containing a `.cosessiondb`.
     public static func session(containing url: URL) -> SessionRef? {
+        if url.pathExtension.lowercased() == "cosessiondb" {
+            return FileManager.default.fileExists(atPath: url.path) ? SessionRef(url: url.deletingLastPathComponent()) : nil
+        }
         var dir = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
-        if url.pathExtension.lowercased() == "cosessiondb" { return SessionRef(url: url.deletingLastPathComponent()) }
         for _ in 0..<6 {
             if let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
                items.contains(where: { $0.lowercased().hasSuffix(".cosessiondb") }) {

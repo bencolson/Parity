@@ -102,6 +102,12 @@ final class AppModel {
         Diagnostics.start(enabled: settings.sendDiagnostics)
         Notifier.requestAuthorization()
 
+        captureOne.onLaunch = { [weak self] in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                await self?.rescanProject()
+            }
+        }
         captureOne.onTerminate = { [weak self] in self?.flushPendingPurges() }
         volumes = VolumeMonitor(
             onMount: { [weak self] url in self?.volumeMounted(url) },
@@ -198,8 +204,7 @@ final class AppModel {
 
     private func currentRoots() async -> [URL] {
         var roots = settings.projectRoots
-        if settings.followCaptureOne, captureOne.isRunning, let doc = await captureOne.currentDocumentURL(),
-           let s = SessionLocator.session(containing: doc) {
+        if settings.followCaptureOne, captureOne.isRunning, let s = await captureOne.currentSession() {
             c1Session = s
             roots.append(s.url)
         } else if !captureOne.isRunning {

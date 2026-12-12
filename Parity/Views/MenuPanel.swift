@@ -180,6 +180,21 @@ struct MenuPanel: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if model.settings.followCaptureOne && model.captureOne.automationDenied {
+            NoticeRow(
+                symbol: "lock.shield",
+                tint: .orange,
+                text: "Allow Parity to access Capture One in System Settings › Privacy & Security › Automation to follow open sessions automatically."
+            ) {
+                Button("Open Privacy Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
         if !model.pendingPurges.isEmpty {
             NoticeRow(
                 symbol: "photo.badge.arrow.down",
