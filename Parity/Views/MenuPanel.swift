@@ -54,7 +54,7 @@ struct MenuPanel: View {
     // MARK: Header & Footer
 
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Parity")
                     .font(.headline)
@@ -65,9 +65,23 @@ struct MenuPanel: View {
                     .lineLimit(1)
             }
             Spacer()
+            if model.activeSession != nil {
+                Button {
+                    model.revealActiveSession()
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("Reveal Session in Finder")
+            }
             if model.isScanningProject {
                 ProgressView()
                     .controlSize(.small)
+                    .frame(width: 22, height: 22)
             } else {
                 Button {
                     Task { await model.rescanProject() }
@@ -75,6 +89,8 @@ struct MenuPanel: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .help("Rescan Sessions")
@@ -101,6 +117,19 @@ struct MenuPanel: View {
 
     private var footer: some View {
         VStack(spacing: 1) {
+            if !model.sessions.isEmpty {
+                MenuFooterRow(
+                    title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                    shortcut: "⇧⌘C"
+                ) {
+                    model.copyWrapNotes()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+
+                Divider()
+                    .padding(.vertical, 3)
+            }
+
             MenuFooterRow(title: "Settings…", shortcut: "⌘,") {
                 model.showSettings()
             }
@@ -121,12 +150,14 @@ struct MenuPanel: View {
             if model.sessions.isEmpty { emptyState }
             notices
             if !model.settledStubs.isEmpty { ProxyList(stubs: model.settledStubs) }
+            if model.settings.detectDroppedFrames && !model.gaps.isEmpty { droppedFramesSection }
             if !model.cards.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionHeader(title: model.cards.count == 1 ? "Card" : "Cards")
                     ForEach(model.cards) { CardPanel(card: $0) }
                 }
             }
+            if !model.backupStatuses.isEmpty { backupsSection }
             if !model.requests.isEmpty && !model.sessions.isEmpty { requestList }
             if !model.days.isEmpty { timelineSection }
         }
@@ -160,6 +191,22 @@ struct MenuPanel: View {
                     .controlSize(.small)
             }
         }
+        ForEach(model.backupSuggestions) { s in
+            NoticeRow(
+                symbol: "externaldrive.badge.plus",
+                tint: .accentColor,
+                text: "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
+            ) {
+                HStack(spacing: 6) {
+                    Button("Add Backup") { model.acceptBackupSuggestion(s) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    Button("Dismiss") { model.dismissBackupSuggestion(s) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+        }
         ForEach(model.clockNotes, id: \.body) { c in
             NoticeRow(
                 symbol: "clock.badge.exclamationmark",
@@ -174,6 +221,148 @@ struct MenuPanel: View {
                 text: "\(Fmt.plural(offline.count, "file")) \(offline.count == 1 ? "is" : "are") stored online only and could not be checked."
             )
         }
+    }
+
+    private var droppedFramesSection: some View {
+        let totalMissing = model.gaps.reduce(0) { $0 + $1.missingCount }
+        let visible = Array(model.gaps.prefix(5))
+        return VStack(alignment: .leading, spacing: 6) {
+            SectionHeader(title: "Dropped Frames", trailing: Fmt.plural(totalMissing, "frame"))
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, g in
+                    if index > 0 { Divider().padding(.leading, 32) }
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(width: 16)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(g.label) · \(Fmt.range(g.startTime, g.endTime))")
+                                .font(.callout)
+                                .monospacedDigit()
+                            Text("\(Fmt.plural(g.missingCount, "frame")) missing between \(g.afterName) and \(g.beforeName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                if model.gaps.count > 5 {
+                    Divider().padding(.leading, 32)
+                    Text("\(model.gaps.count - 5) more gaps")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 34)
+                        .padding(.vertical, 6)
+                }
+            }
+            .popoverGroup(padding: 0)
+        }
+    }
+
+    private var backupsSection: some View {
+        let hasConnected = model.backupStatuses.contains(where: \.isConnected)
+        let allHashVerified = model.backupStatuses.filter(\.isConnected).allSatisfy(\.isHashVerified)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Backups")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if hasConnected && !model.isVerifyingBackups && !allHashVerified {
+                    Button("Verify Checksums") { model.verifyBackupsWithHash() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(model.backupStatuses.enumerated()), id: \.element.id) { index, status in
+                    if index > 0 { Divider().padding(.leading, 32) }
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: backupSymbol(status))
+                            .font(.callout)
+                            .foregroundStyle(backupTint(status))
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(width: 16)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(status.destination.volumeName)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Text(backupDetail(status))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Spacer(minLength: 4)
+                        if status.isConnected {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([status.destination.backupURL])
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Reveal Backup in Finder")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                if model.isVerifyingBackups {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let p = model.backupVerifyProgress, p.total > 0 {
+                            ProgressView(value: Double(p.done), total: Double(p.total))
+                            Text("Verifying backup CR3s (\(p.done.formatted()) of \(p.total.formatted()))…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        } else {
+                            ProgressView().progressViewStyle(.linear)
+                            Text("Verifying backup CR3s…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+            .popoverGroup(padding: 0)
+        }
+    }
+
+    private func backupSymbol(_ s: BackupStatus) -> String {
+        if !s.isConnected { return "externaldrive.badge.xmark" }
+        if s.isComplete { return "externaldrive.badge.checkmark" }
+        return "externaldrive.badge.exclamationmark"
+    }
+
+    private func backupTint(_ s: BackupStatus) -> Color {
+        if !s.isConnected { return .secondary }
+        if s.isComplete { return .green }
+        return .orange
+    }
+
+    private func backupDetail(_ s: BackupStatus) -> String {
+        guard s.isConnected else { return "Not connected" }
+        var base = "\(s.matchedCount.formatted()) of \(s.primaryCR3Count.formatted()) CR3 intact"
+        if s.isHashVerified {
+            base += " · Verified"
+        } else if !s.isComplete {
+            var issues: [String] = []
+            if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
+            if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
+            if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) mismatch") }
+            base += " · " + issues.joined(separator: ", ")
+        }
+        return base
     }
 
     private var requestList: some View {

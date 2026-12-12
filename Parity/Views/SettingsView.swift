@@ -59,6 +59,52 @@ struct GeneralSettingsView: View {
             } footer: {
                 Text("Parity matches cards across all sessions in these folders and ignores files from other shoot days.")
             }
+
+            Section {
+                Picker("Recovery destination", selection: $settings.recoverToNeighborFolder) {
+                    Text("Capture/Recovered").tag(false)
+                    Text("Neighboring Capture folder").tag(true)
+                }
+            } header: {
+                Text("Recovery")
+            } footer: {
+                Text("Neighboring folder places recovered frames alongside nearby frames from the same camera, falling back to Capture/Recovered.")
+            }
+
+            Section {
+                ForEach(settings.backupDestinations) { dest in
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(dest.volumeName)
+                            Text(dest.backupURL.path)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        Button {
+                            model.removeBackupDestination(dest)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Remove Backup")
+                    }
+                }
+                if let session = model.activeSession {
+                    Button("Add Backup for \(session.name)…") {
+                        model.addBackupDestination(for: session)
+                    }
+                }
+            } header: {
+                Text("External Backups")
+            } footer: {
+                Text("Parity also checks connected drives for matching Capture One sessions and offers to add them as backup destinations.")
+            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -74,11 +120,30 @@ struct VerificationSettingsView: View {
         @Bindable var settings = model.settings
         Form {
             Section {
-                Toggle("Verify checksums for all frames", isOn: $settings.hashVerifyAll)
+                Picker("Transfer grace period", selection: $settings.proxyGracePeriod) {
+                    Text("30 seconds").tag(30.0)
+                    Text("90 seconds").tag(90.0)
+                    Text("2 minutes").tag(120.0)
+                    Text("3 minutes").tag(180.0)
+                    Text("5 minutes").tag(300.0)
+                }
+                .onChange(of: settings.proxyGracePeriod) { _, _ in model.refreshDerived() }
+
+                Toggle("Warn about dropped frames", isOn: $settings.detectDroppedFrames)
+                    .onChange(of: settings.detectDroppedFrames) { _, _ in model.refreshDerived() }
+            } header: {
+                Text("Wireless Transfers")
+            } footer: {
+                Text("Waits for the grace period before flagging unreplaced proxies, and checks Canon frame numbers per camera for frames that never arrived.")
+            }
+
+            Section {
+                Toggle("Verify checksums for all card frames", isOn: $settings.hashVerifyAll)
+                Toggle("Verify backup CR3 checksums", isOn: $settings.hashVerifyBackups)
             } header: {
                 Text("Integrity")
             } footer: {
-                Text("Compares every frame byte-for-byte with its card copy before marking a card safe to format. Repaired and recovered files are always verified.")
+                Text("Compares CR3 files byte-for-byte against card or external backup copies. Repaired and recovered files are always verified.")
             }
 
             Section {
@@ -90,13 +155,14 @@ struct VerificationSettingsView: View {
             }
 
             Section {
+                Toggle("Flag non-CR3 media on cards", isOn: $settings.flagNonCR3Media)
                 Toggle("Allow clearing verified frames from cards", isOn: $settings.allowCardDeletion)
                 Toggle("Verify checksums before deleting", isOn: $settings.hashBeforeDelete)
                     .disabled(!settings.allowCardDeletion)
             } header: {
                 Text("Memory Cards")
             } footer: {
-                Text("When disabled, Parity treats memory cards as read-only.")
+                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only.")
             }
 
             Section {

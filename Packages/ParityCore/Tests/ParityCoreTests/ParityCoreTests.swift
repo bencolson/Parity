@@ -273,6 +273,120 @@ import Testing
         #expect(afterGrace.days[0].proxies == 1)
         #expect(afterGrace.requests.contains { $0.proxies == 1 })
     }
+
+    @Test func nonCR3MediaAcrossWholeCardBlocksFormatUntilReviewed() throws {
+        let root = try TempDir.make()
+        let dcim = root.appendingPathComponent("CARD/DCIM/100EOSR5")
+        let crm = root.appendingPathComponent("CARD/CRM")
+        let misc = root.appendingPathComponent("CARD/MISC")
+        for d in [dcim, crm, misc] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+
+        try Data("video".utf8).write(to: crm.appendingPathComponent("A001C001.CRM"))
+        try Data("clip".utf8).write(to: dcim.appendingPathComponent("MVI_0001.MP4"))
+        try Data("jpg".utf8).write(to: dcim.appendingPathComponent("IMG_0001.JPG"))
+        // Sidecars / MISC should be ignored.
+        try Data("sidecar".utf8).write(to: dcim.appendingPathComponent("IMG_0001.CTG"))
+        try Data("ignored".utf8).write(to: misc.appendingPathComponent("INFO.JPG"))
+
+        let card = CardRef(id: "CARD-MEDIA", volumeURL: root.appendingPathComponent("CARD"), name: "CFEXPRESS", capacity: nil, isRemovable: true)
+        let media = CardScanner.scanMedia(card)
+        #expect(media.count == 3)
+        #expect(Set(media.map(\.ext)) == ["CRM", "MP4", "JPG"])
+
+        let report = Reconciler.reconcile(card: card, files: [], project: ProjectSnapshot(sessions: [], files: []), otherMedia: media)
+        #expect(!Reconciler.gate(report, resolutions: [:], requireHashVerification: false, flagNonCR3Media: true).isSafe)
+        #expect(Reconciler.gate(report, resolutions: [:], requireHashVerification: false, flagNonCR3Media: false).isSafe)
+
+        let acked = Dictionary(uniqueKeysWithValues: media.map { ($0.resolutionKey(cardID: card.id), Set<ResolutionAction>([.acknowledged])) })
+        #expect(Reconciler.gate(report, resolutions: acked, requireHashVerification: false, flagNonCR3Media: true).isSafe)
+    }
+
+    @Test func gapDetectorFindsDropsAndHandlesFolderRollover() throws {
+        let root = try TempDir.make()
+        let session = root.appendingPathComponent("Day1")
+        let capture = session.appendingPathComponent("Capture/Look01")
+        let trash = session.appendingPathComponent("Trash")
+        for d in [capture, trash] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        FileManager.default.createFile(atPath: session.appendingPathComponent("Day1.cosessiondb").path, contents: Data())
+
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let base = Calendar.current.startOfDay(for: Date()).addingTimeInterval(10 * 3600)
+
+        func putFrame(_ idx: Int, fileNumber: UInt32, in dir: URL, name: String) throws {
+            let t = base.addingTimeInterval(Double(idx * 10))
+            let data = SyntheticCR3.make(.init(dateTimeOriginal: fmt.string(from: t), subSec: "00", fileNumber: fileNumber, payloadSize: 1_200_000, seed: UInt64(idx + 1)))
+            let url = dir.appendingPathComponent(name)
+            try data.write(to: url)
+            try FileManager.default.setAttributes([.creationDate: t, .modificationDate: t], ofItemAtPath: url.path)
+        }
+
+        // 1009999 -> 1010001 is Canon's normal folder rollover (0 dropped frames).
+        try putFrame(0, fileNumber: 1_009_999, in: capture, name: "F0.CR3")
+        try putFrame(1, fileNumber: 1_010_001, in: capture, name: "F1.CR3")
+        // 1010002 is in Trash -> NOT a dropped frame.
+        try putFrame(2, fileNumber: 1_010_002, in: trash, name: "F2.CR3")
+        // 1010003 & 1010004 are missing -> 2 dropped frames before 1010005.
+        try putFrame(3, fileNumber: 1_010_005, in: capture, name: "F5.CR3")
+
+        let raw = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [root]), store: nil)
+        let afterGrace = ProjectSnapshot(sessions: raw.sessions, files: raw.files, scannedAt: base.addingTimeInterval(600))
+        let gaps = GapDetector.detect(afterGrace, gracePeriod: 90)
+        #expect(gaps.count == 1)
+        #expect(gaps[0].missingCount == 2)
+        #expect(gaps[0].afterFileNumber == 1_010_002)
+        #expect(gaps[0].beforeFileNumber == 1_010_005)
+
+        // Within grace period -> suppressed.
+        let duringGrace = ProjectSnapshot(sessions: raw.sessions, files: raw.files, scannedAt: base.addingTimeInterval(40))
+        #expect(GapDetector.detect(duringGrace, gracePeriod: 90).isEmpty)
+    }
+
+    @Test func backupDiscoveryVerificationAndWrapNotes() throws {
+        let root = try TempDir.make()
+        let primaryDir = root.appendingPathComponent("Primary/ShootA")
+        let primaryCapture = primaryDir.appendingPathComponent("Capture/Look01")
+        let driveA = root.appendingPathComponent("DriveA")
+        let backupDir = driveA.appendingPathComponent("Backups/ShootA")
+        let backupCapture = backupDir.appendingPathComponent("Capture/Look01")
+        for d in [primaryCapture, backupCapture] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        FileManager.default.createFile(atPath: primaryDir.appendingPathComponent("ShootA.cosessiondb").path, contents: Data())
+        FileManager.default.createFile(atPath: backupDir.appendingPathComponent("ShootA.cosessiondb").path, contents: Data())
+
+        let f1 = SyntheticCR3.make(.init(subSec: "10", payloadSize: 1_200_000, seed: 11))
+        let f2 = SyntheticCR3.make(.init(subSec: "20", payloadSize: 1_200_000, seed: 22))
+        try f1.write(to: primaryCapture.appendingPathComponent("A_0001.CR3"))
+        try f2.write(to: primaryCapture.appendingPathComponent("A_0002.CR3"))
+        try f1.write(to: backupCapture.appendingPathComponent("A_0001.CR3"))
+
+        let primarySession = SessionRef(url: primaryDir)
+        let suggestions = BackupDiscovery.discover(for: [primarySession], under: [driveA])
+        #expect(suggestions.count == 1)
+        #expect(suggestions[0].backupSession.url.standardizedFileURL == backupDir.standardizedFileURL)
+
+        let project = ProjectScanner.scan(sessions: [primarySession], store: nil)
+        let dest = BackupDestination(primarySessionID: primarySession.id, backupURL: backupDir, volumeName: "DriveA")
+
+        let partial = BackupVerifier.check(primary: project, destination: dest, store: nil, verifyHash: false)
+        #expect(partial.isConnected)
+        #expect(partial.primaryCR3Count == 2)
+        #expect(partial.matchedCount == 1)
+        #expect(partial.missingCount == 1)
+        #expect(!partial.isComplete)
+
+        // Copy second file -> complete & xxHash64 verified.
+        try f2.write(to: backupCapture.appendingPathComponent("A_0002.CR3"))
+        let full = BackupVerifier.check(primary: project, destination: dest, store: nil, verifyHash: true)
+        #expect(full.isComplete)
+        #expect(full.isHashVerified)
+        #expect(full.hashCheckedCount == 2)
+        #expect(full.hashMismatchCount == 0)
+
+        let (days, _) = TimelineBuilder.build(project, seen: [])
+        let notes = WrapNotes.format(project: project, days: days, gaps: [], resolutions: [:], backups: [full])
+        #expect(notes.contains("Parity Wrap Notes — ShootA"))
+        #expect(notes.contains("DriveA: 2/2 intact (xxHash64 verified)"))
+    }
 }
 
 /// Writes a demo session + card folder for manual testing of the app:

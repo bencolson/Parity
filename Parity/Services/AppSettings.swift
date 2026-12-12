@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ParityCore
 
 /// User preferences, persisted in UserDefaults.
 @MainActor @Observable
@@ -11,21 +12,50 @@ final class AppSettings {
     }
     /// Automatically include the session currently open in Capture One.
     var followCaptureOne: Bool { didSet { d.set(followCaptureOne, forKey: "followCaptureOne") } }
-    /// Full-file xxHash64 of every intact shot against its card copy (slower; valid CR3s are trusted otherwise).
+    /// Seconds to wait before flagging an unreplaced proxy stub as an incomplete transfer.
+    var proxyGracePeriod: Double { didSet { d.set(proxyGracePeriod, forKey: "proxyGracePeriod") } }
+    /// Warn about Canon MakerNote fileNumber gaps per body (frames that never transferred).
+    var detectDroppedFrames: Bool { didSet { d.set(detectDroppedFrames, forKey: "detectDroppedFrames") } }
+    /// Scan the entire card for non-CR3 media (MP4, CRM, JPG, HIF, WAV, etc.) and block Safe to Format until reviewed.
+    var flagNonCR3Media: Bool { didSet { d.set(flagNonCR3Media, forKey: "flagNonCR3Media") } }
+    /// Recover missing frames into the neighboring Capture subfolder instead of Capture/Recovered.
+    var recoverToNeighborFolder: Bool { didSet { d.set(recoverToNeighborFolder, forKey: "recoverToNeighborFolder") } }
+    /// Full-file xxHash64 of every intact frame against its card copy (slower; valid CR3s are trusted otherwise).
     var hashVerifyAll: Bool { didSet { d.set(hashVerifyAll, forKey: "hashVerifyAll") } }
-    /// Offer to delete verified shots from the card.
+    /// Perform xxHash64 byte-for-byte verification on CR3 backups (when verifying external backup drives).
+    var hashVerifyBackups: Bool { didSet { d.set(hashVerifyBackups, forKey: "hashVerifyBackups") } }
+    /// Offer to delete verified frames from the card.
     var allowCardDeletion: Bool { didSet { d.set(allowCardDeletion, forKey: "allowCardDeletion") } }
     /// xxHash64 card vs session before every card deletion.
     var hashBeforeDelete: Bool { didSet { d.set(hashBeforeDelete, forKey: "hashBeforeDelete") } }
-    /// Clear Capture One's cached previews for rebuilt files so they regenerate.
+    /// Clear Capture One's cached previews for repaired files so they regenerate.
     var regeneratePreviews: Bool { didSet { d.set(regeneratePreviews, forKey: "regeneratePreviews") } }
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
 
+    /// External backup session destinations configured by the user.
+    var backupDestinations: [BackupDestination] {
+        didSet {
+            if let data = try? JSONEncoder().encode(backupDestinations) {
+                d.set(data, forKey: "backupDestinations")
+            }
+        }
+    }
+
+    /// Auto-discovered backup suggestions the user dismissed.
+    var dismissedBackupSuggestions: Set<String> {
+        didSet { d.set(Array(dismissedBackupSuggestions).sorted(), forKey: "dismissedBackupSuggestions") }
+    }
+
     init() {
         d.register(defaults: [
             "followCaptureOne": true,
+            "proxyGracePeriod": 90.0,
+            "detectDroppedFrames": true,
+            "flagNonCR3Media": true,
+            "recoverToNeighborFolder": false,
             "hashVerifyAll": false,
+            "hashVerifyBackups": false,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
             "regeneratePreviews": true,
@@ -34,12 +64,24 @@ final class AppSettings {
         ])
         projectRoots = (d.stringArray(forKey: "projectRoots") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         followCaptureOne = d.bool(forKey: "followCaptureOne")
+        proxyGracePeriod = d.double(forKey: "proxyGracePeriod")
+        detectDroppedFrames = d.bool(forKey: "detectDroppedFrames")
+        flagNonCR3Media = d.bool(forKey: "flagNonCR3Media")
+        recoverToNeighborFolder = d.bool(forKey: "recoverToNeighborFolder")
         hashVerifyAll = d.bool(forKey: "hashVerifyAll")
+        hashVerifyBackups = d.bool(forKey: "hashVerifyBackups")
         allowCardDeletion = d.bool(forKey: "allowCardDeletion")
         hashBeforeDelete = d.bool(forKey: "hashBeforeDelete")
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        if let data = d.data(forKey: "backupDestinations"),
+           let decoded = try? JSONDecoder().decode([BackupDestination].self, from: data) {
+            backupDestinations = decoded
+        } else {
+            backupDestinations = []
+        }
+        dismissedBackupSuggestions = Set(d.stringArray(forKey: "dismissedBackupSuggestions") ?? [])
     }
 
     /// One-time defaults applied on first launch (e.g. launch at login = on).

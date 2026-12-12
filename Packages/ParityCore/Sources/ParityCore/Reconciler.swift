@@ -24,6 +24,21 @@ public struct RecoveryPlan: Sendable, Hashable {
     public var neighborFolder: String?
     public var before: String?
     public var after: String?
+
+    /// Resolves the target directory based on user preference. Never writes into Trash.
+    public func targetDirectory(preferNeighborFolder: Bool) -> URL {
+        guard preferNeighborFolder, let folder = neighborFolder, !folder.isEmpty else { return destination }
+        let first = folder.split(separator: "/").first.map(String.init) ?? ""
+        guard first == "Capture" || first == "Selects" else { return destination }
+        return session.url.appendingPathComponent(folder, isDirectory: true)
+    }
+
+    public func targetRelativeLabel(preferNeighborFolder: Bool) -> String {
+        guard preferNeighborFolder, let folder = neighborFolder, !folder.isEmpty else { return "Capture/Recovered" }
+        let first = folder.split(separator: "/").first.map(String.init) ?? ""
+        guard first == "Capture" || first == "Selects" else { return "Capture/Recovered" }
+        return folder
+    }
 }
 
 public struct CardItem: Sendable, Identifiable, Hashable {
@@ -47,6 +62,8 @@ public struct CardReport: Sendable {
     public var items: [CardItem]
     /// Session stubs from this card's bodies and time span that aren't on this card.
     public var stubsNotOnCard: [SessionFile]
+    /// Non-CR3 media files (e.g. MP4, CRM, JPG, HIF, WAV) found anywhere on the card.
+    public var otherMedia: [CardMediaFile]
     public var bodies: [String]
     public var span: ClosedRange<Date>?
 
@@ -61,7 +78,8 @@ public struct FormatGate: Sendable {
 }
 
 public enum Reconciler {
-    public static func reconcile(card: CardRef, files: [CardFile], project: ProjectSnapshot) -> CardReport {
+    public static func reconcile(card: CardRef, files: [CardFile], project: ProjectSnapshot,
+                                 otherMedia: [CardMediaFile] = []) -> CardReport {
         var items: [CardItem] = []
         items.reserveCapacity(files.count)
 
@@ -118,6 +136,7 @@ public enum Reconciler {
         }
         let realTimes = items.filter { $0.verdict != .ignored }.compactMap(\.realTime)
         return CardReport(card: card, items: items, stubsNotOnCard: stubsNotOnCard,
+                          otherMedia: otherMedia,
                           bodies: spans.keys.sorted(),
                           span: realTimes.min().flatMap { lo in realTimes.max().map { lo...$0 } })
     }
@@ -153,7 +172,8 @@ public enum Reconciler {
     }
 
     /// "Safe to Format" gate for one card.
-    public static func gate(_ r: CardReport, resolutions: [String: Set<ResolutionAction>], requireHashVerification: Bool) -> FormatGate {
+    public static func gate(_ r: CardReport, resolutions: [String: Set<ResolutionAction>],
+                            requireHashVerification: Bool, flagNonCR3Media: Bool = true) -> FormatGate {
         var blockers: [String] = []
         func resolved(_ i: CardItem, _ a: ResolutionAction) -> Bool {
             resolutions[i.resolutionKey(cardID: r.card.id)]?.contains(a) == true
@@ -164,6 +184,12 @@ public enum Reconciler {
         if missing > 0 { blockers.append("\(missing) missing \(missing == 1 ? "frame" : "frames") to review") }
         let anomalies = r.items.filter { ($0.verdict == .anomaly || $0.verdict == .unreadable) && !resolved($0, .acknowledged) }.count
         if anomalies > 0 { blockers.append("\(anomalies) \(anomalies == 1 ? "anomaly" : "anomalies") to review") }
+        if flagNonCR3Media {
+            let unackedMedia = r.otherMedia.filter { resolutions[$0.resolutionKey(cardID: r.card.id)]?.contains(.acknowledged) != true }.count
+            if unackedMedia > 0 {
+                blockers.append("\(unackedMedia) non-CR3 media \(unackedMedia == 1 ? "file" : "files") on card to review")
+            }
+        }
         if !r.stubsNotOnCard.isEmpty {
             let n = r.stubsNotOnCard.count
             blockers.append("\(n) incomplete \(n == 1 ? "file" : "files") from this time range not on this card")

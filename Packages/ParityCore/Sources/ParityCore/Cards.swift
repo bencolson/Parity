@@ -49,7 +49,34 @@ public enum CardDiscovery {
     }
 }
 
+public enum CardMediaCategory: String, Sendable, Codable, CaseIterable {
+    case video
+    case image
+    case audio
+}
+
+/// Non-CR3 media file found anywhere on a memory card (e.g. MP4, CRM, JPG, HIF, WAV).
+public struct CardMediaFile: Sendable, Identifiable, Hashable {
+    public var url: URL
+    public var relativePath: String
+    public var ext: String
+    public var size: UInt64
+    public var category: CardMediaCategory
+
+    public var id: String { url.path }
+    public var name: String { url.lastPathComponent }
+
+    public func resolutionKey(cardID: String) -> String {
+        "media|\(cardID)|\(relativePath)|\(size)"
+    }
+}
+
 public enum CardScanner {
+    static let videoExtensions: Set<String> = ["mp4", "mov", "crm", "mxf", "avi", "m4v", "mts"]
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "hif", "heif", "heic", "cr2", "crw", "dng", "tif", "tiff", "png"]
+    static let audioExtensions: Set<String> = ["wav", "aac", "mp3", "m4a"]
+    static let skippedCardFolders: Set<String> = ["MISC", "CANONMSC", "AVF_INFO", ".Spotlight-V100", ".Trashes", ".fseventsd"]
+
     /// Lists CR3 files under DCIM in path order (sequential reads are fastest on SD/CFexpress).
     public static func list(_ card: CardRef) -> [URL] {
         guard let e = FileManager.default.enumerator(at: card.dcim, includingPropertiesForKeys: [.isRegularFileKey],
@@ -57,6 +84,46 @@ public enum CardScanner {
         var out: [URL] = []
         for case let url as URL in e where Noise.isRaw(url) { out.append(url) }
         return out.sorted { $0.path < $1.path }
+    }
+
+    /// Scans the entire card volume (including DCIM, CRM, PRIVATE, etc.) for non-CR3 media files
+    /// that Parity does not back up into Capture One sessions.
+    public static func scanMedia(_ card: CardRef) -> [CardMediaFile] {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]
+        guard let e = FileManager.default.enumerator(at: card.volumeURL, includingPropertiesForKeys: keys,
+                                                     options: [.skipsHiddenFiles]) else { return [] }
+        let rootPrefix = card.volumeURL.path.hasSuffix("/") ? card.volumeURL.path : card.volumeURL.path + "/"
+        var out: [CardMediaFile] = []
+        for case let url as URL in e {
+            let name = url.lastPathComponent
+            if skippedCardFolders.contains(name) {
+                e.skipDescendants()
+                continue
+            }
+            guard !Noise.isNoise(name),
+                  let rv = try? url.resourceValues(forKeys: Set(keys)),
+                  rv.isRegularFile == true else { continue }
+            let lower = url.pathExtension.lowercased()
+            let category: CardMediaCategory
+            if videoExtensions.contains(lower) {
+                category = .video
+            } else if imageExtensions.contains(lower) {
+                category = .image
+            } else if audioExtensions.contains(lower) {
+                category = .audio
+            } else {
+                continue
+            }
+            let rel = url.path.hasPrefix(rootPrefix) ? String(url.path.dropFirst(rootPrefix.count)) : name
+            out.append(CardMediaFile(
+                url: url,
+                relativePath: rel,
+                ext: lower.uppercased(),
+                size: UInt64(rv.fileSize ?? 0),
+                category: category
+            ))
+        }
+        return out.sorted { $0.relativePath < $1.relativePath }
     }
 
     /// Reads header, Canon metadata and payload samples for every CR3 on the card. Read-only.

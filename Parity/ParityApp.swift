@@ -208,7 +208,9 @@ private final class SettingsTabViewController: NSTabViewController {
     private func observeDynamicLayout() {
         withObservationTracking {
             _ = model.settings.projectRoots
+            _ = model.settings.backupDestinations
             _ = model.c1Session
+            _ = model.sessions
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }

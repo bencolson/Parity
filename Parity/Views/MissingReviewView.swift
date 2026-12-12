@@ -53,7 +53,8 @@ struct MissingReviewView: View {
 
     private var subtitle: String {
         guard !items.isEmpty else { return "" }
-        return "\(Fmt.plural(items.count, "missing frame")) · Capture/Recovered"
+        let dest = model.settings.recoverToNeighborFolder ? "Neighboring Capture folders" : "Capture/Recovered"
+        return "\(Fmt.plural(items.count, "missing frame")) · \(dest)"
     }
 
     private func selectAll() {
@@ -128,6 +129,9 @@ struct MissingReviewView: View {
     private func contextLine(_ item: CardItem) -> String? {
         guard let plan = item.plan else { return nil }
         var parts: [String] = []
+        if model.settings.recoverToNeighborFolder {
+            parts.append(plan.targetRelativeLabel(preferNeighborFolder: true))
+        }
         if let b = plan.before {
             parts.append("After \(b)")
         }

@@ -135,3 +135,93 @@ public enum TimelineBuilder {
         }
     }
 }
+
+/// Detected gap in Canon's per-body sequential MakerNote FileNumber counter, suggesting one or more
+/// frames never arrived in Capture One (not even as a proxy or in Trash).
+public struct FrameGap: Sendable, Identifiable, Hashable {
+    public var id: String { "\(body)|\(afterFileNumber)-\(beforeFileNumber)" }
+    public var body: String
+    public var label: String
+    public var afterFileNumber: UInt32
+    public var beforeFileNumber: UInt32
+    public var afterName: String
+    public var beforeName: String
+    public var startTime: Date
+    public var endTime: Date
+    public var missingCount: Int
+}
+
+public enum GapDetector {
+    /// Converts Canon's folder*10000 + frame(1...9999) FileNumber into a continuous linear counter
+    /// so folder rollovers (e.g. 1009999 -> 1010001) don't look like dropped frames.
+    static func linearIndex(_ fileNumber: UInt32) -> Int64? {
+        guard fileNumber > 0 else { return nil }
+        let folder = Int64(fileNumber / 10_000)
+        let frame = Int64(fileNumber % 10_000)
+        guard frame >= 1, frame <= 9_999 else { return nil }
+        return folder * 9_999 + (frame - 1)
+    }
+
+    /// Finds gaps in Canon MakerNote FileNumber per body across all session files (including Trash,
+    /// since trashed frames did arrive). Ignores gaps whose trailing frame arrived within `gracePeriod`
+    /// or that span more than 200 frames / different shoot days (camera counter resets or card swaps).
+    public static func detect(_ project: ProjectSnapshot, gracePeriod: TimeInterval = 90) -> [FrameGap] {
+        struct Entry {
+            var fileNumber: UInt32
+            var linear: Int64
+            var name: String
+            var realTime: Date
+            var modified: Date
+            var label: String
+        }
+
+        var byBody: [String: [UInt32: Entry]] = [:]
+        for f in project.files {
+            guard let m = f.metadata,
+                  let num = m.fileNumber,
+                  let lin = linearIndex(num),
+                  let t = m.cameraTime else { continue }
+            let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
+            if byBody[m.bodyID]?[num] == nil {
+                byBody[m.bodyID, default: [:]][num] = Entry(
+                    fileNumber: num,
+                    linear: lin,
+                    name: f.url.lastPathComponent,
+                    realTime: real,
+                    modified: f.modified,
+                    label: m.bodyLabel
+                )
+            }
+        }
+
+        let cal = Calendar.current
+        var gaps: [FrameGap] = []
+        for (body, map) in byBody {
+            let sorted = map.values.sorted { $0.linear < $1.linear }
+            guard sorted.count >= 2 else { continue }
+            for i in 1..<sorted.count {
+                let prev = sorted[i - 1]
+                let curr = sorted[i]
+                let missing = Int(curr.linear - prev.linear - 1)
+                guard missing >= 1, missing <= 200 else { continue }
+                guard cal.isDate(prev.realTime, inSameDayAs: curr.realTime) else { continue }
+                guard curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
+                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod {
+                    continue
+                }
+                gaps.append(FrameGap(
+                    body: body,
+                    label: curr.label,
+                    afterFileNumber: prev.fileNumber,
+                    beforeFileNumber: curr.fileNumber,
+                    afterName: prev.name,
+                    beforeName: curr.name,
+                    startTime: prev.realTime,
+                    endTime: curr.realTime,
+                    missingCount: missing
+                ))
+            }
+        }
+        return gaps.sorted { $0.startTime > $1.startTime }
+    }
+}

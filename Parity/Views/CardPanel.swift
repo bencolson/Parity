@@ -7,6 +7,7 @@ struct CardPanel: View {
     @State private var confirmDelete = false
     @State private var confirmOther = false
     @State private var showAnomalies = false
+    @State private var showOtherMedia = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -44,9 +45,18 @@ struct CardPanel: View {
             }
 
             if let msg = card.lastResult, !card.isBusy {
-                Label(msg, systemImage: "checkmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(msg, systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !card.lastRecoveredURLs.isEmpty {
+                        Button("Reveal in Finder") {
+                            model.revealRecovered(card)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             }
 
             if !card.errors.isEmpty {
@@ -147,15 +157,24 @@ struct CardPanel: View {
 
     private func summaryRows(_ r: CardReport) -> [CountRow] {
         let anomalyCount = r.count(.anomaly) + r.count(.unreadable)
+        let unackedMedia = model.settings.flagNonCR3Media
+            ? r.otherMedia.filter { !model.isMediaAcknowledged($0, on: card) }.count
+            : 0
         let all: [CountRow] = [
             CountRow(id: "repair", title: "Incomplete", count: r.count(.repair), tint: .red, emphasized: true),
             CountRow(id: "missing", title: "Missing", count: r.count(.missing), tint: .orange, emphasized: true),
             CountRow(id: "anomaly", title: anomalyCount == 1 ? "Anomaly" : "Anomalies", count: anomalyCount, tint: .orange, emphasized: true),
+            CountRow(id: "media", title: "Other Media", count: model.settings.flagNonCR3Media ? r.otherMedia.count : 0, tint: unackedMedia > 0 ? .orange : .secondary, emphasized: unackedMedia > 0),
             CountRow(id: "intact", title: "In Session", count: r.count(.intact), tint: .primary, emphasized: false),
             CountRow(id: "trashed", title: "In Trash", count: r.count(.trashed), tint: .secondary, emphasized: false),
             CountRow(id: "ignored", title: "Other Shoots", count: r.count(.ignored), tint: .secondary, emphasized: false),
         ]
         return all.filter { $0.count > 0 }
+    }
+
+    private func mediaExtensionSummary(_ media: [CardMediaFile]) -> String {
+        let counts = Dictionary(grouping: media, by: \.ext).mapValues(\.count)
+        return counts.keys.sorted().map { "\(counts[$0]!.formatted()) \($0)" }.joined(separator: ", ")
     }
 
     private func summary(_ r: CardReport) -> some View {
@@ -200,7 +219,46 @@ struct CardPanel: View {
                     }
                     .padding(.top, 2)
                 } label: {
-                    Text("Review Details")
+                    Text("Review Anomalies")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if model.settings.flagNonCR3Media && !r.otherMedia.isEmpty {
+                let unacked = r.otherMedia.filter { !model.isMediaAcknowledged($0, on: card) }
+                DisclosureGroup(isExpanded: $showOtherMedia) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(r.otherMedia.prefix(12)) { m in
+                            Text("\(m.relativePath) (\(ByteCountFormatter.string(fromByteCount: Int64(m.size), countStyle: .file)))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        if r.otherMedia.count > 12 {
+                            Text("+\((r.otherMedia.count - 12).formatted()) more files")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        HStack(spacing: 6) {
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting(Array(r.otherMedia.prefix(20).map(\.url)))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            if !unacked.isEmpty {
+                                Button("Mark Reviewed") { model.acknowledgeMedia(r.otherMedia, on: card) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(.top, 2)
+                } label: {
+                    Text("Other Media · \(mediaExtensionSummary(r.otherMedia))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
