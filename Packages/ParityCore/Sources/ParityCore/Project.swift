@@ -98,7 +98,9 @@ public struct ProjectSnapshot: Sendable {
     public let files: [SessionFile]
     public let clock: ClockModel
     public let window: ShootWindow
-    public let scannedAt: Date
+    /// The time grace periods are measured against: when the files were last read, advanced by the app
+    /// while it waits for an in-flight transfer to settle.
+    public var scannedAt: Date
     public let byKey: [FrameKey: [SessionFile]]
     public let byMoment: [String: [SessionFile]]
     /// Per body, non-trash identified frames sorted by camera time (for neighbour lookups).
@@ -154,44 +156,74 @@ public enum ProjectScanner {
     /// Scans every session, reusing cached inspections for unchanged files. Proxy stubs are always
     /// re-inspected in case Capture One finished the transfer in the background.
     public static func scan(sessions: [SessionRef], store: IndexStore?, progress: (@Sendable (Progress) -> Void)? = nil) -> ProjectSnapshot {
-        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
-        struct Pending: Sendable {
-            var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date?
-            var relativeFolder: String; var bucket: Bucket
-        }
-        var found: [Pending] = []
-        // Resolving symlinks costs several syscalls, so do it once per directory rather than per file.
-        var folderInfo: [String: (relative: String, bucket: Bucket)] = [:]
+        var collector = Collector()
+        for session in sessions { collector.enumerate(session.url, in: session) }
+        let files = process(collector.found, store: store, bypassCache: false, progress: progress)
+        return ProjectSnapshot(sessions: sessions, files: files)
+    }
 
-        for session in sessions {
-            let rootParts = session.url.pathComponents
-            guard let e = FileManager.default.enumerator(at: session.url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+    static let resourceKeys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
+
+    /// Folders inside a session that never hold shots Parity tracks (Capture One's own data, exports).
+    static func isExcludedFolder(_ name: String) -> Bool { name == "CaptureOne" || name == "Output" }
+
+    struct PendingFile: Sendable {
+        var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date?
+        var relativeFolder: String; var bucket: Bucket
+    }
+
+    /// Gathers CR3 files to inspect, resolving each folder's session-relative path once.
+    struct Collector {
+        var found: [PendingFile] = []
+        var seen = Set<String>()
+        // Resolving symlinks costs several syscalls, so do it once per directory rather than per file.
+        private var folderInfo: [String: (relative: String, bucket: Bucket)] = [:]
+
+        /// Adds every tracked CR3 at or below `dir` (a folder inside `session`).
+        mutating func enumerate(_ dir: URL, in session: SessionRef) {
+            guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: ProjectScanner.resourceKeys,
+                                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
             for case let url as URL in e {
-                let name = url.lastPathComponent
-                if name == "CaptureOne" || name == "Output" { e.skipDescendants(); continue }
-                guard Noise.isRaw(url), let rv = try? url.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
-                let dir = url.deletingLastPathComponent()
-                let info: (relative: String, bucket: Bucket)
-                if let cached = folderInfo[session.id + "\u{0}" + dir.path] {
-                    info = cached
-                } else {
-                    let parts = dir.resolvingSymlinksInPath().pathComponents
-                    let rel = parts.starts(with: rootParts) ? parts.dropFirst(rootParts.count).joined(separator: "/") : ""
-                    info = (rel, bucket(forRelativeFolder: rel))
-                    folderInfo[session.id + "\u{0}" + dir.path] = info
-                }
-                found.append(Pending(session: session, url: url, size: UInt64(rv.fileSize ?? 0),
-                                     mtime: rv.contentModificationDate, created: rv.creationDate,
-                                     relativeFolder: info.relative, bucket: info.bucket))
+                if ProjectScanner.isExcludedFolder(url.lastPathComponent) { e.skipDescendants(); continue }
+                add(url, in: session)
             }
         }
 
+        /// Adds one file if it is a regular, tracked CR3.
+        mutating func add(_ candidate: URL, in session: SessionRef) {
+            // One path form for every file, whether it came from the enumerator (which reports
+            // /private/var/...) or from FSEvents, so full scans and incremental updates agree.
+            let url = URL(fileURLWithPath: ProjectScanner.normalize(candidate.path))
+            guard Noise.isRaw(url), !seen.contains(url.path),
+                  let rv = try? url.resourceValues(forKeys: Set(ProjectScanner.resourceKeys)), rv.isRegularFile == true else { return }
+            let dir = url.deletingLastPathComponent()
+            let cacheKey = session.id + "\u{0}" + dir.path
+            let info: (relative: String, bucket: Bucket)
+            if let cached = folderInfo[cacheKey] {
+                info = cached
+            } else {
+                let rootParts = session.url.pathComponents
+                let parts = dir.resolvingSymlinksInPath().pathComponents
+                let rel = parts.starts(with: rootParts) ? parts.dropFirst(rootParts.count).joined(separator: "/") : ""
+                info = (rel, ProjectScanner.bucket(forRelativeFolder: rel))
+                folderInfo[cacheKey] = info
+            }
+            seen.insert(url.path)
+            found.append(PendingFile(session: session, url: url, size: UInt64(rv.fileSize ?? 0),
+                                     mtime: rv.contentModificationDate, created: rv.creationDate,
+                                     relativeFolder: info.relative, bucket: info.bucket))
+        }
+    }
+
+    /// Inspects pending files in parallel. `bypassCache` re-reads every file (used for paths FSEvents
+    /// reported as changed, where the cached inspection may be stale even if size and mtime match).
+    static func process(_ pending: [PendingFile], store: IndexStore?, bypassCache: Bool,
+                        progress: (@Sendable (Progress) -> Void)? = nil) -> [SessionFile] {
         final class Accumulator: @unchecked Sendable {
             let lock = NSLock()
             var toStore: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)] = []
             var done = 0
         }
-        let pending = found
         let total = pending.count
         let acc = Accumulator()
         var results = [SessionFile?](repeating: nil, count: total)
@@ -204,7 +236,7 @@ public enum ProjectScanner {
                 var inspection: Inspection?
                 if isDataless(p.url) {
                     inspection = nil
-                } else if let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub {
+                } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub {
                     inspection = c
                 } else {
                     inspection = try? CR3Inspector.inspect(url: p.url)
@@ -221,7 +253,7 @@ public enum ProjectScanner {
         store?.storeInspections(acc.toStore)
         store?.flushTouches()
         progress?(Progress(done: total, total: total))
-        return ProjectSnapshot(sessions: sessions, files: results.compactMap { $0 })
+        return results.compactMap { $0 }
     }
 
     static func bucket(forRelativeFolder rel: String) -> Bucket {

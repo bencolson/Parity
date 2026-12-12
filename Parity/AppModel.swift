@@ -45,9 +45,24 @@ final class AppModel {
     @ObservationIgnored private var knownStubs = Set<String>()
     @ObservationIgnored private var didInitialScan = false
     @ObservationIgnored private var activeRescanTask: Task<Void, Never>?
-    @ObservationIgnored private var rescanPending = false
+    /// A full scan was requested (startup, session change, lost events, safety interval, polling).
+    @ObservationIgnored private var fullScanPending = false
+    /// FSEvents changes waiting to be applied incrementally.
+    @ObservationIgnored private var pendingChanges: [FileChange] = []
+    @ObservationIgnored private var watcher: FileWatcher?
+    @ObservationIgnored private var lastFullScan: Date?
+    @ObservationIgnored private var lastScannedRoots: [String] = []
+    /// Some watched folder is on a network or cloud volume where FSEvents can miss changes: poll it.
+    @ObservationIgnored private var pollingRequired = false
+    @ObservationIgnored private var graceTimer: Timer?
+    #if DEBUG
+    @ObservationIgnored private var lastConsistencyCheck = Date.distantPast
+    #endif
+    /// Even with FSEvents, re-read everything this often in case an event was missed.
+    static let safetyScanInterval: TimeInterval = 5 * 60
     /// When external backups were last checked, and for which sessions (see `backupsAreStale`).
     @ObservationIgnored private var lastBackupRefresh: Date?
+    @ObservationIgnored private var isRefreshingBackups = false
     @ObservationIgnored private var lastBackupSessionIDs: Set<String> = []
     /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap and when the watched
     /// sessions change; otherwise at most this often, so spinning drives and NAS shares can idle.
@@ -75,6 +90,24 @@ final class AppModel {
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
 
+    #if DEBUG
+    /// Unbuffered (stderr), so lines survive the app being killed during a scripted test run.
+    nonisolated static func debugLog(_ message: String) {
+        FileHandle.standardError.write(Data(("Parity: " + message + "\n").utf8))
+    }
+    #endif
+
+    /// Where the index database and audit log live. Debug builds can point elsewhere with
+    /// PARITY_SUPPORT_DIR so test runs never touch the real ones.
+    static var supportDirectory: URL {
+        #if DEBUG
+        if let dir = ProcessInfo.processInfo.environment["PARITY_SUPPORT_DIR"] {
+            return URL(fileURLWithPath: dir, isDirectory: true)
+        }
+        #endif
+        return IndexStore.defaultDirectory
+    }
+
     func showSettings() {
         onOpenSettings?()
     }
@@ -86,9 +119,9 @@ final class AppModel {
 
     init() {
         do {
-            let s = try IndexStore()
+            let s = try IndexStore(directory: Self.supportDirectory)
             store = s
-            op = Operator(store: s, audit: AuditLog())
+            op = Operator(store: s, audit: AuditLog(directory: Self.supportDirectory))
         } catch {
             store = nil
             op = nil
@@ -123,15 +156,33 @@ final class AppModel {
         pendingPurges = store?.pendingPurges() ?? []
         if !captureOne.isRunning { flushPendingPurges() }
 
+        watcher = FileWatcher { [weak self] batch in
+            Task { @MainActor [weak self] in self?.enqueue(batch) }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.backgroundTick() }
         }
         Task { await rescanProject() }
     }
 
+    /// Every 20 s: follow Capture One's open session, and fall back to a full scan when FSEvents can't
+    /// be relied on. On local disks file changes arrive through `enqueue` instead.
     private func backgroundTick() {
         guard !isScanningProject, !cards.contains(where: \.isBusy), !isVerifyingBackups else { return }
-        Task { await rescanProject() }
+        Task {
+            let roots = await currentRoots().map(\.standardizedFileURL.path)
+            let safetyDue = lastFullScan.map { Date().timeIntervalSince($0) >= Self.safetyScanInterval } ?? true
+            let watching = !(watcher?.paths.isEmpty ?? true)
+            if roots != lastScannedRoots || pollingRequired || safetyDue || !watching {
+                await rescanProject()
+            }
+        }
+    }
+
+    private func enqueue(_ batch: [FileChange]) {
+        guard !batch.isEmpty else { return }
+        pendingChanges += batch
+        if activeRescanTask == nil { Task { await runUpdates() } }
     }
 
     // MARK: Derived state
@@ -220,39 +271,150 @@ final class AppModel {
         return roots
     }
 
+    /// Re-reads every watched session from disk. Callers that just wrote files await this to see them.
     func rescanProject() async {
+        fullScanPending = true
+        await runUpdates()
+    }
+
+    /// The single serialized loop that changes `project`: full scans when requested, otherwise the queued
+    /// FSEvents changes applied incrementally.
+    private func runUpdates() async {
         if let active = activeRescanTask {
-            rescanPending = true
             await active.value
-            return
+            if !fullScanPending && pendingChanges.isEmpty { return }
+            if let next = activeRescanTask { await next.value; return }
         }
         let task = Task { @MainActor in
-            isScanningProject = true
-            defer {
-                isScanningProject = false
-                activeRescanTask = nil
+            defer { activeRescanTask = nil }
+            while fullScanPending || !pendingChanges.isEmpty {
+                if fullScanPending || project == nil {
+                    await performFullScan()
+                } else {
+                    await applyPendingChanges()
+                }
             }
-            repeat {
-                rescanPending = false
-                let roots = await currentRoots()
-                let store = self.store
-                let snapshot = await Task.detached(priority: .utility) { () -> ProjectSnapshot in
-                    let sessions = SessionLocator.sessions(under: roots)
-                    return ProjectScanner.scan(sessions: sessions, store: store) { p in
-                        Task { @MainActor in self.projectProgress = p }
-                    }
-                }.value
-                projectProgress = nil
-                project = snapshot
-                refreshDerived()
-                announceNewStubs(snapshot)
-                didInitialScan = true
-                if backupsAreStale(for: snapshot) { await refreshBackups(verifyHash: false) }
-            } while rescanPending
         }
         activeRescanTask = task
         await task.value
     }
+
+    private func performFullScan() async {
+        fullScanPending = false
+        pendingChanges.removeAll()  // the scan reads the current state; later events queue up again
+        isScanningProject = true
+        defer { isScanningProject = false }
+        let roots = await currentRoots()
+        let store = self.store
+        let snapshot = await Task.detached(priority: .utility) { () -> ProjectSnapshot in
+            let sessions = SessionLocator.sessions(under: roots)
+            return ProjectScanner.scan(sessions: sessions, store: store) { p in
+                Task { @MainActor in self.projectProgress = p }
+            }
+        }.value
+        lastFullScan = Date()
+        lastScannedRoots = roots.map(\.standardizedFileURL.path)
+        projectProgress = nil
+        updateWatcher(roots: roots, sessions: snapshot.sessions)
+        await install(snapshot, via: "full scan")
+    }
+
+    private func applyPendingChanges() async {
+        guard let current = project else { fullScanPending = true; return }
+        let batch = pendingChanges
+        pendingChanges.removeAll()
+        let store = self.store
+        let outcome = await Task.detached(priority: .utility) {
+            ProjectScanner.apply(batch, to: current, store: store)
+        }.value
+        switch outcome {
+        case .unchanged:
+            break
+        case .needsFullScan:
+            fullScanPending = true
+        case .updated(let snapshot):
+            await install(snapshot, via: "incremental (\(batch.count) events)")
+            #if DEBUG
+            verifyIncrementalUpdate(snapshot)
+            #endif
+        }
+    }
+
+    private func install(_ snapshot: ProjectSnapshot, via source: String) async {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["PARITY_LOG_SCANS"] != nil {
+            Self.debugLog("\(source) → \(snapshot.files.count) files, \(snapshot.stubs.count) stubs, watching \(watcher?.paths.count ?? 0) folders\(pollingRequired ? " (polling)" : "")")
+        }
+        #endif
+        project = snapshot
+        refreshDerived()
+        announceNewStubs(snapshot)
+        didInitialScan = true
+        scheduleGraceTimer()
+        // Backup discovery walks every external volume; don't hold file updates up behind it.
+        if backupsAreStale(for: snapshot), !isRefreshingBackups {
+            isRefreshingBackups = true
+            Task {
+                await refreshBackups(verifyHash: false)
+                isRefreshingBackups = false
+            }
+        }
+    }
+
+    /// Watches the project roots (for new sessions) and every session with FSEvents. Folders on volumes
+    /// where FSEvents is unreliable are left out and polled by `backgroundTick` instead.
+    private func updateWatcher(roots: [URL], sessions: [SessionRef]) {
+        let folders = roots + sessions.map(\.url)
+        let reliable = folders.filter { FileWatcher.isReliable(for: $0) }
+        pollingRequired = reliable.count < folders.count
+        watcher?.watch(reliable.map(\.path))
+    }
+
+    /// Incomplete transfers settle, and dropped-frame gaps surface, when a grace period runs out, which
+    /// is often when nothing changes on disk. Wake at the next such moment to re-evaluate.
+    private func scheduleGraceTimer() {
+        graceTimer?.invalidate()
+        graceTimer = nil
+        guard let project, let deadline = project.nextGraceDeadline(after: Date(), gracePeriod: settings.proxyGracePeriod) else { return }
+        let timer = Timer(fire: deadline.addingTimeInterval(0.5), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.graceDeadlinePassed() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        graceTimer = timer
+    }
+
+    private func graceDeadlinePassed() {
+        guard var snapshot = project else { return }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["PARITY_LOG_SCANS"] != nil {
+            Self.debugLog("grace deadline → re-evaluating \(snapshot.stubs.count) stubs without reading disk")
+        }
+        #endif
+        snapshot.scannedAt = Date()
+        project = snapshot
+        refreshDerived()
+        announceNewStubs(snapshot)
+        scheduleGraceTimer()
+    }
+
+    #if DEBUG
+    /// Debug builds compare an incremental update with a full scan (at most every 30 s) and log any
+    /// difference. Files changing between the two reads can cause a harmless mismatch while shooting.
+    private func verifyIncrementalUpdate(_ incremental: ProjectSnapshot) {
+        guard Date().timeIntervalSince(lastConsistencyCheck) > 30 else { return }
+        lastConsistencyCheck = Date()
+        let sessions = incremental.sessions
+        let store = self.store
+        Task.detached(priority: .background) {
+            let full = ProjectScanner.scan(sessions: sessions, store: store)
+            let a = incremental.consistencySignature, b = full.consistencySignature
+            guard a != b else { return }
+            let onlyIncremental = a.subtracting(b).sorted().prefix(5)
+            let onlyFull = b.subtracting(a).sorted().prefix(5)
+            Self.debugLog("incremental update differs from full scan.\n  only incremental: \(onlyIncremental)\n  only full scan: \(onlyFull)")
+        }
+    }
+    #endif
 
     func refreshDerived() {
         guard let project else { return }
@@ -721,6 +883,6 @@ final class AppModel {
     }
 
     func revealAuditLog() {
-        NSWorkspace.shared.activateFileViewerSelecting([AuditLog().url])
+        NSWorkspace.shared.activateFileViewerSelecting([AuditLog(directory: Self.supportDirectory).url])
     }
 }
