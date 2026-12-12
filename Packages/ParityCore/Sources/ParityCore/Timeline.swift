@@ -55,7 +55,9 @@ public enum TimelineBuilder {
 
     /// - seen: frame keys found on any card scanned so far.
     /// - available: frame keys on cards mounted right now (never requested — they're actionable already).
-    public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = []) -> (days: [DayTimeline], requests: [CardRequest]) {
+    /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
+    public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
+                             proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
         struct Frame { var time: Date; var coverage: Coverage; var available: Bool }
         let cal = Calendar.current
         var grouped: [Date: [String: [Frame]]] = [:]
@@ -67,7 +69,14 @@ public enum TimelineBuilder {
         for f in ordered {
             guard let k = f.key, let m = f.metadata, let t = m.cameraTime, dedupe.insert(k).inserted else { continue }
             let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
-            let cov: Coverage = f.health == .intact ? (seen.contains(k.description) ? .verified : .unseen) : .proxy
+            let isInFlightProxy = f.health == .proxyStub && proxyGracePeriod > 0
+                && project.scannedAt.timeIntervalSince(f.modified) <= proxyGracePeriod
+            let cov: Coverage
+            if f.health == .intact || isInFlightProxy {
+                cov = seen.contains(k.description) ? .verified : .unseen
+            } else {
+                cov = .proxy
+            }
             grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description)))
             labels[m.bodyID] = m.bodyLabel
         }

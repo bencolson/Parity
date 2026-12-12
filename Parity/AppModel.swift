@@ -115,8 +115,21 @@ final class AppModel {
 
     // MARK: Derived state
 
+    /// Grace period before an unreplaced proxy stub is flagged as an incomplete transfer.
+    static let proxyGracePeriod: TimeInterval = 90
+
     var sessions: [SessionRef] { project?.sessions ?? [] }
     var stubs: [SessionFile] { project?.stubs ?? [] }
+    /// Proxy stubs that have remained unreplaced past the grace period.
+    var settledStubs: [SessionFile] {
+        guard let project else { return [] }
+        return project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) > Self.proxyGracePeriod }
+    }
+    /// Proxy stubs modified within the grace period (transfers still in flight).
+    var transferringStubs: [SessionFile] {
+        guard let project else { return [] }
+        return project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) <= Self.proxyGracePeriod }
+    }
 
     /// Bodies whose clocks Parity is compensating for.
     var clockNotes: [BodyClock] {
@@ -125,7 +138,7 @@ final class AppModel {
 
     var statusSymbol: String {
         if cards.contains(where: \.isBusy) { return "sdcard.fill" }
-        if !stubs.isEmpty { return "exclamationmark.triangle.fill" }
+        if !settledStubs.isEmpty { return "exclamationmark.triangle.fill" }
         if sessions.isEmpty { return "equal.circle" }
         return "equal.circle.fill"
     }
@@ -197,14 +210,14 @@ final class AppModel {
         }
         let seen = store?.seenFrameKeys() ?? []
         let mounted = Set(cards.flatMap { $0.files.compactMap { $0.key?.description } })
-        let built = TimelineBuilder.build(project, seen: seen, available: mounted)
+        let built = TimelineBuilder.build(project, seen: seen, available: mounted, proxyGracePeriod: Self.proxyGracePeriod)
         days = built.days
         requests = built.requests
     }
 
     private func announceNewStubs(_ snapshot: ProjectSnapshot) {
         // Ignore stubs still arriving (a transfer in flight is briefly a proxy).
-        let settled = snapshot.stubs.filter { Date().timeIntervalSince($0.modified) > 90 }
+        let settled = snapshot.stubs.filter { snapshot.scannedAt.timeIntervalSince($0.modified) > Self.proxyGracePeriod }
         let fresh = settled.filter { !knownStubs.contains($0.id) }
         knownStubs = Set(settled.map(\.id))
         guard didInitialScan, !fresh.isEmpty, settings.notify else { return }

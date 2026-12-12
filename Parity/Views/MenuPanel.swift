@@ -89,8 +89,12 @@ struct MenuPanel: View {
         if let e = model.storeError { return e }
         guard let p = model.project, !p.sessions.isEmpty else { return "No active session" }
         var parts = [Fmt.plural(p.sessions.count, "session"), Fmt.plural(p.identifiedCount, "frame")]
-        if !p.stubs.isEmpty {
-            parts.insert(Fmt.plural(p.stubs.count, "incomplete file"), at: 0)
+        let settled = model.settledStubs.count
+        let transferring = model.transferringStubs.count
+        if settled > 0 {
+            parts.insert(Fmt.plural(settled, "incomplete file"), at: 0)
+        } else if transferring > 0 {
+            parts.append("\(transferring.formatted()) transferring")
         }
         return parts.joined(separator: " · ")
     }
@@ -116,7 +120,7 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             if model.sessions.isEmpty { emptyState }
             notices
-            if !model.stubs.isEmpty { ProxyList(stubs: model.stubs) }
+            if !model.settledStubs.isEmpty { ProxyList(stubs: model.settledStubs) }
             if !model.cards.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionHeader(title: model.cards.count == 1 ? "Card" : "Cards")
@@ -308,7 +312,6 @@ struct ProxyList: View {
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, g in
                     if index > 0 { Divider().padding(.leading, 32) }
                     let bodies = Set(g.files.compactMap { $0.metadata?.bodyLabel }).sorted().joined(separator: ", ")
-                    let arriving = g.files.filter { Date().timeIntervalSince($0.modified) < 90 }.count
                     HStack(alignment: .center, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.callout)
@@ -320,7 +323,7 @@ struct ProxyList: View {
                                 .font(.callout)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text(detailText(count: g.files.count, bodies: bodies, arriving: arriving))
+                            Text(detailText(count: g.files.count, bodies: bodies))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
@@ -344,10 +347,9 @@ struct ProxyList: View {
         }
     }
 
-    private func detailText(count: Int, bodies: String, arriving: Int) -> String {
+    private func detailText(count: Int, bodies: String) -> String {
         var parts = [Fmt.plural(count, "file")]
         if !bodies.isEmpty { parts.append(bodies) }
-        if arriving > 0 { parts.append("\(arriving.formatted()) transferring") }
         return parts.joined(separator: " · ")
     }
 }

@@ -255,6 +255,24 @@ import Testing
         let key = item.resolutionKey(cardID: card.id)
         #expect(Reconciler.gate(report, resolutions: [key: [.acknowledged]], requireHashVerification: false).isSafe)
     }
+
+    @Test func timelineRespectsProxyGracePeriod() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let scanned = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let stubMod = try #require(scanned.stubs.first?.modified)
+
+        // 30s after stub modification: within 90s grace period -> not flagged as proxy yet.
+        let fresh = ProjectSnapshot(sessions: scanned.sessions, files: scanned.files, scannedAt: stubMod.addingTimeInterval(30))
+        let duringGrace = TimelineBuilder.build(fresh, seen: [], proxyGracePeriod: 90)
+        #expect(duringGrace.days[0].proxies == 0)
+        #expect(duringGrace.requests.allSatisfy { $0.proxies == 0 })
+
+        // 120s after stub modification: past 90s grace period -> flagged as proxy.
+        let settled = ProjectSnapshot(sessions: scanned.sessions, files: scanned.files, scannedAt: stubMod.addingTimeInterval(120))
+        let afterGrace = TimelineBuilder.build(settled, seen: [], proxyGracePeriod: 90)
+        #expect(afterGrace.days[0].proxies == 1)
+        #expect(afterGrace.requests.contains { $0.proxies == 1 })
+    }
 }
 
 /// Writes a demo session + card folder for manual testing of the app:
