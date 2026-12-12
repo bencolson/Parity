@@ -42,7 +42,8 @@ final class CaptureOneMonitor {
     }
 
     /// Resolves Capture One's currently open session via AppleScript (asks for Automation permission once).
-    /// Runs off the main thread so a busy or modal Capture One instance never blocks Parity's UI.
+    /// Runs `osascript` off the main thread (NSAppleScript is main-thread only), with a timeout so a busy
+    /// or modal Capture One instance never blocks Parity's UI or its scans.
     func currentSession() async -> SessionRef? {
         guard let id = Self.runningApp()?.bundleIdentifier else { return nil }
         let outcome = await Task.detached(priority: .utility) { () -> (session: SessionRef?, denied: Bool) in
@@ -88,11 +89,8 @@ final class CaptureOneMonitor {
             end if
             return n & linefeed & pStr & linefeed & cStr
             """
-            var error: NSDictionary?
-            guard let result = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue else {
-                let code = (error?[NSAppleScript.errorNumber] as? Int) ?? 0
-                return (nil, code == -1743)
-            }
+            let script = OSAScriptRunner.run(source, timeout: 15)
+            guard let result = script.output else { return (nil, script.automationDenied) }
             let lines = result.components(separatedBy: .newlines)
             let name = lines.indices.contains(0) ? lines[0].trimmingCharacters(in: .whitespaces) : ""
             let parentPath = lines.indices.contains(1) ? lines[1].trimmingCharacters(in: .whitespaces) : ""
@@ -136,5 +134,44 @@ final class CaptureOneMonitor {
 
         automationDenied = outcome.denied
         return outcome.session
+    }
+}
+
+/// Runs AppleScript in a child `osascript` process. Automation permission is still attributed to Parity,
+/// the responsible process.
+enum OSAScriptRunner {
+    struct Result: Sendable {
+        var output: String?
+        var automationDenied: Bool
+    }
+
+    static func run(_ source: String, timeout: TimeInterval) -> Result {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        let out = Pipe(), err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do { try process.run() } catch { return Result(output: nil, automationDenied: false) }
+        // Read while the process runs so a large result can't fill the pipe and deadlock.
+        final class Output: @unchecked Sendable { var out = Data(), err = Data() }  // each field written by one reader
+        let captured = Output()
+        let reader = DispatchGroup()
+        DispatchQueue.global(qos: .utility).async(group: reader) { captured.out = out.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global(qos: .utility).async(group: reader) { captured.err = err.fileHandleForReading.readDataToEndOfFile() }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            done.wait()
+        }
+        reader.wait()
+        let stderr = String(decoding: captured.err, as: UTF8.self)
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            return Result(output: nil, automationDenied: stderr.contains("-1743"))
+        }
+        var text = String(decoding: captured.out, as: UTF8.self)
+        if text.hasSuffix("\n") { text.removeLast() }
+        return Result(output: text, automationDenied: false)
     }
 }

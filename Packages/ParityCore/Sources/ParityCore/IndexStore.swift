@@ -26,7 +26,17 @@ public struct Resolution: Codable, Sendable, Hashable {
 public final class IndexStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSLock()
-    private var fileCache: [String: (size: UInt64, mtime: Double, inspection: Inspection)] = [:]
+    private var fileCache: [String: (size: UInt64, mtime: Double, inspection: Inspection, seen: Double)] = [:]
+    /// Cache hits whose `seen` stamp is over a day old; written back in one transaction by `flushTouches()`.
+    private var pendingTouches: [String] = []
+    /// In-memory mirrors of `card_frames` and `resolutions`, so the 20 s refresh never queries SQLite.
+    private var seenKeys = Set<String>()
+    private var resolutionCache: [String: Set<ResolutionAction>] = [:]
+    private let now: () -> Date
+
+    /// File cache entries not seen in a scan for this long are dropped at launch.
+    public static let fileCacheRetention: TimeInterval = 30 * 86_400
+    private static let touchInterval: TimeInterval = 86_400
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public static var defaultDirectory: URL {
@@ -34,7 +44,8 @@ public final class IndexStore: @unchecked Sendable {
         return base.appendingPathComponent("Parity", isDirectory: true)
     }
 
-    public init(directory: URL = IndexStore.defaultDirectory) throws {
+    public init(directory: URL = IndexStore.defaultDirectory, now: @escaping () -> Date = Date.init) throws {
+        self.now = now
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent("parity.sqlite").path
         guard sqlite3_open(path, &db) == SQLITE_OK else { throw ParityError.io("Open index database", EIO) }
@@ -47,7 +58,26 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             """)
+        try migrate()
+        pruneFileCache()
         loadFileCache()
+        loadSeenKeys()
+        loadResolutions()
+    }
+
+    /// Adds `file_cache.seen` (last time a scan saw the path) to databases created before 0.2.2.
+    private func migrate() throws {
+        var hasSeen = false
+        query("PRAGMA table_info(file_cache)") { s in
+            if let n = sqlite3_column_text(s, 1), String(cString: n) == "seen" { hasSeen = true }
+        }
+        guard !hasSeen else { return }
+        try exec("ALTER TABLE file_cache ADD COLUMN seen REAL")
+        run("UPDATE file_cache SET seen=?", [.real(now().timeIntervalSince1970)])
+    }
+
+    private func pruneFileCache() {
+        run("DELETE FROM file_cache WHERE seen < ?", [.real(now().timeIntervalSince1970 - Self.fileCacheRetention)])
     }
 
     deinit { sqlite3_close(db) }
@@ -57,29 +87,66 @@ public final class IndexStore: @unchecked Sendable {
     public func cachedInspection(path: String, size: UInt64, mtime: Double) -> Inspection? {
         lock.lock(); defer { lock.unlock() }
         guard let c = fileCache[path], c.size == size, c.mtime == mtime else { return nil }
+        let t = now().timeIntervalSince1970
+        if t - c.seen > Self.touchInterval {
+            fileCache[path]?.seen = t
+            pendingTouches.append(path)
+        }
         return c.inspection
+    }
+
+    /// Persists the `seen` stamps of cache hits collected since the last flush (at most once a day per file).
+    public func flushTouches() {
+        lock.lock(); defer { lock.unlock() }
+        guard !pendingTouches.isEmpty else { return }
+        let t = now().timeIntervalSince1970
+        try? execLocked("BEGIN")
+        for p in pendingTouches { run("UPDATE file_cache SET seen=? WHERE path=?", [.real(t), .text(p)]) }
+        try? execLocked("COMMIT")
+        pendingTouches.removeAll()
+    }
+
+    public var fileCacheCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return fileCache.count
     }
 
     public func storeInspections(_ items: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)]) {
         guard !items.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         let enc = JSONEncoder()
+        let t = now().timeIntervalSince1970
         try? execLocked("BEGIN")
         for i in items {
-            fileCache[i.path] = (i.size, i.mtime, i.inspection)
+            fileCache[i.path] = (i.size, i.mtime, i.inspection, t)
             guard let blob = try? enc.encode(i.inspection) else { continue }
-            run("INSERT OR REPLACE INTO file_cache VALUES(?,?,?,?)", [.text(i.path), .int(Int64(i.size)), .real(i.mtime), .blob(blob)])
+            run("INSERT OR REPLACE INTO file_cache(path, size, mtime, inspection, seen) VALUES(?,?,?,?,?)",
+                [.text(i.path), .int(Int64(i.size)), .real(i.mtime), .blob(blob), .real(t)])
         }
         try? execLocked("COMMIT")
     }
 
     private func loadFileCache() {
         let dec = JSONDecoder()
-        query("SELECT path, size, mtime, inspection FROM file_cache") { s in
+        query("SELECT path, size, mtime, inspection, seen FROM file_cache") { s in
             guard let p = sqlite3_column_text(s, 0), let b = sqlite3_column_blob(s, 3) else { return }
             let data = Data(bytes: b, count: Int(sqlite3_column_bytes(s, 3)))
             guard let ins = try? dec.decode(Inspection.self, from: data) else { return }
-            fileCache[String(cString: p)] = (UInt64(sqlite3_column_int64(s, 1)), sqlite3_column_double(s, 2), ins)
+            fileCache[String(cString: p)] = (UInt64(sqlite3_column_int64(s, 1)), sqlite3_column_double(s, 2), ins, sqlite3_column_double(s, 4))
+        }
+    }
+
+    private func loadSeenKeys() {
+        query("SELECT DISTINCT frame_key FROM card_frames") { s in
+            if let p = sqlite3_column_text(s, 0) { seenKeys.insert(String(cString: p)) }
+        }
+    }
+
+    private func loadResolutions() {
+        query("SELECT frame_key, action FROM resolutions") { s in
+            guard let k = sqlite3_column_text(s, 0), let a = sqlite3_column_text(s, 1),
+                  let action = ResolutionAction(rawValue: String(cString: a)) else { return }
+            resolutionCache[String(cString: k), default: []].insert(action)
         }
     }
 
@@ -94,15 +161,12 @@ public final class IndexStore: @unchecked Sendable {
              .text(sorted.first ?? ""), .text(sorted.last ?? ""), .real(Date().timeIntervalSince1970)])
         for k in frameKeys { run("INSERT OR IGNORE INTO card_frames VALUES(?,?)", [.text(cardID), .text(k)]) }
         try? execLocked("COMMIT")
+        seenKeys.formUnion(frameKeys)
     }
 
     public func seenFrameKeys() -> Set<String> {
         lock.lock(); defer { lock.unlock() }
-        var out = Set<String>()
-        query("SELECT DISTINCT frame_key FROM card_frames") { s in
-            if let p = sqlite3_column_text(s, 0) { out.insert(String(cString: p)) }
-        }
-        return out
+        return seenKeys
     }
 
     // MARK: resolutions
@@ -111,29 +175,28 @@ public final class IndexStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         run("INSERT OR REPLACE INTO resolutions VALUES(?,?,?,?)",
             [.text(r.frameKey), .text(r.action.rawValue), r.detail.map { .text($0) } ?? .null, .real(r.at.timeIntervalSince1970)])
+        resolutionCache[r.frameKey, default: []].insert(r.action)
     }
 
     public func removeResolution(frameKey: String, action: ResolutionAction) {
         lock.lock(); defer { lock.unlock() }
         run("DELETE FROM resolutions WHERE frame_key=? AND action=?", [.text(frameKey), .text(action.rawValue)])
+        resolutionCache[frameKey]?.remove(action)
+        if resolutionCache[frameKey]?.isEmpty == true { resolutionCache[frameKey] = nil }
     }
 
     public func resolutions() -> [String: Set<ResolutionAction>] {
         lock.lock(); defer { lock.unlock() }
-        var out: [String: Set<ResolutionAction>] = [:]
-        query("SELECT frame_key, action FROM resolutions") { s in
-            guard let k = sqlite3_column_text(s, 0), let a = sqlite3_column_text(s, 1),
-                  let action = ResolutionAction(rawValue: String(cString: a)) else { return }
-            out[String(cString: k), default: []].insert(action)
-        }
-        return out
+        return resolutionCache
     }
 
     // MARK: pending preview purges
 
     public func addPendingPurges(_ paths: [String]) {
         lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
         for p in paths { run("INSERT OR REPLACE INTO pending_purges VALUES(?,?)", [.text(p), .real(Date().timeIntervalSince1970)]) }
+        try? execLocked("COMMIT")
     }
 
     public func pendingPurges() -> [String] {
@@ -147,7 +210,9 @@ public final class IndexStore: @unchecked Sendable {
 
     public func clearPendingPurges(_ paths: [String]) {
         lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
         for p in paths { run("DELETE FROM pending_purges WHERE path=?", [.text(p)]) }
+        try? execLocked("COMMIT")
     }
 
     // MARK: SQLite helpers (callers hold `lock`, except during init)

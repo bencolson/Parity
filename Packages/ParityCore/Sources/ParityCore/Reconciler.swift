@@ -51,6 +51,12 @@ public struct CardItem: Sendable, Identifiable, Hashable {
     public var note: String?
     public var id: String { file.id }
 
+    /// The card copy is intact and its session copy is intact, so a byte-for-byte check is meaningful.
+    /// (A damaged card copy whose session copy is fine counts as safe, but can never hash-match.)
+    public var isHashVerifiable: Bool {
+        (verdict == .intact || verdict == .trashed) && file.inspection?.health == .intact && match?.health == .intact
+    }
+
     /// Stable resolution key for this item, falling back to a card-scoped file key when EXIF metadata is unavailable.
     public func resolutionKey(cardID: String) -> String {
         file.key?.description ?? "unreadable|\(cardID)|\(file.relativePath)|\(file.size)"
@@ -78,6 +84,20 @@ public struct FormatGate: Sendable {
 }
 
 public enum Reconciler {
+    /// How far outside the shoot window a frame from a body with no frames in the session may fall and
+    /// still count as this shoot. Without session frames that body's clock can't be calibrated, so allow
+    /// for a camera left on the wrong timezone or day.
+    public static let uncalibratedBodyTolerance: TimeInterval = 36 * 3600
+
+    /// A card frame belongs to this shoot when its body has frames in the session (its clock is
+    /// calibrated, so the shoot window applies directly) or, for a body the session has never seen,
+    /// when its time broadly lines up with the shoot.
+    static func isInShoot(_ real: Date, body: String, project: ProjectSnapshot) -> Bool {
+        project.bodies.contains(body)
+            ? project.window.contains(real)
+            : project.window.contains(real, tolerance: uncalibratedBodyTolerance)
+    }
+
     public static func reconcile(card: CardRef, files: [CardFile], project: ProjectSnapshot,
                                  otherMedia: [CardMediaFile] = []) -> CardReport {
         var items: [CardItem] = []
@@ -91,11 +111,19 @@ public enum Reconciler {
             let real = project.clock.realTime(cameraTime: t, body: meta.bodyID)
             var item = CardItem(file: f, verdict: .missing, realTime: real)
             let candidates = project.byKey[key] ?? []
+            let inShoot = isInShoot(real, body: meta.bodyID, project: project)
 
             if ins.health != .intact {
-                // Card copy itself is damaged; never use it as a repair source.
-                item.verdict = candidates.isEmpty && !project.window.contains(real) ? .ignored : .unreadable
-                item.note = Self.cardHealthNote(ins.health)
+                // Card copy itself is damaged; never use it as a repair source. If the session already
+                // holds an intact copy the frame is safe, so don't make the user review it.
+                if let hit = candidates.first(where: { $0.health == .intact }) {
+                    item.verdict = hit.bucket == .trash ? .trashed : .intact
+                    item.match = hit
+                    item.note = "\(Self.cardHealthNote(ins.health)); session copy is intact"
+                } else {
+                    item.verdict = candidates.isEmpty && !inShoot ? .ignored : .unreadable
+                    item.note = Self.cardHealthNote(ins.health)
+                }
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
                 item.verdict = .intact; item.match = hit
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket == .trash }) {
@@ -113,7 +141,7 @@ public enum Reconciler {
             } else if !candidates.isEmpty, let offline = candidates.first(where: \.isOffline) {
                 item.verdict = .anomaly; item.match = offline
                 item.note = "Session copy is stored online only"
-            } else if !project.window.contains(real) {
+            } else if !inShoot {
                 item.verdict = .ignored
             } else {
                 item.verdict = .missing
@@ -195,7 +223,7 @@ public enum Reconciler {
             blockers.append("\(n) incomplete \(n == 1 ? "file" : "files") from this time range not on this card")
         }
         if requireHashVerification {
-            let unverified = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !resolved($0, .verified) }.count
+            let unverified = r.items.filter { $0.isHashVerifiable && !resolved($0, .verified) }.count
             if unverified > 0 { blockers.append("\(unverified) \(unverified == 1 ? "frame" : "frames") not yet verified") }
         }
         return FormatGate(blockers: blockers)

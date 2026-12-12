@@ -77,7 +77,7 @@ final class AppSettings {
         notify = d.bool(forKey: "notify")
         if let data = d.data(forKey: "backupDestinations"),
            let decoded = try? JSONDecoder().decode([BackupDestination].self, from: data) {
-            backupDestinations = decoded
+            backupDestinations = decoded.uniquedByID()
         } else {
             backupDestinations = []
         }

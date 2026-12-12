@@ -14,6 +14,15 @@ public struct BackupDestination: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
+extension Array where Element == BackupDestination {
+    /// Drops later entries that share an `id` (same primary session and backup path), e.g. after a drive
+    /// was renamed and the same backup was added again under its new volume name.
+    public func uniquedByID() -> [BackupDestination] {
+        var seen = Set<String>()
+        return filter { seen.insert($0.id).inserted }
+    }
+}
+
 /// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive.
 public struct BackupSuggestion: Sendable, Hashable, Identifiable {
     public var id: String { "\(primarySession.id)|\(backupSession.id)" }

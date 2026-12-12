@@ -46,6 +46,12 @@ final class AppModel {
     @ObservationIgnored private var didInitialScan = false
     @ObservationIgnored private var activeRescanTask: Task<Void, Never>?
     @ObservationIgnored private var rescanPending = false
+    /// When external backups were last checked, and for which sessions (see `backupsAreStale`).
+    @ObservationIgnored private var lastBackupRefresh: Date?
+    @ObservationIgnored private var lastBackupSessionIDs: Set<String> = []
+    /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap and when the watched
+    /// sessions change; otherwise at most this often, so spinning drives and NAS shares can idle.
+    static let backupRefreshInterval: TimeInterval = 10 * 60
 
     var storeError: String?
     var project: ProjectSnapshot?
@@ -156,7 +162,7 @@ final class AppModel {
     /// Configured external backup destinations for currently active sessions.
     var activeBackupDestinations: [BackupDestination] {
         let ids = Set(sessions.map(\.id))
-        return settings.backupDestinations.filter { ids.contains($0.primarySessionID) }
+        return settings.backupDestinations.filter { ids.contains($0.primarySessionID) }.uniquedByID()
     }
 
     /// Bodies whose clocks Parity is compensating for.
@@ -241,7 +247,7 @@ final class AppModel {
                 refreshDerived()
                 announceNewStubs(snapshot)
                 didInitialScan = true
-                await refreshBackups(verifyHash: false)
+                if backupsAreStale(for: snapshot) { await refreshBackups(verifyHash: false) }
             } while rescanPending
         }
         activeRescanTask = task
@@ -282,6 +288,12 @@ final class AppModel {
 
     // MARK: External Backup Drives (CR3)
 
+    private func backupsAreStale(for snapshot: ProjectSnapshot) -> Bool {
+        guard let last = lastBackupRefresh else { return true }
+        if Set(snapshot.sessions.map(\.id)) != lastBackupSessionIDs { return true }
+        return Date().timeIntervalSince(last) >= Self.backupRefreshInterval
+    }
+
     func refreshBackups(verifyHash: Bool) async {
         guard let project, !project.sessions.isEmpty else {
             backupSuggestions = []
@@ -301,11 +313,13 @@ final class AppModel {
         }
 
         let sessions = project.sessions
+        lastBackupRefresh = Date()
+        lastBackupSessionIDs = Set(sessions.map(\.id))
         let configured = activeBackupDestinations
         let configuredIDs = Set(configured.map(\.id))
         let dismissed = settings.dismissedBackupSuggestions
         let store = self.store
-        let existingHashStatuses = Dictionary(uniqueKeysWithValues: backupStatuses.map { ($0.id, $0) })
+        let existingHashStatuses = Dictionary(backupStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
             let discovered = BackupDiscovery.discover(for: sessions).filter { s in
@@ -344,7 +358,7 @@ final class AppModel {
             backupURL: suggestion.backupSession.url,
             volumeName: suggestion.volumeName
         )
-        if !settings.backupDestinations.contains(dest) {
+        if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         backupSuggestions.removeAll { $0.id == suggestion.id }
@@ -369,7 +383,7 @@ final class AppModel {
         guard target.standardizedFileURL != session.url.standardizedFileURL else { return }
         let volName = (try? target.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? target.lastPathComponent
         let dest = BackupDestination(primarySessionID: session.id, backupURL: target, volumeName: volName)
-        if !settings.backupDestinations.contains(dest) {
+        if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         Task { await refreshBackups(verifyHash: settings.hashVerifyBackups) }
@@ -579,7 +593,7 @@ final class AppModel {
     func verifyAll(_ card: CardModel) {
         guard !card.isBusy, let r = card.report else { return }
         card.lastRecoveredURLs = []
-        let items = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !isResolved($0, .verified, cardID: card.id) }
+        let items = r.items.filter { $0.isHashVerifiable && !isResolved($0, .verified, cardID: card.id) }
         Task {
             let done = await run(card, label: "Verifying checksums", items: items) { op, item, id in
                 try op.verify(item, cardID: id) ? OperationRecord(action: .verified, source: item.file.url) : nil
@@ -593,7 +607,8 @@ final class AppModel {
 
     /// Frames whose intact copy is in a session (incl. its Trash).
     func deletableItems(_ card: CardModel) -> [CardItem] {
-        card.report?.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && $0.match?.health == .intact } ?? []
+        // Damaged card copies are left alone: they can't be hash-checked, and formatting removes them.
+        card.report?.items.filter(\.isHashVerifiable) ?? []
     }
 
     /// Missing frames the user reviewed and chose not to import.

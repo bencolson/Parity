@@ -103,6 +103,10 @@ public struct ProjectSnapshot: Sendable {
     public let byMoment: [String: [SessionFile]]
     /// Per body, non-trash identified frames sorted by camera time (for neighbour lookups).
     public let byBody: [String: [SessionFile]]
+    /// Capture One proxy stubs (incomplete wireless transfers), computed once per scan.
+    public let stubs: [SessionFile]
+    /// Every camera body with at least one identified frame in the project (Trash included).
+    public let bodies: Set<String>
 
     public init(sessions: [SessionRef], files: [SessionFile], scannedAt: Date = Date()) {
         self.sessions = sessions
@@ -114,7 +118,11 @@ public struct ProjectSnapshot: Sendable {
         var byKey: [FrameKey: [SessionFile]] = [:]
         var byMoment: [String: [SessionFile]] = [:]
         var byBody: [String: [SessionFile]] = [:]
+        var stubs: [SessionFile] = []
+        var bodies = Set<String>()
         for f in files {
+            if f.health == .proxyStub { stubs.append(f) }
+            if let m = f.metadata { bodies.insert(m.bodyID) }
             guard let k = f.key else { continue }
             byKey[k, default: []].append(f)
             byMoment[k.moment, default: []].append(f)
@@ -126,9 +134,10 @@ public struct ProjectSnapshot: Sendable {
         self.byKey = byKey
         self.byMoment = byMoment
         self.byBody = byBody
+        self.stubs = stubs
+        self.bodies = bodies
     }
 
-    public var stubs: [SessionFile] { files.filter { $0.health == .proxyStub } }
     public var damaged: [SessionFile] { files.filter { $0.health == .corrupt || $0.health == .truncated } }
     public var offline: [SessionFile] { files.filter(\.isOffline) }
     public var identifiedCount: Int { files.reduce(0) { $0 + ($1.key == nil ? 0 : 1) } }
@@ -146,17 +155,34 @@ public enum ProjectScanner {
     /// re-inspected in case Capture One finished the transfer in the background.
     public static func scan(sessions: [SessionRef], store: IndexStore?, progress: (@Sendable (Progress) -> Void)? = nil) -> ProjectSnapshot {
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
-        struct Pending: Sendable { var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date? }
+        struct Pending: Sendable {
+            var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date?
+            var relativeFolder: String; var bucket: Bucket
+        }
         var found: [Pending] = []
+        // Resolving symlinks costs several syscalls, so do it once per directory rather than per file.
+        var folderInfo: [String: (relative: String, bucket: Bucket)] = [:]
 
         for session in sessions {
+            let rootParts = session.url.pathComponents
             guard let e = FileManager.default.enumerator(at: session.url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in e {
                 let name = url.lastPathComponent
                 if name == "CaptureOne" || name == "Output" { e.skipDescendants(); continue }
                 guard Noise.isRaw(url), let rv = try? url.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
+                let dir = url.deletingLastPathComponent()
+                let info: (relative: String, bucket: Bucket)
+                if let cached = folderInfo[session.id + "\u{0}" + dir.path] {
+                    info = cached
+                } else {
+                    let parts = dir.resolvingSymlinksInPath().pathComponents
+                    let rel = parts.starts(with: rootParts) ? parts.dropFirst(rootParts.count).joined(separator: "/") : ""
+                    info = (rel, bucket(forRelativeFolder: rel))
+                    folderInfo[session.id + "\u{0}" + dir.path] = info
+                }
                 found.append(Pending(session: session, url: url, size: UInt64(rv.fileSize ?? 0),
-                                     mtime: rv.contentModificationDate, created: rv.creationDate))
+                                     mtime: rv.contentModificationDate, created: rv.creationDate,
+                                     relativeFolder: info.relative, bucket: info.bucket))
             }
         }
 
@@ -186,20 +212,25 @@ public enum ProjectScanner {
                         acc.lock.lock(); acc.toStore.append((p.url.path, p.size, mtime, ins)); acc.lock.unlock()
                     }
                 }
-                let folder = p.url.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents
-                let rootParts = p.session.url.pathComponents
-                let relFolder = folder.starts(with: rootParts) ? folder.dropFirst(rootParts.count).joined(separator: "/") : ""
-                let first = relFolder.split(separator: "/").first.map(String.init) ?? ""
-                let bucket: Bucket = first == "Trash" ? .trash : first == "Selects" ? .selects : first == "Capture" ? .capture : .other
-                out[i] = SessionFile(url: p.url, session: p.session, bucket: bucket, relativeFolder: relFolder, size: p.size,
+                out[i] = SessionFile(url: p.url, session: p.session, bucket: p.bucket, relativeFolder: p.relativeFolder, size: p.size,
                                      created: p.created, modified: p.mtime ?? .distantPast, inspection: inspection)
                 acc.lock.lock(); acc.done += 1; let d = acc.done; acc.lock.unlock()
                 if d % 200 == 0 { progress?(Progress(done: d, total: total)) }
             }
         }
         store?.storeInspections(acc.toStore)
+        store?.flushTouches()
         progress?(Progress(done: total, total: total))
         return ProjectSnapshot(sessions: sessions, files: results.compactMap { $0 })
+    }
+
+    static func bucket(forRelativeFolder rel: String) -> Bucket {
+        switch rel.split(separator: "/").first {
+        case "Trash": return .trash
+        case "Selects": return .selects
+        case "Capture": return .capture
+        default: return .other
+        }
     }
 
     /// True for online-only placeholders (iCloud, Dropbox/LucidLink File Provider): reading would download.
@@ -278,6 +309,11 @@ public struct ShootWindow: Sendable {
     public var days: [Date]
 
     public func contains(_ d: Date) -> Bool { intervals.contains { $0.contains(d) } }
+
+    /// Like `contains`, widened by `tolerance` on both sides of every interval.
+    public func contains(_ d: Date, tolerance: TimeInterval) -> Bool {
+        intervals.contains { d >= $0.lowerBound.addingTimeInterval(-tolerance) && d <= $0.upperBound.addingTimeInterval(tolerance) }
+    }
 
     static func build(files: [SessionFile], clock: ClockModel, buffer: TimeInterval = 3 * 3600) -> ShootWindow {
         let cal = Calendar.current

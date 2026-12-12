@@ -37,7 +37,8 @@ public enum ISOBMFF {
             } else if size == 0 {
                 size = end - pos
             }
-            guard size >= hs, pos + size <= end else { return Walk(boxes: boxes, endsCleanly: false) }
+            // Compare against the remaining length so a corrupt (huge) size can't overflow.
+            guard size >= hs, size <= end - pos else { return Walk(boxes: boxes, endsCleanly: false) }
             boxes.append(Box(type: type, offset: pos, headerSize: hs, size: size))
             pos += size
         }
@@ -59,7 +60,7 @@ public enum ISOBMFF {
             } else if size == 0 {
                 size = end - pos
             }
-            guard size >= hs, pos + size <= end else { break }
+            guard size >= hs, size <= end - pos else { break }
             boxes.append(Box(type: type, offset: UInt64(pos), headerSize: UInt64(hs), size: UInt64(size)))
             pos += size
         }
