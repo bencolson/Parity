@@ -36,22 +36,25 @@ final class CaptureOneMonitor {
     }
 
     /// Path of Capture One's current document via AppleScript (asks for Automation permission once).
-    func currentDocumentURL() -> URL? {
+    /// Runs off the main thread so a busy or modal Capture One instance never blocks Parity's UI.
+    func currentDocumentURL() async -> URL? {
         guard let id = Self.runningApp()?.bundleIdentifier else { return nil }
-        let source = """
-        tell application id "\(id)"
-            if (count of documents) is 0 then return ""
-            set p to path of current document
-        end tell
-        try
-            return POSIX path of (p as alias)
-        on error
-            return p as text
-        end try
-        """
-        var error: NSDictionary?
-        guard let result = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue,
-              result.hasPrefix("/") else { return nil }
-        return URL(fileURLWithPath: result)
+        return await Task.detached(priority: .utility) { () -> URL? in
+            let source = """
+            tell application id "\(id)"
+                if (count of documents) is 0 then return ""
+                set p to path of current document
+            end tell
+            try
+                return POSIX path of (p as alias)
+            on error
+                return p as text
+            end try
+            """
+            var error: NSDictionary?
+            guard let result = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue,
+                  result.hasPrefix("/") else { return nil }
+            return URL(fileURLWithPath: result)
+        }.value
     }
 }

@@ -35,6 +35,11 @@ public struct CardItem: Sendable, Identifiable, Hashable {
     public var plan: RecoveryPlan?
     public var note: String?
     public var id: String { file.id }
+
+    /// Stable resolution key for this item, falling back to a card-scoped file key when EXIF metadata is unavailable.
+    public func resolutionKey(cardID: String) -> String {
+        file.key?.description ?? "unreadable|\(cardID)|\(file.relativePath)|\(file.size)"
+    }
 }
 
 public struct CardReport: Sendable {
@@ -132,10 +137,7 @@ public enum Reconciler {
         }
         let anchor = before ?? after
         guard let session = anchor?.session ?? project.sessions.first else { return nil }
-        let folder: String? = {
-            guard let b = before, let a = after else { return anchor?.relativeFolder }
-            return b.relativeFolder == a.relativeFolder ? b.relativeFolder : b.relativeFolder
-        }()
+        let folder = before?.relativeFolder ?? after?.relativeFolder
         return RecoveryPlan(session: session, destination: session.recoveredFolder, neighborFolder: folder,
                             before: before?.url.lastPathComponent, after: after?.url.lastPathComponent)
     }
@@ -154,7 +156,7 @@ public enum Reconciler {
     public static func gate(_ r: CardReport, resolutions: [String: Set<ResolutionAction>], requireHashVerification: Bool) -> FormatGate {
         var blockers: [String] = []
         func resolved(_ i: CardItem, _ a: ResolutionAction) -> Bool {
-            i.file.key.map { resolutions[$0.description]?.contains(a) == true } ?? false
+            resolutions[i.resolutionKey(cardID: r.card.id)]?.contains(a) == true
         }
         let repair = r.count(.repair)
         if repair > 0 { blockers.append("\(repair) incomplete \(repair == 1 ? "file" : "files") to repair") }

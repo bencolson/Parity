@@ -184,7 +184,7 @@ struct CardPanel: View {
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                        Button("Mark Reviewed") { model.acknowledge(flagged) }
+                        Button("Mark Reviewed") { model.acknowledge(flagged, on: card) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .padding(.top, 2)
@@ -203,8 +203,8 @@ struct CardPanel: View {
 
     @ViewBuilder private func actions(_ r: CardReport) -> some View {
         let repair = r.count(.repair)
-        let missing = r.items(.missing).filter { !model.isResolved($0, .skipped) }
-        let unverified = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !model.isResolved($0, .verified) }
+        let missing = r.items(.missing).filter { !model.isResolved($0, .skipped, cardID: card.id) }
+        let unverified = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !model.isResolved($0, .verified, cardID: card.id) }
         let deletable = model.deletableItems(card)
         let skipped = model.skippedItems(card)
         let others = model.otherShootItems(card)

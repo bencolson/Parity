@@ -11,7 +11,7 @@ struct MissingReviewView: View {
 
     private var card: CardModel? { model.cards.first { $0.id == model.reviewCardID } ?? model.cards.first }
     private var items: [CardItem] {
-        (card?.report?.items(.missing) ?? []).filter { !model.isResolved($0, .skipped) }
+        (card?.report?.items(.missing) ?? []).filter { !model.isResolved($0, .skipped, cardID: card?.id) }
             .sorted { ($0.realTime ?? .distantPast) < ($1.realTime ?? .distantPast) }
     }
 
@@ -150,7 +150,7 @@ struct MissingReviewView: View {
             Spacer()
 
             Button(skipped.isEmpty ? "Skip Unselected" : "Skip \(skipped.count.formatted()) Unselected") {
-                model.skip(skipped)
+                model.skip(skipped, on: card)
             }
             .buttonStyle(.bordered)
             .disabled(skipped.isEmpty)

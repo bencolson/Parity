@@ -41,6 +41,8 @@ final class AppModel {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var knownStubs = Set<String>()
     @ObservationIgnored private var didInitialScan = false
+    @ObservationIgnored private var activeRescanTask: Task<Void, Never>?
+    @ObservationIgnored private var rescanPending = false
 
     var storeError: String?
     var project: ProjectSnapshot?
@@ -132,16 +134,17 @@ final class AppModel {
         return Reconciler.gate(r, resolutions: resolutions, requireHashVerification: settings.hashVerifyAll)
     }
 
-    func isResolved(_ item: CardItem, _ action: ResolutionAction) -> Bool {
-        guard let k = item.file.key?.description else { return false }
-        return resolutions[k]?.contains(action) == true
+    func isResolved(_ item: CardItem, _ action: ResolutionAction, cardID: String? = nil) -> Bool {
+        let key = cardID.map { item.resolutionKey(cardID: $0) } ?? item.file.key?.description
+        guard let key else { return false }
+        return resolutions[key]?.contains(action) == true
     }
 
     // MARK: Project scanning
 
-    private func currentRoots() -> [URL] {
+    private func currentRoots() async -> [URL] {
         var roots = settings.projectRoots
-        if settings.followCaptureOne, captureOne.isRunning, let doc = captureOne.currentDocumentURL(),
+        if settings.followCaptureOne, captureOne.isRunning, let doc = await captureOne.currentDocumentURL(),
            let s = SessionLocator.session(containing: doc) {
             c1Session = s
             roots.append(s.url)
@@ -153,23 +156,36 @@ final class AppModel {
     }
 
     func rescanProject() async {
-        guard !isScanningProject else { return }
-        isScanningProject = true
-        defer { isScanningProject = false }
-
-        let roots = currentRoots()
-        let store = self.store
-        let snapshot = await Task.detached(priority: .utility) { () -> ProjectSnapshot in
-            let sessions = SessionLocator.sessions(under: roots)
-            return ProjectScanner.scan(sessions: sessions, store: store) { p in
-                Task { @MainActor in self.projectProgress = p }
+        if let active = activeRescanTask {
+            rescanPending = true
+            await active.value
+            return
+        }
+        let task = Task { @MainActor in
+            isScanningProject = true
+            defer {
+                isScanningProject = false
+                activeRescanTask = nil
             }
-        }.value
-        projectProgress = nil
-        project = snapshot
-        refreshDerived()
-        announceNewStubs(snapshot)
-        didInitialScan = true
+            repeat {
+                rescanPending = false
+                let roots = await currentRoots()
+                let store = self.store
+                let snapshot = await Task.detached(priority: .utility) { () -> ProjectSnapshot in
+                    let sessions = SessionLocator.sessions(under: roots)
+                    return ProjectScanner.scan(sessions: sessions, store: store) { p in
+                        Task { @MainActor in self.projectProgress = p }
+                    }
+                }.value
+                projectProgress = nil
+                project = snapshot
+                refreshDerived()
+                announceNewStubs(snapshot)
+                didInitialScan = true
+            } while rescanPending
+        }
+        activeRescanTask = task
+        await task.value
     }
 
     private func refreshDerived() {
@@ -221,9 +237,9 @@ final class AppModel {
         scan(card)
     }
 
-    func scan(_ card: CardModel) {
+    func scan(_ card: CardModel, preserveErrors: Bool = false) {
         card.phase = .scanning(done: 0, total: 0)
-        card.errors = []
+        if !preserveErrors { card.errors = [] }
         let ref = card.ref
         Task {
             if project == nil { await rescanProject() }
@@ -289,7 +305,7 @@ final class AppModel {
     }
 
     func repairAll(_ card: CardModel) {
-        guard let items = card.report?.items(.repair) else { return }
+        guard !card.isBusy, let items = card.report?.items(.repair) else { return }
         Task {
             let done = await run(card, label: "Repairing files", items: items) { op, item, id in try op.repair(item, cardID: id) }
             let repaired = done.compactMap(\.destination)
@@ -301,6 +317,7 @@ final class AppModel {
     }
 
     func recover(_ items: [CardItem], from card: CardModel) {
+        guard !card.isBusy, !items.isEmpty else { return }
         Task {
             let done = await run(card, label: "Recovering frames", items: items) { op, item, id in try op.recover(item, cardID: id) }
             card.lastResult = done.count == items.count
@@ -309,23 +326,23 @@ final class AppModel {
         }
     }
 
-    func skip(_ items: [CardItem]) {
-        for i in items { mark(i, .skipped) }
+    func skip(_ items: [CardItem], on card: CardModel) {
+        for i in items { mark(i, .skipped, cardID: card.ref.id) }
     }
 
-    func acknowledge(_ items: [CardItem]) {
-        for i in items { mark(i, .acknowledged) }
+    func acknowledge(_ items: [CardItem], on card: CardModel) {
+        for i in items { mark(i, .acknowledged, cardID: card.ref.id) }
     }
 
-    private func mark(_ item: CardItem, _ action: ResolutionAction) {
-        guard let k = item.file.key?.description else { return }
+    private func mark(_ item: CardItem, _ action: ResolutionAction, cardID: String) {
+        let k = item.resolutionKey(cardID: cardID)
         store?.setResolution(Resolution(frameKey: k, action: action, detail: nil, at: Date()))
         resolutions[k, default: []].insert(action)
     }
 
     func verifyAll(_ card: CardModel) {
-        guard let r = card.report else { return }
-        let items = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !isResolved($0, .verified) }
+        guard !card.isBusy, let r = card.report else { return }
+        let items = r.items.filter { ($0.verdict == .intact || $0.verdict == .trashed) && !isResolved($0, .verified, cardID: card.id) }
         Task {
             let done = await run(card, label: "Verifying checksums", items: items) { op, item, id in
                 try op.verify(item, cardID: id) ? OperationRecord(action: .verified, source: item.file.url) : nil
@@ -344,7 +361,7 @@ final class AppModel {
 
     /// Missing shots the user reviewed and chose not to import.
     func skippedItems(_ card: CardModel) -> [CardItem] {
-        card.report?.items(.missing).filter { isResolved($0, .skipped) } ?? []
+        card.report?.items(.missing).filter { isResolved($0, .skipped, cardID: card.id) } ?? []
     }
 
     /// Files outside this project's shoot days (older jobs on a reused card).
@@ -354,9 +371,11 @@ final class AppModel {
 
     /// Clears verified frames and skipped frames, so the card can return to the camera empty.
     func deleteVerified(_ card: CardModel) {
+        guard !card.isBusy else { return }
         let verified = deletableItems(card)
         let skipped = skippedItems(card)
         let total = verified.count + skipped.count
+        guard total > 0 else { return }
         let hash = settings.hashBeforeDelete
         Task {
             let done = await run(card, label: "Clearing card", items: verified + skipped) { op, item, id in
@@ -367,18 +386,20 @@ final class AppModel {
             card.lastResult = done.count == total
                 ? "Cleared \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") from \(card.ref.name)."
                 : "Cleared \(done.count.formatted()) of \(total.formatted()) frames from \(card.ref.name)."
-            scan(card)
+            scan(card, preserveErrors: true)
         }
     }
 
     func deleteOtherShoots(_ card: CardModel) {
+        guard !card.isBusy else { return }
         let items = otherShootItems(card)
+        guard !items.isEmpty else { return }
         Task {
             let done = await run(card, label: "Removing other shoots", items: items) { op, item, id in
                 try op.deleteUnmatchedFromCard(item, cardID: id)
             }
             card.lastResult = "Removed \(done.count.formatted()) \(done.count == 1 ? "file" : "files") from other shoots."
-            scan(card)
+            scan(card, preserveErrors: true)
         }
     }
 

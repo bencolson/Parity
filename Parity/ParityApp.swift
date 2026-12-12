@@ -202,6 +202,24 @@ private final class SettingsTabViewController: NSTabViewController {
         addTab(title: "General", symbol: "gearshape", view: GeneralSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
+        observeDynamicLayout()
+    }
+
+    private func observeDynamicLayout() {
+        withObservationTracking {
+            _ = model.settings.projectRoots
+            _ = model.c1Session
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Wait one runloop turn so SwiftUI finishes updating the grouped Form's fittingSize.
+                try? await Task.sleep(for: .milliseconds(30))
+                if let item = self.tabViewItems[safe: self.selectedTabViewItemIndex] {
+                    self.resizeWindow(for: item, animated: true)
+                }
+                self.observeDynamicLayout()
+            }
+        }
     }
 
     @available(*, unavailable)

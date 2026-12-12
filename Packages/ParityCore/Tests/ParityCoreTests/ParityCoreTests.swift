@@ -235,6 +235,26 @@ import Testing
         let found = PreviewCache.cacheFiles(for: [raw]).map(\.lastPathComponent).sorted()
         #expect(found == ["260115_DEMO_0009.CR3.cop", "260115_DEMO_0009.cot"])
     }
+
+    @Test func unreadableCardFileCanBeAcknowledged() throws {
+        let root = try TempDir.make()
+        let dcim = root.appendingPathComponent("CARD/DCIM/100EOSR5")
+        try FileManager.default.createDirectory(at: dcim, withIntermediateDirectories: true)
+        let badFile = dcim.appendingPathComponent("IMG_9999.CR3")
+        try Data("not-a-cr3".utf8).write(to: badFile)
+
+        let card = CardRef(id: "CARD-UNREADABLE", volumeURL: root.appendingPathComponent("CARD"), name: "EOS_DIGITAL", capacity: nil, isRemovable: true)
+        let project = ProjectSnapshot(sessions: [], files: [])
+        let report = Reconciler.reconcile(card: card, files: CardScanner.scan(card), project: project)
+        #expect(report.count(.unreadable) == 1)
+
+        let item = try #require(report.items(.unreadable).first)
+        #expect(item.file.key == nil)
+        #expect(!Reconciler.gate(report, resolutions: [:], requireHashVerification: false).isSafe)
+
+        let key = item.resolutionKey(cardID: card.id)
+        #expect(Reconciler.gate(report, resolutions: [key: [.acknowledged]], requireHashVerification: false).isSafe)
+    }
 }
 
 /// Writes a demo session + card folder for manual testing of the app:
