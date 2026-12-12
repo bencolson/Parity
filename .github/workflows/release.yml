@@ -80,5 +80,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$VERSION" build/Parity-*.zip build/appcast.xml \
+          gh release create "$VERSION" build/Parity-*.dmg build/appcast.xml \
             --title "Parity ${VERSION#v}" --generate-notes

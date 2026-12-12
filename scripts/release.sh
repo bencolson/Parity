@@ -39,7 +39,7 @@ detect_team_id() {
 VERSION="${VERSION:-v$(awk -F'"' '/MARKETING_VERSION:/ { print $2; exit }' project.yml)}"
 MARKETING="${VERSION#v}"
 BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(date +%Y%m%d%H%M)}}"
-ZIP="$OUT/Parity-$MARKETING.zip"
+DMG="$OUT/Parity-$MARKETING.dmg"
 
 TEAM_ID="${TEAM_ID:-$(read_xcconfig DEVELOPMENT_TEAM)}"
 [ -n "$TEAM_ID" ] || TEAM_ID="$(detect_team_id)"
@@ -115,33 +115,56 @@ dsym() {
     sentry-cli debug-files upload --include-sources "$dsyms"
 }
 
-notarize() {
-  if [ ! -d "$APP" ]; then
-    echo "error: exported app not found at $APP — run './scripts/release.sh build' first" >&2
-    exit 1
-  fi
-  rm -f "$OUT/notarize.zip" "$ZIP"
-  ditto -c -k --keepParent "$APP" "$OUT/notarize.zip"
+# Submit a file to Apple's notary service and wait for the result.
+notary_submit() {
+  local file="$1"
   if [ -n "$NOTARY_PROFILE" ]; then
-    xcrun notarytool submit "$OUT/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun notarytool submit "$file" --keychain-profile "$NOTARY_PROFILE" --wait
   else
     : "${ASC_KEY_ID:?set NOTARY_PROFILE or ASC_KEY_ID/ASC_ISSUER_ID/ASC_KEY_P8}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
     local key="$OUT/AuthKey.p8"
     printf '%s' "$ASC_KEY_P8" > "$key"
     trap 'rm -f "$key"' RETURN
-    xcrun notarytool submit "$OUT/notarize.zip" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
+    xcrun notarytool submit "$file" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
   fi
+}
+
+notarize() {
+  if [ ! -d "$APP" ]; then
+    echo "error: exported app not found at $APP — run './scripts/release.sh build' first" >&2
+    exit 1
+  fi
+  : "${TEAM_ID:?set TEAM_ID or install a Developer ID Application certificate in your keychain}"
+
+  # 1. Notarize and staple the app itself, so it passes Gatekeeper offline once copied out of the DMG.
+  rm -f "$OUT/notarize.zip" "$DMG"
+  ditto -c -k --keepParent "$APP" "$OUT/notarize.zip"
+  notary_submit "$OUT/notarize.zip"
   rm -f "$OUT/notarize.zip"
   xcrun stapler staple "$APP"
   xcrun stapler validate "$APP"
   spctl --assess --type exec --verbose=2 "$APP"
-  ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
-  echo "Notarized archive: $ZIP"
+
+  # 2. Plain drag-to-install DMG: the app plus an Applications shortcut.
+  local stage="$OUT/dmg-stage"
+  rm -rf "$stage" && mkdir -p "$stage"
+  ditto "$APP" "$stage/Parity.app"
+  ln -s /Applications "$stage/Applications"
+  hdiutil create -volname "Parity" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$DMG"
+  rm -rf "$stage"
+
+  # 3. Sign, notarize and staple the DMG.
+  codesign --force --timestamp --sign "Developer ID Application" "$DMG"
+  notary_submit "$DMG"
+  xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+  echo "Notarized disk image: $DMG"
 }
 
 appcast() {
-  if [ ! -f "$ZIP" ]; then
-    echo "error: notarized zip not found at $ZIP — run './scripts/release.sh notarize' first" >&2
+  if [ ! -f "$DMG" ]; then
+    echo "error: notarized disk image not found at $DMG — run './scripts/release.sh notarize' first" >&2
     exit 1
   fi
   local bin
@@ -159,7 +182,7 @@ appcast() {
 
   local stage="$OUT/appcast-stage"
   rm -rf "$stage" && mkdir -p "$stage"
-  cp "$ZIP" "$stage/"
+  cp "$DMG" "$stage/"
   # Keep history: start from the currently published appcast if there is one.
   curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$stage/appcast.xml" || true
   if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
