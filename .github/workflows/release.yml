@@ -62,11 +62,12 @@ jobs:
         run: ./scripts/release.sh appcast
 
       - name: Upload dSYMs to Sentry
-        if: ${{ env.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' }}
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
         env:
           SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
         run: |
+          [ -n "$SENTRY_ORG" ] && [ -n "$SENTRY_PROJECT" ] || exit 0
           brew install getsentry/tools/sentry-cli
           ./scripts/release.sh dsym
 
