@@ -17,12 +17,54 @@ final class VolumeMonitor {
             guard let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
             MainActor.assumeIsolated { onMount(url) }
         })
-        for name in [NSWorkspace.didUnmountNotification, NSWorkspace.willUnmountNotification] {
-            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { note in
-                guard let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
-                MainActor.assumeIsolated { onUnmount(url) }
-            })
+        observers.append(nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { note in
+            guard let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+            MainActor.assumeIsolated { onUnmount(url) }
+        })
+    }
+}
+
+enum VolumeEjector {
+    /// Ejects a mounted volume via `diskutil eject` (falling back to `diskutil unmount` if the volume
+    /// is mounted on a non-ejectable disk). Returns `nil` on success, or a user-facing error string.
+    static func eject(_ volumeURL: URL) async -> String? {
+        let path = volumeURL.path
+        return await Task.detached(priority: .userInitiated) { () -> String? in
+            let eject = runDiskutil(["eject", path])
+            if eject.status == 0 { return nil }
+
+            // If the volume already disappeared, treat as success.
+            if !FileManager.default.fileExists(atPath: path) { return nil }
+
+            // Some multi-partition devices or readers reject `eject` but succeed on `unmount`.
+            let unmount = runDiskutil(["unmount", path])
+            if unmount.status == 0 || !FileManager.default.fileExists(atPath: path) { return nil }
+
+            let raw = !eject.output.isEmpty ? eject.output : unmount.output
+            let firstLine = raw
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+            return firstLine ?? "Could not eject \(volumeURL.lastPathComponent)."
+        }.value
+    }
+
+    private static func runDiskutil(_ args: [String]) -> (status: Int32, output: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+        } catch {
+            return (-1, error.localizedDescription)
         }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, text)
     }
 }
 

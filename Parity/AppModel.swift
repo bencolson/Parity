@@ -17,6 +17,7 @@ final class CardModel: Identifiable {
     var report: CardReport?
     var phase: Phase = .scanning(done: 0, total: 0)
     var errors: [String] = []
+    var ejectError: String?
     var lastResult: String?
     nonisolated var id: String { ref.id }
 
@@ -405,13 +406,17 @@ final class AppModel {
 
     func eject(_ card: CardModel) {
         guard !card.isBusy else { return }
+        card.ejectError = nil
         card.phase = .ejecting
         let url = card.ref.volumeURL
         Task {
-            let error = await Task.detached { () -> String? in
-                do { try NSWorkspace.shared.unmountAndEjectDevice(at: url); return nil } catch { return error.localizedDescription }
-            }.value
-            if let error { card.phase = .failed(error) }
+            if let error = await VolumeEjector.eject(url) {
+                card.ejectError = error
+                card.phase = .ready
+            } else {
+                cards.removeAll { $0.id == card.id }
+                refreshDerived()
+            }
         }
     }
 

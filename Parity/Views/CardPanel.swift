@@ -32,6 +32,13 @@ struct CardPanel: View {
                 EmptyView()
             }
 
+            if let ejectError = card.ejectError, !card.isBusy {
+                Label(ejectError, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let r = card.report {
                 summary(r)
             }
@@ -95,6 +102,8 @@ struct CardPanel: View {
                 Image(systemName: "eject")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(card.isBusy)
