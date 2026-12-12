@@ -54,6 +54,18 @@ final class AppModel {
     var pendingPurges: [String] = []
     var reviewCardID: String?
 
+    @ObservationIgnored var onOpenSettings: (() -> Void)?
+    @ObservationIgnored var onOpenMissingReview: (() -> Void)?
+
+    func showSettings() {
+        onOpenSettings?()
+    }
+
+    func showMissingReview(for card: CardModel) {
+        reviewCardID = card.id
+        onOpenMissingReview?()
+    }
+
     init() {
         do {
             let s = try IndexStore()

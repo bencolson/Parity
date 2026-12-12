@@ -1,22 +1,45 @@
+import AppKit
+import Observation
 import SwiftUI
 import ParityCore
 
+@main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
+    private var statusItem: NSStatusItem?
+    private var lastSymbol: String?
+    private lazy var popover: NSPopover = makePopover()
+    private var settingsWindow: NSWindow?
+    private var missingWindow: NSWindow?
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Start watching immediately — MenuBarExtra content is built lazily on first click.
+        model.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
+        model.onOpenMissingReview = { [weak self] in self?.openMissingWindow() }
         model.start()
+
+        setupMainMenu()
+        setupStatusItem()
+        observeStatusSymbol()
+
         #if DEBUG
         // PARITY_SNAPSHOT=/path.png renders the menu panel offscreen after scanning (UI review without clicks).
         if let path = ProcessInfo.processInfo.environment["PARITY_SNAPSHOT"] {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(8))
-                let view = MenuPanel(expanded: true).environment(model).background(Color(nsColor: .windowBackgroundColor))
+                let view = MenuPanel(expanded: true)
+                    .environment(model)
+                    .background(Color(nsColor: .windowBackgroundColor))
                 let renderer = ImageRenderer(content: view)
                 renderer.scale = 2
-                renderer.proposedSize = ProposedViewSize(width: 380, height: 2400)
+                renderer.proposedSize = ProposedViewSize(width: 360, height: 2400)
                 if let cg = renderer.cgImage {
                     let rep = NSBitmapImageRep(cgImage: cg)
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
@@ -25,30 +48,207 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
     }
+
+    // MARK: Main Menu
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsAction), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit Parity", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let fileItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openSettingsAction() {
+        openSettingsWindow()
+    }
+
+    // MARK: Status Item & Popover
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+        }
+        statusItem = item
+        updateStatusIcon(model.statusSymbol)
+    }
+
+    private func observeStatusSymbol() {
+        withObservationTracking {
+            _ = model.statusSymbol
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateStatusIcon(self.model.statusSymbol)
+                self.observeStatusSymbol()
+            }
+        }
+    }
+
+    private func updateStatusIcon(_ symbol: String) {
+        guard symbol != lastSymbol, let button = statusItem?.button else { return }
+        lastSymbol = symbol
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Parity")
+        image?.isTemplate = true
+        button.image = image
+    }
+
+    private func makePopover() -> NSPopover {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        let hosting = NSHostingController(rootView: MenuPanel().environment(model))
+        hosting.sizingOptions = .preferredContentSize
+        popover.contentViewController = hosting
+        return popover
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            if let view = popover.contentViewController?.view {
+                view.layoutSubtreeIfNeeded()
+                let size = view.fittingSize
+                if size.width > 0, size.height > 0 {
+                    popover.contentSize = size
+                }
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    // MARK: Windows
+
+    private func openSettingsWindow() {
+        if popover.isShown { popover.performClose(nil) }
+
+        if settingsWindow == nil {
+            let tabs = SettingsTabViewController(model: model)
+            let window = NSWindow(contentViewController: tabs)
+            window.title = "General"
+            window.styleMask = [.titled, .closable]
+            window.toolbarStyle = .preference
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openMissingWindow() {
+        if popover.isShown { popover.performClose(nil) }
+
+        if missingWindow == nil {
+            let hosting = NSHostingController(
+                rootView: MissingReviewView(onClose: { [weak self] in
+                    self?.missingWindow?.close()
+                })
+                .environment(model)
+            )
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "Missing Frames"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 820, height: 600))
+            window.minSize = NSSize(width: 580, height: 420)
+            window.isReleasedWhenClosed = false
+            window.center()
+            missingWindow = window
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        missingWindow?.makeKeyAndOrderFront(nil)
+    }
 }
 
-@main
-struct ParityApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+@MainActor
+private final class SettingsTabViewController: NSTabViewController {
+    private let model: AppModel
 
-    var body: some Scene {
-        MenuBarExtra {
-            MenuPanel()
-                .environment(delegate.model)
-        } label: {
-            Image(systemName: delegate.model.statusSymbol)
-        }
-        .menuBarExtraStyle(.window)
+    init(model: AppModel) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+        tabStyle = .toolbar
+        transitionOptions = []
 
-        Window("Missing Frames", id: "missing") {
-            MissingReviewView()
-                .environment(delegate.model)
-        }
-        .defaultSize(width: 820, height: 600)
+        addTab(title: "General", symbol: "gearshape", view: GeneralSettingsView())
+        addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
+        addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
+    }
 
-        Settings {
-            SettingsView()
-                .environment(delegate.model)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func addTab<V: View>(title: String, symbol: String, view: V) {
+        let hosting = NSHostingController(rootView: view.environment(model))
+        hosting.sizingOptions = .preferredContentSize
+        let item = NSTabViewItem(viewController: hosting)
+        item.label = title
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        addTabViewItem(item)
+    }
+
+    override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        super.tabView(tabView, didSelect: tabViewItem)
+        guard let tabViewItem else { return }
+        view.window?.title = tabViewItem.label
+        resizeWindow(for: tabViewItem)
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        if let item = tabViewItems[safe: selectedTabViewItemIndex] {
+            view.window?.title = item.label
+            resizeWindow(for: item, animated: false)
         }
+    }
+
+    private func resizeWindow(for item: NSTabViewItem, animated: Bool = true) {
+        guard let window = view.window, let contentView = item.viewController?.view else { return }
+        let targetSize = contentView.fittingSize
+        guard targetSize.width > 0, targetSize.height > 0 else { return }
+        let newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetSize))
+        let topLeftY = window.frame.maxY
+        let adjusted = NSRect(
+            x: window.frame.origin.x,
+            y: topLeftY - newFrame.height,
+            width: newFrame.width,
+            height: newFrame.height
+        )
+        window.setFrame(adjusted, display: true, animate: animated)
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }

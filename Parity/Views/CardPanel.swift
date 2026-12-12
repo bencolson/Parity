@@ -3,7 +3,6 @@ import ParityCore
 
 struct CardPanel: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openWindow) private var openWindow
     let card: CardModel
     @State private var confirmDelete = false
     @State private var confirmOther = false
@@ -237,9 +236,7 @@ struct CardPanel: View {
 
                 if !missing.isEmpty {
                     Button {
-                        model.reviewCardID = card.id
-                        NSApp.activate(ignoringOtherApps: true)
-                        openWindow(id: "missing")
+                        model.showMissingReview(for: card)
                     } label: {
                         Text("Review \(Fmt.plural(missing.count, "Missing Frame"))…")
                             .frame(maxWidth: .infinity)

@@ -1,11 +1,20 @@
 import SwiftUI
 import ParityCore
 
+private struct ContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct MenuPanel: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openSettings) private var openSettings
     /// Render without the scroll container (offscreen snapshots).
     var expanded = false
+
+    private let maxContentHeight: CGFloat = 500
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -13,16 +22,33 @@ struct MenuPanel: View {
             Divider()
             if expanded {
                 content
-            } else {
-                ViewThatFits(in: .vertical) {
-                    content
-                    ScrollView { content }.frame(height: 540)
+            } else if contentHeight > maxContentHeight {
+                ScrollView {
+                    measuredContent
                 }
+                .frame(height: maxContentHeight)
+            } else {
+                measuredContent
             }
             Divider()
             footer
         }
-        .frame(width: 380)
+        .frame(width: 360)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var measuredContent: some View {
+        content
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ContentHeightKey.self, value: proxy.size.height)
+                }
+            )
+            .onPreferenceChange(ContentHeightKey.self) { height in
+                if abs(height - contentHeight) > 1 {
+                    contentHeight = height
+                }
+            }
     }
 
     // MARK: Header & Footer
@@ -72,8 +98,7 @@ struct MenuPanel: View {
     private var footer: some View {
         VStack(spacing: 1) {
             MenuFooterRow(title: "Settings…", shortcut: "⌘,") {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
+                model.showSettings()
             }
             .keyboardShortcut(",", modifiers: .command)
 

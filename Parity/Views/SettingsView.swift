@@ -4,18 +4,18 @@ import ParityCore
 struct SettingsView: View {
     var body: some View {
         TabView {
-            GeneralSettings()
+            GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
-            VerificationSettings()
+            VerificationSettingsView()
                 .tabItem { Label("Verification", systemImage: "checkmark.shield") }
-            UpdateSettings()
+            UpdateSettingsView()
                 .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
         }
         .frame(width: 480)
     }
 }
 
-private struct GeneralSettings: View {
+struct GeneralSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
 
@@ -62,10 +62,12 @@ private struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-private struct VerificationSettings: View {
+struct VerificationSettingsView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -113,10 +115,12 @@ private struct VerificationSettings: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-private struct UpdateSettings: View {
+struct UpdateSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var autoCheck = true
     @State private var autoInstall = true
@@ -147,6 +151,8 @@ private struct UpdateSettings: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
         .disabled(!updater.isAvailable)
         .onAppear {
             autoCheck = updater.automaticallyChecks

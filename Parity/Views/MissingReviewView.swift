@@ -5,6 +5,7 @@ import ParityCore
 struct MissingReviewView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    var onClose: (() -> Void)?
     @State private var selected = Set<String>()
     @State private var initialized = false
 
@@ -157,7 +158,9 @@ struct MissingReviewView: View {
 
             Button(chosen.isEmpty ? "Recover" : "Recover \(Fmt.plural(chosen.count, "Frame"))") {
                 model.recover(chosen, from: card)
-                if skipped.isEmpty { dismiss() }
+                if skipped.isEmpty {
+                    if let onClose { onClose() } else { dismiss() }
+                }
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
