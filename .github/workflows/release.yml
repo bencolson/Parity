@@ -1,9 +1,13 @@
 name: Release
 
-# Push a tag like v0.2.0 to build, sign, notarize and publish a GitHub Release with a Sparkle appcast.
+# Releases are cut locally with scripts/release.sh. This workflow is a manual alternative and needs the
+# MACOS_CERTIFICATE_P12/PASSWORD and ASC_KEY_ID/ISSUER_ID/KEY_P8 repo secrets before it can succeed.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, e.g. v0.2.1"
+        required: true
 
 permissions:
   contents: write
@@ -12,11 +16,12 @@ jobs:
   release:
     runs-on: macos-26
     env:
-      VERSION: ${{ github.ref_name }}
+      VERSION: ${{ inputs.tag }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag }}
           fetch-depth: 0
 
       - name: Tools
