@@ -454,6 +454,77 @@ import Testing
         #expect(notes.contains("Parity Wrap Notes — ShootA"))
         #expect(notes.contains("DriveA: 2/2 intact (xxHash64 verified)"))
     }
+
+    @Test func backupChecksumsPersistPerFrameAndShowOnTimeline() throws {
+        let root = try TempDir.make()
+        let primaryDir = root.appendingPathComponent("Primary/ShootB")
+        let primaryCapture = primaryDir.appendingPathComponent("Capture")
+        let backupDir = root.appendingPathComponent("Drive/ShootB")
+        let backupCapture = backupDir.appendingPathComponent("Capture")
+        for d in [primaryCapture, backupCapture] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        FileManager.default.createFile(atPath: primaryDir.appendingPathComponent("ShootB.cosessiondb").path, contents: Data())
+        FileManager.default.createFile(atPath: backupDir.appendingPathComponent("ShootB.cosessiondb").path, contents: Data())
+
+        let a = SyntheticCR3.make(.init(subSec: "10", payloadSize: 1_200_000, seed: 1))
+        let b = SyntheticCR3.make(.init(subSec: "20", payloadSize: 1_200_000, seed: 2))
+        // Same capture identity and size as `b`, different bytes: only a checksum can tell.
+        let bCorrupt = SyntheticCR3.make(.init(subSec: "20", payloadSize: 1_200_000, seed: 99))
+        try a.write(to: primaryCapture.appendingPathComponent("B_0001.CR3"))
+        try b.write(to: primaryCapture.appendingPathComponent("B_0002.CR3"))
+        try a.write(to: backupCapture.appendingPathComponent("B_0001.CR3"))
+        try bCorrupt.write(to: backupCapture.appendingPathComponent("B_0002.CR3"))
+
+        let storeDir = try TempDir.make()
+        let store = try IndexStore(directory: storeDir)
+        let session = SessionRef(url: primaryDir)
+        var project = ProjectScanner.scan(sessions: [session], store: store)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backupDir, volumeName: "Drive")
+
+        let before = BackupVerifier.check(primary: project, destination: dest, store: store)
+        #expect(before.isComplete && before.hashCheckedCount == 0)
+        #expect(Set(before.frames.values) == [.copied])
+
+        let hashed = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: true)
+        #expect(hashed.hashCheckedCount == 2)
+        #expect(hashed.hashMismatchCount == 1)
+        #expect(hashed.lastHashVerifiedAt != nil)
+
+        // A routine refresh, and a fresh launch, keep both the match and the mismatch without rehashing.
+        let reopened = try IndexStore(directory: storeDir)
+        let later = BackupVerifier.check(primary: project, destination: dest, store: reopened)
+        #expect(later.hashCheckedCount == 2 && later.hashMismatchCount == 1)
+        #expect(later.frames.values.sorted() == [.checksumVerified, .problem])
+
+        // Recopying the bad frame invalidates its stored result; a new frame starts unchecksummed.
+        try b.write(to: backupCapture.appendingPathComponent("B_0002.CR3"))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)],
+                                              ofItemAtPath: backupCapture.appendingPathComponent("B_0002.CR3").path)
+        let c = SyntheticCR3.make(.init(subSec: "30", payloadSize: 1_200_000, seed: 3))
+        try c.write(to: primaryCapture.appendingPathComponent("B_0003.CR3"))
+        try c.write(to: backupCapture.appendingPathComponent("B_0003.CR3"))
+        project = ProjectScanner.scan(sessions: [session], store: reopened)
+        let grown = BackupVerifier.check(primary: project, destination: dest, store: reopened)
+        #expect(grown.hashCheckedCount == 1 && grown.hashMismatchCount == 0)
+        #expect(grown.hashPendingCount == 2)
+
+        let topUp = BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true)
+        #expect(topUp.isHashVerified)
+
+        let (days, _) = TimelineBuilder.build(project, seen: [], backup: BackupVerifier.combinedFrames([topUp]))
+        let lane = try #require(days.first?.lanes.first)
+        #expect(lane.backupCounts == [.checksumVerified: 3])
+        #expect(lane.backupSegments.map(\.state) == [.checksumVerified])
+
+        // Several backups: a frame shows its weakest copy; disconnected ones don't count.
+        var offline = grown
+        offline.isConnected = false
+        offline.frames = offline.frames.mapValues { _ in .problem }
+        #expect(BackupVerifier.combinedFrames([topUp, offline]).values.allSatisfy { $0 == .checksumVerified })
+        #expect(Set(BackupVerifier.combinedFrames([topUp, grown]).values) == [.checksumVerified, .copied])
+
+        reopened.removeBackupHashes(destinationID: dest.id)
+        #expect(reopened.backupHashes(destinationID: dest.id).isEmpty)
+    }
 }
 
 /// Writes a demo session + card folder for manual testing of the app:

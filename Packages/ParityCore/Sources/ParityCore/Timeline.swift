@@ -31,6 +31,14 @@ public struct TimelineSegment: Sendable, Hashable {
     }
 }
 
+/// A run of frames sharing the same state on the session's backups.
+public struct BackupSegment: Sendable, Hashable {
+    public var start: Date
+    public var end: Date
+    public var state: BackupFrameState
+    public var frames: Int
+}
+
 public struct BodyLane: Sendable, Identifiable, Hashable {
     public var id: String
     public var label: String
@@ -39,6 +47,10 @@ public struct BodyLane: Sendable, Identifiable, Hashable {
     public var proxies: Int
     public var unseen: Int
     public var waived: Int
+    /// Backup state of this lane's frames; empty when none of them belongs to a session with a
+    /// connected backup.
+    public var backupSegments: [BackupSegment] = []
+    public var backupCounts: [BackupFrameState: Int] = [:]
 }
 
 public struct DayTimeline: Sendable, Identifiable, Hashable {
@@ -51,6 +63,7 @@ public struct DayTimeline: Sendable, Identifiable, Hashable {
     public var proxies: Int { lanes.reduce(0) { $0 + $1.proxies } }
     public var unseen: Int { lanes.reduce(0) { $0 + $1.unseen } }
     public var waived: Int { lanes.reduce(0) { $0 + $1.waived } }
+    public var hasBackups: Bool { lanes.contains { !$0.backupSegments.isEmpty } }
 }
 
 /// "Insert the card from this body that covers this time range."
@@ -75,9 +88,11 @@ public enum TimelineBuilder {
     /// - seen: frame keys found on any card scanned so far.
     /// - available: frame keys on cards mounted right now (never requested — they're actionable already).
     /// - waived: frame keys whose card was wiped unverified; they stop being requested.
+    /// - backup: each frame's weakest state across connected backups (see `BackupVerifier.combinedFrames`).
     /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
     public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
-                             waived: Set<String> = [], proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
+                             waived: Set<String> = [], backup: [String: BackupFrameState] = [:],
+                             proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
         struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String; var url: URL }
         let cal = Calendar.current
         var grouped: [Date: [String: [Frame]]] = [:]
@@ -120,10 +135,26 @@ public enum TimelineBuilder {
                 }
                 dayStart = min(dayStart, frames.first!.time)
                 dayEnd = max(dayEnd, frames.last!.time)
-                let lane = BodyLane(id: body, label: labels[body] ?? body, segments: segs, frames: frames.count,
+                var backupSegs: [BackupSegment] = []
+                var backupCounts: [BackupFrameState: Int] = [:]
+                if !backup.isEmpty {
+                    for fr in frames {
+                        guard let state = backup[fr.key] else { continue }
+                        backupCounts[state, default: 0] += 1
+                        if var last = backupSegs.last, last.state == state, fr.time.timeIntervalSince(last.end) < breakGap {
+                            last.end = fr.time; last.frames += 1
+                            backupSegs[backupSegs.count - 1] = last
+                        } else {
+                            backupSegs.append(BackupSegment(start: fr.time, end: fr.time, state: state, frames: 1))
+                        }
+                    }
+                }
+                var lane = BodyLane(id: body, label: labels[body] ?? body, segments: segs, frames: frames.count,
                                     proxies: frames.filter { $0.coverage == .proxy }.count,
                                     unseen: frames.filter { $0.coverage == .unseen }.count,
                                     waived: frames.filter { $0.coverage == .waived }.count)
+                lane.backupSegments = backupSegs
+                lane.backupCounts = backupCounts
                 lanes.append(lane)
 
                 // Merge consecutive frames still needing a card into one request.

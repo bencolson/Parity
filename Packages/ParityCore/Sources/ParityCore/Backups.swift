@@ -44,6 +44,12 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var hashCheckedCount: Int
     public var hashMismatchCount: Int
     public var checkedAt: Date
+    /// State of each primary frame (by frame key) on this backup.
+    public var frames: [String: BackupFrameState] = [:]
+    /// When the most recent checksum match was recorded.
+    public var lastHashVerifiedAt: Date?
+    /// Matched frames whose checksums haven't been compared yet.
+    public var hashPendingCount: Int { max(matchedCount - hashCheckedCount, 0) }
 
     public var isComplete: Bool {
         isConnected && missingCount == 0 && damagedCount == 0 && hashMismatchCount == 0
@@ -52,6 +58,19 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isHashVerified: Bool {
         isComplete && primaryCR3Count > 0 && hashCheckedCount == primaryCR3Count
     }
+}
+
+/// How one session frame stands on a backup. Ordered from best to worst, so a frame on several
+/// backups shows its weakest copy.
+public enum BackupFrameState: Int, Sendable, Hashable, Comparable {
+    /// Backup copy is intact and its xxHash64 matched the session copy.
+    case checksumVerified
+    /// Backup copy is present and structurally intact; checksum not compared yet.
+    case copied
+    /// Backup copy is missing, damaged, or its checksum didn't match.
+    case problem
+
+    public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
 }
 
 public enum BackupDiscovery {
@@ -135,7 +154,9 @@ public enum BackupDiscovery {
 
 public enum BackupVerifier {
     /// Performs a CR3-only integrity check of `destination` against `primary`.
-    /// - `verifyHash`: when true, streams xxHash64 of every matched CR3 pair (primary vs backup).
+    /// - `verifyHash`: when true, streams xxHash64 of matched CR3 pairs (primary vs backup) that don't
+    ///   already have a stored match for their current modification times. Results are kept in `store`,
+    ///   so later checks report them without rehashing.
     public static func check(
         primary: ProjectSnapshot,
         destination: BackupDestination,
@@ -161,42 +182,79 @@ public enum BackupVerifier {
                 damagedCount: 0,
                 hashCheckedCount: 0,
                 hashMismatchCount: 0,
-                checkedAt: now
+                checkedAt: now,
+                frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .problem) })
             )
         }
 
         let backupSession = SessionRef(url: destination.backupURL)
         let backupSnapshot = ProjectScanner.scan(sessions: [backupSession], store: store)
 
-        var matchedPairs: [(SessionFile, SessionFile)] = []
+        var matchedPairs: [(key: String, primary: SessionFile, backup: SessionFile)] = []
+        var frames: [String: BackupFrameState] = [:]
         var missing = 0
         var damaged = 0
 
         for (key, primaryFile) in primaryByKey {
             let candidates = backupSnapshot.byKey[key] ?? []
             if let intact = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
-                matchedPairs.append((primaryFile, intact))
+                matchedPairs.append((key.description, primaryFile, intact))
+                frames[key.description] = .copied
             } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated }) {
                 damaged += 1
+                frames[key.description] = .problem
             } else {
                 missing += 1
+                frames[key.description] = .problem
             }
+        }
+
+        let stored = store?.backupHashes(destinationID: destination.id) ?? [:]
+        func isCurrent(_ p: (key: String, primary: SessionFile, backup: SessionFile)) -> Bool {
+            guard let r = stored[p.key] else { return false }
+            return r.primaryMtime == p.primary.modified.timeIntervalSince1970 && r.backupMtime == p.backup.modified.timeIntervalSince1970
         }
 
         var hashChecked = 0
         var hashMismatches = 0
-        if verifyHash {
-            let total = matchedPairs.count
-            for (i, pair) in matchedPairs.enumerated() {
-                if let h1 = try? XXHash64.hashFile(pair.0.url),
-                   let h2 = try? XXHash64.hashFile(pair.1.url) {
-                    hashChecked += 1
-                    if h1 != h2 { hashMismatches += 1 }
+        var lastVerified: Date?
+        var pending: [(key: String, primary: SessionFile, backup: SessionFile)] = []
+        for p in matchedPairs {
+            guard isCurrent(p), let r = stored[p.key] else { pending.append(p); continue }
+            hashChecked += 1
+            if r.matched {
+                frames[p.key] = .checksumVerified
+                lastVerified = max(lastVerified ?? r.at, r.at)
+            } else {
+                hashMismatches += 1
+                frames[p.key] = .problem
+            }
+        }
+
+        if verifyHash, !pending.isEmpty {
+            var records: [String: BackupHashRecord] = [:]
+            let total = pending.count
+            for (i, p) in pending.enumerated() {
+                let h1 = try? XXHash64.hashFile(p.primary.url)
+                let h2 = try? XXHash64.hashFile(p.backup.url)
+                let matched = h1 != nil && h1 == h2
+                hashChecked += 1
+                if matched {
+                    frames[p.key] = .checksumVerified
                 } else {
                     hashMismatches += 1
+                    frames[p.key] = .problem
+                }
+                // A read error isn't a verdict on the bytes; only store real comparisons.
+                if h1 != nil, h2 != nil {
+                    records[p.key] = BackupHashRecord(primaryMtime: p.primary.modified.timeIntervalSince1970,
+                                                      backupMtime: p.backup.modified.timeIntervalSince1970,
+                                                      at: now, matched: matched)
                 }
                 if i % 10 == 0 || i == total - 1 { progress?(i + 1, total) }
             }
+            store?.recordBackupHashes(destinationID: destination.id, records)
+            if records.values.contains(where: \.matched) { lastVerified = now }
         }
 
         return BackupStatus(
@@ -208,12 +266,22 @@ public enum BackupVerifier {
             damagedCount: damaged,
             hashCheckedCount: hashChecked,
             hashMismatchCount: hashMismatches,
-            checkedAt: now
+            checkedAt: now,
+            frames: frames,
+            lastHashVerifiedAt: lastVerified
         )
+    }
+
+    /// Weakest state of each frame across the given (connected) backups.
+    public static func combinedFrames(_ statuses: [BackupStatus]) -> [String: BackupFrameState] {
+        var out: [String: BackupFrameState] = [:]
+        for s in statuses where s.isConnected {
+            for (k, v) in s.frames { out[k] = max(out[k] ?? v, v) }
+        }
+        return out
     }
 }
 
-/// Generates concise, copy-ready wrap notes summarizing session integrity, cards, and external backups.
 public enum WrapNotes {
     public static func format(
         project: ProjectSnapshot,

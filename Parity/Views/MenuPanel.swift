@@ -13,7 +13,14 @@ struct MenuPanel: View {
     /// Render without the scroll container (offscreen snapshots).
     var expanded = false
 
-    private let maxContentHeight: CGFloat = 500
+    /// The whole panel may grow to 60% of the screen before its content scrolls; header and footer
+    /// take roughly `chromeHeight` of that.
+    private static let maxPanelFraction: CGFloat = 0.6
+    private static let chromeHeight: CGFloat = 160
+    private var maxContentHeight: CGFloat {
+        let screen = NSScreen.main?.visibleFrame.height ?? 900
+        return max(screen * Self.maxPanelFraction - Self.chromeHeight, 300)
+    }
     @State private var contentHeight: CGFloat = 0
     @State private var skipRequest: CardRequest?
 
@@ -281,6 +288,14 @@ struct MenuPanel: View {
         }
     }
 
+    /// "Verify Checksums", or "Verify 12 New Frames" once earlier frames are already checksummed.
+    private var verifyButtonTitle: String {
+        let connected = model.backupStatuses.filter(\.isConnected)
+        let pending = connected.reduce(0) { $0 + $1.hashPendingCount }
+        let done = connected.reduce(0) { $0 + $1.hashCheckedCount }
+        return done > 0 && pending > 0 ? "Verify \(Fmt.plural(pending, "New Frame"))" : "Verify Checksums"
+    }
+
     private var backupsSection: some View {
         let hasConnected = model.backupStatuses.contains(where: \.isConnected)
         let allHashVerified = model.backupStatuses.filter(\.isConnected).allSatisfy(\.isHashVerified)
@@ -291,7 +306,7 @@ struct MenuPanel: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if hasConnected && !model.isVerifyingBackups && !allHashVerified {
-                    Button("Verify Checksums") { model.verifyBackupsWithHash() }
+                    Button(verifyButtonTitle) { model.verifyBackupsWithHash() }
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
@@ -331,18 +346,22 @@ struct MenuPanel: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
+                if !model.isVerifyingBackups, model.backupVerifyResult != nil {
+                    Divider()
+                    verifyResultRow
+                }
                 if model.isVerifyingBackups {
                     Divider()
                     VStack(alignment: .leading, spacing: 4) {
                         if let p = model.backupVerifyProgress, p.total > 0 {
                             ProgressView(value: Double(p.done), total: Double(p.total))
-                            Text("Verifying backup CR3s (\(p.done.formatted()) of \(p.total.formatted()))…")
+                            Text("Comparing checksums (\(p.done.formatted()) of \(p.total.formatted()))…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         } else {
                             ProgressView().progressViewStyle(.linear)
-                            Text("Verifying backup CR3s…")
+                            Text("Comparing checksums…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -368,17 +387,39 @@ struct MenuPanel: View {
 
     private func backupDetail(_ s: BackupStatus) -> String {
         guard s.isConnected else { return "Not connected" }
-        var base = "\(s.matchedCount.formatted()) of \(s.primaryCR3Count.formatted()) CR3 intact"
+        var issues: [String] = []
+        if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
+        if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
+        if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
         if s.isHashVerified {
-            base += " · Verified"
-        } else if !s.isComplete {
-            var issues: [String] = []
-            if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
-            if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
-            if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) mismatch") }
-            base += " · " + issues.joined(separator: ", ")
+            var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
+            if let at = s.lastHashVerifiedAt { line += " · \(Fmt.relative(at))" }
+            return line
         }
-        return base
+        var line = "\(s.matchedCount.formatted()) of \(s.primaryCR3Count.formatted()) CR3 copied"
+        if !issues.isEmpty { line += " · " + issues.joined(separator: ", ") }
+        let verified = s.hashCheckedCount - s.hashMismatchCount
+        if verified > 0 { line += " · \(verified.formatted()) checksummed" }
+        return line
+    }
+
+    private var verifyResultRow: some View {
+        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        return HStack(spacing: 6) {
+            Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok ? .green : .orange)
+            Text(model.backupVerifyResult ?? "")
+                .foregroundStyle(ok ? Color.primary : Color.orange)
+            Spacer(minLength: 0)
+            if let at = model.backupVerifyResultAt {
+                Text(Fmt.time.string(from: at))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     private var requestList: some View {
@@ -475,6 +516,27 @@ struct MenuPanel: View {
     }
 
     private var legend: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            cardLegend
+            if model.days.contains(where: \.hasBackups) { backupLegend }
+        }
+    }
+
+    private var backupLegend: some View {
+        HStack(spacing: 12) {
+            Text("Backup:")
+            ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
+                HStack(spacing: 5) {
+                    Capsule().fill(st.color).frame(width: 8, height: 3)
+                    Text(t)
+                }
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+
+    private var cardLegend: some View {
         HStack(spacing: 12) {
             ForEach(legendItems, id: \.1) { c, t in
                 HStack(spacing: 5) {
