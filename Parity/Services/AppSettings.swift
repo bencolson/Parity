@@ -23,6 +23,7 @@ final class AppSettings {
     /// Full-file xxHash64 of every intact frame against its card copy (slower; valid CR3s are trusted otherwise).
     var hashVerifyAll: Bool { didSet { d.set(hashVerifyAll, forKey: "hashVerifyAll") } }
     /// Perform xxHash64 byte-for-byte verification on CR3 backups (when verifying external backup drives).
+    /// Compare backup checksums automatically whenever shooting is idle.
     var hashVerifyBackups: Bool { didSet { d.set(hashVerifyBackups, forKey: "hashVerifyBackups") } }
     /// Offer to delete verified frames from the card.
     var allowCardDeletion: Bool { didSet { d.set(allowCardDeletion, forKey: "allowCardDeletion") } }
@@ -55,7 +56,7 @@ final class AppSettings {
             "flagNonCR3Media": true,
             "recoverToNeighborFolder": false,
             "hashVerifyAll": false,
-            "hashVerifyBackups": false,
+            "hashVerifyBackups": true,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
             "regeneratePreviews": true,
