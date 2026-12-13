@@ -253,7 +253,8 @@ public final class ExecutionGate: @unchecked Sendable {
         return keepGoing
     }
 
-    /// Sleeps for `duration` unless cancelled, waking immediately on cancellation.
+    /// Sleeps until `duration` has elapsed or the gate is cancelled, waking immediately on cancellation.
+    /// `deadline` is fixed up front so spurious or pause/resume broadcasts re-wait only the remaining time.
     /// Returns `true` if the full sleep elapsed, `false` if cancelled early.
     public func sleepInterruptible(_ duration: TimeInterval) -> Bool {
         guard duration > 0 else { return !isCancelled }
@@ -329,10 +330,7 @@ enum AttributePreserver {
             flags |= copyfile_flags_t(COPYFILE_XATTR)
         }
         if copyfile(src.path, staging.path, nil, flags) != 0 {
-            let err = errno
-            if err == ENOTSUP || err == EPERM || err == EACCES {
-                degraded = true
-            }
+            degraded = true
             // Retry stat-only without xattrs if xattrs were rejected.
             if profile.supportsExtendedAttributes {
                 _ = copyfile(src.path, staging.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_NOFOLLOW_SRC | COPYFILE_NOFOLLOW_DST))
@@ -357,7 +355,7 @@ enum AttributePreserver {
             // Preserve non-locking BSD flags (UF_HIDDEN, UF_OPAQUE).
             let safeFlags = srcFlags & UInt32(UF_HIDDEN | UF_OPAQUE)
             if safeFlags != 0 && chflags(staging.path, safeFlags) != 0 {
-                if errno == ENOTSUP || errno == EPERM { degraded = true }
+                degraded = true
             }
         }
 
@@ -379,7 +377,7 @@ enum AttributePreserver {
         var datesPreserved = true
         if let expected = targetMtime?.timeIntervalSince1970,
            let actual = (try? fm.attributesOfItem(atPath: staging.path)[.modificationDate] as? Date)?.timeIntervalSince1970 {
-            if abs(actual - expected) > max(profile.timestampTolerance, 2.0) {
+            if abs(actual - expected) > profile.timestampTolerance {
                 datesPreserved = false
                 degraded = true
             }
@@ -395,15 +393,23 @@ enum AttributePreserver {
 
     /// Applies locking attributes (`UF_IMMUTABLE` and read-only permission masks) strictly **after**
     /// verification and atomic `rename(2)` have committed the file at `finalURL`.
-    static func applyAfterCommit(to finalURL: URL, deferred: DeferredAttributes) {
+    /// Returns `true` if any post-commit metadata call failed (metadata degraded).
+    @discardableResult
+    static func applyAfterCommit(to finalURL: URL, deferred: DeferredAttributes) -> Bool {
+        var degraded = false
         if let roMode = deferred.deferredReadOnlyMode {
-            _ = chmod(finalURL.path, roMode)
+            if chmod(finalURL.path, roMode) != 0 {
+                degraded = true
+            }
         }
         if deferred.deferredLockFlags != 0 {
             var st = stat()
             let existing = (lstat(finalURL.path, &st) == 0) ? st.st_flags : 0
-            _ = chflags(finalURL.path, existing | deferred.deferredLockFlags)
+            if chflags(finalURL.path, existing | deferred.deferredLockFlags) != 0 {
+                degraded = true
+            }
         }
+        return degraded
     }
 
     /// Flushes directory metadata so atomic renames inside `dirURL` are durable.

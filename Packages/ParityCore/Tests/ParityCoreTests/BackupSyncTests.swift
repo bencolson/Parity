@@ -577,6 +577,41 @@ struct BackupSyncTests {
         #expect(r4.strideRecoveredCount == 1)
         #expect(r4.bytesCopied == UInt64(totalSize - (2 << 20)))
         #expect(try XXHash64.hashFile(clipDst, noCache: false) == expectedHash)
+
+        // --- Part 3: Unclean crash at exact stride boundary == file size (pre-rename) ---
+        let exactSize = 4 << 20
+        var exactBuf = Data(count: exactSize)
+        exactBuf.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<exactSize { p[i] = UInt8((i &* 131 &+ 7) & 0xFF) }
+        }
+        let exactSrc = primaryURL.appendingPathComponent("Capture/EXACT_STRIDE.MOV")
+        try exactBuf.write(to: exactSrc)
+        let exactExpected = XXHash64.hash(exactBuf)
+        let exactDst = backupURL.appendingPathComponent("Capture/EXACT_STRIDE.MOV")
+        let exactPart = BackupPlanner.partialURL(for: exactDst)
+        try exactBuf.write(to: exactPart)
+        store.recordBackupStride(destinationID: dest.id, BackupStrideRecord(
+            relativePath: "Capture/EXACT_STRIDE.MOV",
+            strideIndex: 0,
+            strideOffset: 0,
+            strideLength: 2 << 20,
+            xxh64: XXHash64.hash(exactBuf.prefix(2 << 20)).hex16
+        ))
+        store.recordBackupStride(destinationID: dest.id, BackupStrideRecord(
+            relativePath: "Capture/EXACT_STRIDE.MOV",
+            strideIndex: 1,
+            strideOffset: 2 << 20,
+            strideLength: 2 << 20,
+            xxh64: XXHash64.hash(exactBuf.suffix(2 << 20)).hex16
+        ))
+        let p5 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        #expect(p5.totalBytesToCopy == 0)
+        let r5 = BackupSyncer.execute(plan: p5, store: store, audit: nil)
+        #expect(r5.succeeded)
+        #expect(r5.strideRecoveredCount == 1)
+        #expect(r5.bytesCopied == 0)
+        #expect(try XXHash64.hashFile(exactDst, noCache: false) == exactExpected)
     }
 
     @Test func atomicMetadataDeferredLockingAndPostOrderDirectoryTimestamps() throws {

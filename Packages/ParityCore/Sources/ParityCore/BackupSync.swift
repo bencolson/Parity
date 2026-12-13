@@ -958,8 +958,13 @@ public enum BackupPlanner {
         if let strides = store?.backupStrides(destinationID: destinationID, relativePath: entry.relativePath),
            !strides.isEmpty {
             let maxValidEnd = strides
-                .filter { ($0.strideOffset &+ $0.strideLength) <= onDiskSize && ($0.strideOffset &+ $0.strideLength) < entry.size }
-                .map { $0.strideOffset &+ $0.strideLength }
+                .filter {
+                    $0.strideOffset <= onDiskSize
+                        && $0.strideLength <= onDiskSize - $0.strideOffset
+                        && $0.strideOffset <= entry.size
+                        && $0.strideLength <= entry.size - $0.strideOffset
+                }
+                .map { $0.strideOffset + $0.strideLength }
                 .max() ?? 0
             if maxValidEnd > 0 {
                 activePartialPaths.insert(partURL.path)
@@ -1464,8 +1469,10 @@ public enum BackupSyncer {
                     for s in strides {
                         guard s.strideOffset == validOffset,
                               s.strideLength > 0,
-                              (s.strideOffset &+ s.strideLength) <= diskSize,
-                              (s.strideOffset &+ s.strideLength) < item.sourceSize else { break }
+                              s.strideOffset <= diskSize,
+                              s.strideLength <= diskSize - s.strideOffset,
+                              s.strideOffset <= item.sourceSize,
+                              s.strideLength <= item.sourceSize - s.strideOffset else { break }
                         var strideHash = XXHash64()
                         var trialMainHash = streamHash
                         var pos: UInt64 = 0
@@ -1790,7 +1797,7 @@ public enum BackupSyncer {
         store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
 
         // 5. Apply deferred locking attributes (UF_IMMUTABLE / read-only mode) strictly AFTER rename.
-        AttributePreserver.applyAfterCommit(to: item.destinationURL, deferred: deferredMeta)
+        let postCommitDegraded = AttributePreserver.applyAfterCommit(to: item.destinationURL, deferred: deferredMeta)
 
         let finalMtime = (try? fm.attributesOfItem(atPath: item.destinationURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? item.sourceMtime
         return .completed(
@@ -1798,7 +1805,7 @@ public enum BackupSyncer {
             bytesCopied: copiedThisPass,
             backupMtime: finalMtime,
             datesPreserved: deferredMeta.datesPreserved,
-            metadataDegraded: deferredMeta.metadataDegraded,
+            metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
             resumeMode: resumeMode
         )
     }
@@ -1893,7 +1900,7 @@ public enum BackupSyncer {
         guard rename(tmpURL.path, destinationURL.path) == 0 else {
             throw ParityError.io("Commit session database", errno)
         }
-        AttributePreserver.applyAfterCommit(to: destinationURL, deferred: deferredMeta)
+        let postCommitDegraded = AttributePreserver.applyAfterCommit(to: destinationURL, deferred: deferredMeta)
         // Remove any stale WAL/SHM sidecars on the backup so Capture One never mixes old WAL pages with the fresh DB.
         unlink(destinationURL.path + "-wal")
         unlink(destinationURL.path + "-shm")
@@ -1901,7 +1908,7 @@ public enum BackupSyncer {
         return SQLiteBackupOutcome(
             completed: true,
             datesPreserved: deferredMeta.datesPreserved,
-            metadataDegraded: deferredMeta.metadataDegraded
+            metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded
         )
     }
 

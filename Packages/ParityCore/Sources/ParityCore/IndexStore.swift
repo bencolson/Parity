@@ -484,7 +484,7 @@ public final class IndexStore: @unchecked Sendable {
 
     public func backupStrides(destinationID: String, relativePath: String) -> [BackupStrideRecord] {
         lock.lock(); defer { lock.unlock() }
-        return (backupStrideCache[destinationID]?[relativePath] ?? []).sorted { $0.strideIndex < $1.strideIndex }
+        return backupStrideCache[destinationID]?[relativePath] ?? []
     }
 
     public func recordBackupStride(destinationID: String, _ record: BackupStrideRecord) {
@@ -501,7 +501,8 @@ public final class IndexStore: @unchecked Sendable {
         if let idx = list.firstIndex(where: { $0.strideIndex == record.strideIndex }) {
             list[idx] = record
         } else {
-            list.append(record)
+            let insertIdx = list.firstIndex(where: { $0.strideIndex > record.strideIndex }) ?? list.endIndex
+            list.insert(record, at: insertIdx)
         }
         backupStrideCache[destinationID, default: [:]][record.relativePath] = list
     }

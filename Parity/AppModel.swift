@@ -612,6 +612,8 @@ final class AppModel {
         pendingBackupPlans[destID] = nil
     }
 
+    /// Stops the active backup pass cleanly by cancelling its gate, flushing open staging files
+    /// and recording a clean-pause checkpoint (`clean_flush = 1`) for instant zero-reread resume.
     func pauseBackupSync() {
         activeSyncGate?.cancel()
     }
