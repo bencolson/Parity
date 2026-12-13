@@ -355,7 +355,7 @@ struct MenuPanel: View {
                     VStack(alignment: .leading, spacing: 4) {
                         if let p = model.backupVerifyProgress, p.total > 0 {
                             ProgressView(value: Double(p.done), total: Double(p.total))
-                            Text("Comparing checksums (\(p.done.formatted()) of \(p.total.formatted()))…")
+                            Text("\(model.isAutoVerifying ? "Checking checksums while shooting is paused" : "Comparing checksums") (\(p.done.formatted()) of \(p.total.formatted()))…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
@@ -390,6 +390,7 @@ struct MenuPanel: View {
         var issues: [String] = []
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
+        if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
         if s.isHashVerified {
             var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
@@ -404,10 +405,11 @@ struct MenuPanel: View {
     }
 
     private var verifyResultRow: some View {
-        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        let paused = ok && model.backupVerifyPaused
         return HStack(spacing: 6) {
-            Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(ok ? .green : .orange)
+            Image(systemName: paused ? "pause.circle.fill" : ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(paused ? Color.secondary : ok ? Color.green : Color.orange)
             Text(model.backupVerifyResult ?? "")
                 .foregroundStyle(ok ? Color.primary : Color.orange)
             Spacer(minLength: 0)

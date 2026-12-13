@@ -522,6 +522,42 @@ import Testing
         #expect(BackupVerifier.combinedFrames([topUp, offline]).values.allSatisfy { $0 == .checksumVerified })
         #expect(Set(BackupVerifier.combinedFrames([topUp, grown]).values) == [.checksumVerified, .copied])
 
+        // An interrupted run keeps what it compared; the next run picks up the rest.
+        let d = SyntheticCR3.make(.init(subSec: "40", payloadSize: 1_200_000, seed: 4))
+        let e = SyntheticCR3.make(.init(subSec: "50", payloadSize: 1_200_000, seed: 5))
+        for (data, name) in [(d, "B_0004.CR3"), (e, "B_0005.CR3")] {
+            try data.write(to: primaryCapture.appendingPathComponent(name))
+            try data.write(to: backupCapture.appendingPathComponent(name))
+        }
+        project = ProjectScanner.scan(sessions: [session], store: reopened)
+        final class Counter: @unchecked Sendable { var n = 0 }
+        let calls = Counter()
+        let stopped = BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true,
+                                           shouldStop: { calls.n += 1; return calls.n > 1 })
+        #expect(stopped.hashInterrupted)
+        #expect(stopped.hashPendingCount == 1)
+        let resumed = BackupVerifier.check(primary: project, destination: dest, store: reopened)
+        #expect(resumed.hashPendingCount == 1)
+        #expect(BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true).isHashVerified)
+
+        // An unreadable backup copy is reported, not counted as checked or stored, so it stays pending
+        // (the app's retry gate relies on that count).
+        let f = SyntheticCR3.make(.init(subSec: "60", payloadSize: 1_200_000, seed: 6))
+        try f.write(to: primaryCapture.appendingPathComponent("B_0006.CR3"))
+        let locked = backupCapture.appendingPathComponent("B_0006.CR3")
+        try f.write(to: locked)
+        project = ProjectScanner.scan(sessions: [session], store: reopened)
+        let scanned = BackupVerifier.check(primary: project, destination: dest, store: reopened)
+        #expect(scanned.hashPendingCount == 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
+        let unreadable = BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true)
+        #expect(unreadable.hashReadErrorCount == 1)
+        #expect(unreadable.hashMismatchCount == 0)
+        #expect(unreadable.hashPendingCount == 1)
+        #expect(!unreadable.isComplete)
+        #expect(BackupVerifier.check(primary: project, destination: dest, store: reopened).hashPendingCount == 1)
+
         reopened.removeBackupHashes(destinationID: dest.id)
         #expect(reopened.backupHashes(destinationID: dest.id).isEmpty)
     }
