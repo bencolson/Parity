@@ -1,5 +1,8 @@
 import Darwin
+import DiskArbitration
 import Foundation
+import IOKit
+import IOKit.storage
 
 // MARK: - Volume Capability Profiling
 
@@ -14,6 +17,12 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     public var supportsLargeFiles: Bool
     public var supportsPersistentInodes: Bool
     public var timestampTolerance: TimeInterval
+    /// Whole-disk BSD identifier (e.g. `"disk4"`) resolved via DiskArbitration, or `nil` for network/virtual mounts.
+    public var wholeDiskID: String?
+    /// True when IOKit reports a rotational spinning HDD (`kIOPropertyMediumTypeRotational`).
+    public var isRotational: Bool
+    /// POSIX `st_dev` of the probed mount (used to check same-volume APFS CoW cloning eligibility).
+    public var deviceID: Int32
 
     /// True for FAT32, ExFAT, SMB, and NTFS targets that reject Windows-reserved characters or names.
     public var requiresWindowsSafeNames: Bool {
@@ -30,7 +39,10 @@ public struct BackupVolumeProfile: Sendable, Hashable {
         isCaseSensitive: Bool = false,
         supportsLargeFiles: Bool = true,
         supportsPersistentInodes: Bool = true,
-        timestampTolerance: TimeInterval? = nil
+        timestampTolerance: TimeInterval? = nil,
+        wholeDiskID: String? = nil,
+        isRotational: Bool = false,
+        deviceID: Int32 = 0
     ) {
         self.filesystemType = filesystemType
         self.isLocal = isLocal
@@ -40,6 +52,9 @@ public struct BackupVolumeProfile: Sendable, Hashable {
         self.isCaseSensitive = isCaseSensitive
         self.supportsLargeFiles = supportsLargeFiles
         self.supportsPersistentInodes = supportsPersistentInodes
+        self.wholeDiskID = wholeDiskID
+        self.isRotational = isRotational
+        self.deviceID = deviceID
         if let tol = timestampTolerance {
             self.timestampTolerance = tol
         } else {
@@ -112,6 +127,10 @@ public struct BackupVolumeProfile: Sendable, Hashable {
             }
         }
 
+        var st = stat()
+        let devID: Int32 = (stat(url.path, &st) == 0) ? st.st_dev : 0
+        let (wholeDisk, rotational) = isLocal ? probeDiskTopology(for: url) : (nil, false)
+
         return BackupVolumeProfile(
             filesystemType: fsType,
             isLocal: isLocal,
@@ -120,7 +139,82 @@ public struct BackupVolumeProfile: Sendable, Hashable {
             supportsExtendedAttributes: supportsXattr,
             isCaseSensitive: caseSensitive,
             supportsLargeFiles: supportsLarge,
-            supportsPersistentInodes: persistentInodes
+            supportsPersistentInodes: persistentInodes,
+            wholeDiskID: wholeDisk,
+            isRotational: rotational,
+            deviceID: devID
+        )
+    }
+
+    /// Resolves whole-disk BSD name and rotational/SSD medium type via DiskArbitration + IOKit.
+    private static func probeDiskTopology(for url: URL) -> (wholeDisk: String?, isRotational: Bool) {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else {
+            return (nil, false)
+        }
+        let whole = DADiskCopyWholeDisk(disk) ?? disk
+        let bsdName = DADiskGetBSDName(whole).map { String(cString: $0) }
+
+        var isRotational = false
+        let ioService = DADiskCopyIOMedia(whole)
+        if ioService != 0 {
+            defer { IOObjectRelease(ioService) }
+            if let prop = IORegistryEntrySearchCFProperty(
+                ioService,
+                kIOServicePlane,
+                kIOPropertyDeviceCharacteristicsKey as CFString,
+                kCFAllocatorDefault,
+                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+            ) as? [String: Any],
+               let medium = prop[kIOPropertyMediumTypeKey] as? String {
+                isRotational = (medium == kIOPropertyMediumTypeRotationalKey)
+            }
+        }
+        return (bsdName, isRotational)
+    }
+
+    /// Derives adaptive I/O buffer sizes, caching flags, small-file concurrency, and pipelining
+    /// policy tailored to this volume's storage topology.
+    public func tuningProfile(sourceWholeDiskID: String? = nil) -> IoTuningProfile {
+        let fs = filesystemType.lowercased()
+        let isNetwork = !isLocal || fs == "smbfs" || fs == "nfs" || fs.contains("fuse")
+        if isNetwork {
+            return IoTuningProfile(
+                slabBytes: 4 << 20,
+                ringSlabCount: 4,
+                smallFileThresholdBytes: 2 << 20,
+                largeFileUncached: false, // Keep kernel write-behind coalescing active on SMB/NFS
+                useReadAhead: false,
+                usePreallocate: false,
+                smallFileWorkers: 3,
+                smallFileFlushBatch: 64,
+                pipelineVerification: true
+            )
+        }
+        if isRotational {
+            return IoTuningProfile(
+                slabBytes: 16 << 20,
+                ringSlabCount: 4,
+                smallFileThresholdBytes: 2 << 20,
+                largeFileUncached: true,
+                useReadAhead: true,
+                usePreallocate: true,
+                smallFileWorkers: 1, // Strictly 1 active stream per physical spinning HDD
+                smallFileFlushBatch: 64,
+                pipelineVerification: false // Avoid head thrashing on spinning media
+            )
+        }
+        let distinctDisk = (sourceWholeDiskID == nil || wholeDiskID == nil || sourceWholeDiskID != wholeDiskID)
+        return IoTuningProfile(
+            slabBytes: 8 << 20,
+            ringSlabCount: 4,
+            smallFileThresholdBytes: 2 << 20,
+            largeFileUncached: true,
+            useReadAhead: true,
+            usePreallocate: true,
+            smallFileWorkers: 6,
+            smallFileFlushBatch: 64,
+            pipelineVerification: distinctDisk
         )
     }
 

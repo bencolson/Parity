@@ -718,24 +718,16 @@ final class AppModel {
             }
 
             if simultaneous && runnable.count > 1 {
-                final class Box: @unchecked Sendable {
-                    let lock = NSLock()
-                    var results: [BackupSyncResult] = []
-                }
-                let box = Box()
-                DispatchQueue.concurrentPerform(iterations: runnable.count) { i in
-                    let p = runnable[i]
-                    let r = BackupSyncer.execute(
-                        plan: p,
-                        store: store,
-                        audit: audit,
-                        allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
-                        gate: gate,
-                        progress: onProgress
-                    )
-                    box.lock.lock(); box.results.append(r); box.lock.unlock()
-                }
-                out.append(contentsOf: box.results)
+                let fanoutResults = BackupSyncer.executeFanout(
+                    plans: runnable,
+                    store: store,
+                    audit: audit,
+                    allowBulkRemovalFor: allowBulkRemovalFor,
+                    gate: gate,
+                    throttleProgress: true,
+                    progress: onProgress
+                )
+                out.append(contentsOf: fanoutResults)
             } else {
                 for p in runnable {
                     if gate.isCancelled { break }
@@ -745,6 +737,7 @@ final class AppModel {
                         audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
                         gate: gate,
+                        throttleProgress: true,
                         progress: onProgress
                     )
                     out.append(r)
