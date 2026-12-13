@@ -126,6 +126,57 @@ public struct XXHash64: Sendable {
         return h.digest()
     }
 
+    /// Serializes the internal streaming state into a compact 92-byte blob so a cleanly paused transfer
+    /// can resume mid-file with zero re-reading of already-copied bytes.
+    public func serializeState() -> Data {
+        var out = Data()
+        out.reserveCapacity(92)
+        out.append(contentsOf: [0x58, 0x58, 0x36, 0x34]) // "XX64"
+        var version = UInt32(1).littleEndian
+        withUnsafeBytes(of: &version) { out.append(contentsOf: $0) }
+        for val in [v1, v2, v3, v4, seed, totalLength] {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        var bufCount = UInt32(buffered).littleEndian
+        withUnsafeBytes(of: &bufCount) { out.append(contentsOf: $0) }
+        out.append(contentsOf: buffer)
+        return out
+    }
+
+    /// Restores a streaming hasher from a blob previously produced by `serializeState()`.
+    public init?(serializedState data: Data) {
+        guard data.count == 92 else { return nil }
+        guard data[data.startIndex] == 0x58,
+              data[data.startIndex + 1] == 0x58,
+              data[data.startIndex + 2] == 0x36,
+              data[data.startIndex + 3] == 0x34 else { return nil }
+
+        func readU32(_ offset: Int) -> UInt32 {
+            data.withUnsafeBytes { raw in
+                UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+        }
+        func readU64(_ offset: Int) -> UInt64 {
+            data.withUnsafeBytes { raw in
+                UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+            }
+        }
+
+        guard readU32(4) == 1 else { return nil }
+        let bufCount = Int(readU32(56))
+        guard bufCount >= 0 && bufCount < 32 else { return nil }
+
+        self.v1 = readU64(8)
+        self.v2 = readU64(16)
+        self.v3 = readU64(24)
+        self.v4 = readU64(32)
+        self.seed = readU64(40)
+        self.totalLength = readU64(48)
+        self.buffered = bufCount
+        self.buffer = Array(data.subdata(in: (data.startIndex + 60)..<(data.startIndex + 92)))
+    }
+
     /// Full-file hash. Uses F_NOCACHE by default so the bytes come from the device.
     public static func hashFile(_ url: URL, noCache: Bool = true) throws -> UInt64 {
         let reader = try FileReader(url: url, noCache: noCache)
