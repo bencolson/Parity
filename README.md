@@ -52,6 +52,8 @@ Bug reports, field reports from real shoots, and pull requests are all welcome.
 
 If Parity reported a frame as missing, the ⓘ next to the count gives file names, locations, and the frames around it; pasting that into the issue saves a round trip. Leave out anything you'd rather not share, such as client or session names. Please don't attach CR3 files unless asked.
 
+Security issues: please report them privately through [GitHub security advisories](https://github.com/bencolson/Parity/security/advisories/new) rather than a public issue. See [SECURITY.md](SECURITY.md).
+
 ### Building from source
 
 Requires Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
