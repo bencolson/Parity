@@ -139,11 +139,11 @@ struct VerificationSettingsView: View {
 
             Section {
                 Toggle("Verify checksums for all card frames", isOn: $settings.hashVerifyAll)
-                Toggle("Verify backup CR3 checksums", isOn: $settings.hashVerifyBackups)
+                Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
             } header: {
                 Text("Integrity")
             } footer: {
-                Text("Compares CR3 files byte-for-byte against card or external backup copies. Repaired and recovered files are always verified.")
+                Text("Compares CR3 files byte-for-byte against card or external backup copies. Backup checks start after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without new frames and pause as soon as shooting resumes. Repaired and recovered files are always verified.")
             }
 
             Section {

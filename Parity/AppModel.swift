@@ -67,6 +67,16 @@ final class AppModel {
     /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap and when the watched
     /// sessions change; otherwise at most this often, so spinning drives and NAS shares can idle.
     static let backupRefreshInterval: TimeInterval = 10 * 60
+    /// Background checksums start once no new frames have arrived for this long...
+    static let autoVerifyIdleDelay: TimeInterval = {
+        #if DEBUG
+        if let v = ProcessInfo.processInfo.environment["PARITY_AUTO_VERIFY_DELAY"].flatMap(Double.init) { return v }
+        #endif
+        return 2 * 60
+    }()
+    /// ...and, after a run that finished but left frames unhashed (unreadable files), wait this long
+    /// before trying the same frames again.
+    static let autoVerifyRetryInterval: TimeInterval = 15 * 60
 
     var storeError: String?
     var project: ProjectSnapshot?
@@ -87,7 +97,15 @@ final class AppModel {
     /// Outcome of the last checksum run ("All 1,823 checksums match").
     var backupVerifyResult: String?
     var backupVerifyResultAt: Date?
+    var backupVerifyPaused = false
+    private var notifiedBackupMismatches = 0
     var backupVerifyProgress: (done: Int, total: Int)?
+    /// The running checksum pass was started automatically while shooting was idle.
+    var isAutoVerifying = false
+    /// When a session frame last arrived or changed (shooting activity).
+    private var lastFrameActivity = Date()
+    private var autoVerifyStop: StopFlag?
+    private var lastAutoVerify: (at: Date, pending: Int)?
     var wrapNotesCopied = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
@@ -171,7 +189,10 @@ final class AppModel {
     /// Every 20 s: follow Capture One's open session, and fall back to a full scan when FSEvents can't
     /// be relied on. On local disks file changes arrive through `enqueue` instead.
     private func backgroundTick() {
-        guard !isScanningProject, !cards.contains(where: \.isBusy), !isVerifyingBackups else { return }
+        startAutoVerifyIfIdle()
+        // An automatic checksum pass yields to scanning: a rescan is how polled (network) sessions
+        // notice new frames, which is what pauses it.
+        guard !isScanningProject, !cards.contains(where: \.isBusy), !isVerifyingBackups || isAutoVerifying else { return }
         Task {
             let roots = await currentRoots().map(\.standardizedFileURL.path)
             let safetyDue = lastFullScan.map { Date().timeIntervalSince($0) >= Self.safetyScanInterval } ?? true
@@ -344,6 +365,7 @@ final class AppModel {
     }
 
     private func install(_ snapshot: ProjectSnapshot, via source: String) async {
+        noteFrameActivity(from: project, to: snapshot)
         #if DEBUG
         if ProcessInfo.processInfo.environment["PARITY_LOG_SCANS"] != nil {
             Self.debugLog("\(source) → \(snapshot.files.count) files, \(snapshot.stubs.count) stubs, watching \(watcher?.paths.count ?? 0) folders\(pollingRequired ? " (polling)" : "")")
@@ -462,7 +484,40 @@ final class AppModel {
         return Date().timeIntervalSince(last) >= Self.backupRefreshInterval
     }
 
-    func refreshBackups(verifyHash: Bool) async {
+    // MARK: Automatic backup checksums
+
+    /// New or changed CR3s in the session mean shooting is under way: pause any automatic checksum pass
+    /// so it doesn't compete with transfers for disk bandwidth.
+    private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
+        guard let old else { return }
+        let before = Dictionary(old.files.map { ($0.id, $0.modified) }, uniquingKeysWith: { a, _ in a })
+        let changed = new.files.count != old.files.count || new.files.contains { before[$0.id] != $0.modified }
+        guard changed else { return }
+        lastFrameActivity = Date()
+        if isAutoVerifying { autoVerifyStop?.stop() }
+    }
+
+    private func startAutoVerifyIfIdle() {
+        guard settings.hashVerifyBackups, !isVerifyingBackups, !isScanningProject,
+              !cards.contains(where: \.isBusy),
+              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+        let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+        guard pending > 0 else { return }
+        if let last = lastAutoVerify, last.pending == pending,
+           Date().timeIntervalSince(last.at) < Self.autoVerifyRetryInterval { return }
+        let flag = StopFlag()
+        autoVerifyStop = flag
+        isAutoVerifying = true
+        Task {
+            await refreshBackups(verifyHash: true, stop: flag)
+            isAutoVerifying = false
+            autoVerifyStop = nil
+            let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+            lastAutoVerify = backupStatuses.contains(where: \.hashInterrupted) ? nil : (Date(), left)
+        }
+    }
+
+    func refreshBackups(verifyHash: Bool, stop: StopFlag? = nil) async {
         guard let project, !project.sessions.isEmpty else {
             backupSuggestions = []
             backupStatuses = []
@@ -487,6 +542,7 @@ final class AppModel {
         let configuredIDs = Set(configured.map(\.id))
         let dismissed = settings.dismissedBackupSuggestions
         let store = self.store
+        let shouldStop: (@Sendable () -> Bool)? = stop.map { flag in { @Sendable in flag.isStopped } }
 
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
             let discovered = BackupDiscovery.discover(for: sessions).filter { s in
@@ -495,7 +551,8 @@ final class AppModel {
             }
             var out: [BackupStatus] = []
             for dest in configured {
-                let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash) { done, total in
+                let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
+                                                  shouldStop: shouldStop) { done, total in
                     if verifyHash {
                         Task { @MainActor in self.backupVerifyProgress = (done, total) }
                     }
@@ -508,15 +565,32 @@ final class AppModel {
         backupSuggestions = suggestions
         backupStatuses = statuses
         if verifyHash {
-            backupVerifyResult = Self.verifyResult(statuses.filter(\.isConnected))
+            let connected = statuses.filter(\.isConnected)
+            backupVerifyResult = Self.verifyResult(connected)
             backupVerifyResultAt = Date()
+            backupVerifyPaused = connected.contains(where: \.hashInterrupted)
+            notifyBackupProblems(connected)
         }
         refreshDerived()
+    }
+
+    /// Notifies once per newly found checksum mismatch count, so a background pass can't fail silently.
+    private func notifyBackupProblems(_ statuses: [BackupStatus]) {
+        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        defer { notifiedBackupMismatches = mismatches }
+        guard settings.notify, mismatches > notifiedBackupMismatches else { return }
+        let drives = statuses.filter { $0.hashMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
+        Notifier.post("Backup Checksum Mismatch",
+                      "\(mismatches.formatted()) \(mismatches == 1 ? "frame differs" : "frames differ") from the session on \(drives).")
     }
 
     /// One-line outcome of a checksum run, shown until the next one.
     static func verifyResult(_ statuses: [BackupStatus]) -> String? {
         guard !statuses.isEmpty else { return nil }
+        if statuses.contains(where: \.hashInterrupted) {
+            let pending = statuses.reduce(0) { $0 + $1.hashPendingCount }
+            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "frame" : "frames") left to check"
+        }
         let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
         let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
         let checked = statuses.reduce(0) { $0 + $1.hashCheckedCount }
@@ -535,7 +609,8 @@ final class AppModel {
             settings.backupDestinations.append(dest)
         }
         backupSuggestions.removeAll { $0.id == suggestion.id }
-        Task { await refreshBackups(verifyHash: settings.hashVerifyBackups) }
+        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
+        Task { await refreshBackups(verifyHash: false) }
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {
@@ -559,7 +634,8 @@ final class AppModel {
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
-        Task { await refreshBackups(verifyHash: settings.hashVerifyBackups) }
+        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
+        Task { await refreshBackups(verifyHash: false) }
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
@@ -919,4 +995,12 @@ final class AppModel {
     func revealAuditLog() {
         NSWorkspace.shared.activateFileViewerSelecting([AuditLog(directory: Self.supportDirectory).url])
     }
+}
+
+/// Thread-safe "please stop" signal for long background work.
+final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    var isStopped: Bool { lock.withLock { stopped } }
+    func stop() { lock.withLock { stopped = true } }
 }
