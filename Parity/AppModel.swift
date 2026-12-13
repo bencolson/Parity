@@ -425,7 +425,8 @@ final class AppModel {
         let seen = store?.seenFrameKeys() ?? []
         let mounted = Set(cards.flatMap { $0.files.compactMap { $0.key?.description } })
         let grace = settings.proxyGracePeriod
-        let built = TimelineBuilder.build(project, seen: seen, available: mounted, proxyGracePeriod: grace)
+        let waived = store?.waivedFrameKeys() ?? []
+        let built = TimelineBuilder.build(project, seen: seen, available: mounted, waived: waived, proxyGracePeriod: grace)
         days = built.days
         requests = built.requests
         gaps = settings.detectDroppedFrames ? GapDetector.detect(project, gracePeriod: grace) : []
@@ -728,6 +729,28 @@ final class AppModel {
                 ? "Recovered \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") to \(folderLabel)."
                 : "Recovered \(done.count.formatted()) of \(items.count.formatted()) frames to \(folderLabel)."
         }
+    }
+
+    /// The card for this request was wiped before Parity saw it: stop asking for its unchecked frames.
+    /// Incomplete frames stay flagged, since there is no longer a card to repair them from.
+    func skipVerification(_ request: CardRequest) {
+        guard let store, !request.uncheckedKeys.isEmpty else { return }
+        let now = Date()
+        let detail = "\(request.label) \(Fmt.day.string(from: request.start)), \(Fmt.range(request.start, request.end))"
+        store.setResolutions(request.uncheckedKeys.map { Resolution(frameKey: $0, action: .waived, detail: detail, at: now) })
+        AuditLog(directory: Self.supportDirectory).append(.init(
+            at: now, action: "skipVerification",
+            note: "\(request.uncheckedKeys.count) unchecked frames from \(detail): card wiped without verification"))
+        refreshDerived()
+    }
+
+    var waivedFrameCount: Int { days.reduce(0) { $0 + $1.waived } }
+
+    func restoreSkippedVerification() {
+        guard let store else { return }
+        store.removeResolutions(action: .waived)
+        AuditLog(directory: Self.supportDirectory).append(.init(action: "restoreSkippedVerification"))
+        refreshDerived()
     }
 
     func skip(_ items: [CardItem], on card: CardModel) {

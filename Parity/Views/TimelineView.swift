@@ -20,7 +20,7 @@ struct DayTimelineView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                         .monospacedDigit()
-                } else if day.unseen == 0 {
+                } else if day.unseen == 0 && day.waived == 0 {
                     Label("Verified", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
@@ -60,8 +60,19 @@ struct DayTimelineView: View {
 
     private func laneHelp(_ lane: BodyLane) -> String {
         lane.segments.filter { $0.coverage != .verified }.map {
-            "\(Fmt.range($0.start, $0.end)): \($0.coverage == .proxy ? "incomplete" : "unchecked") (\($0.frames.formatted()))"
+            "\(Fmt.range($0.start, $0.end)): \($0.coverage.helpLabel) (\($0.frames.formatted()))"
         }.joined(separator: "\n")
+    }
+}
+
+private extension Coverage {
+    var helpLabel: String {
+        switch self {
+        case .verified: return "verified"
+        case .waived: return "skipped (card wiped)"
+        case .unseen: return "unchecked"
+        case .proxy: return "incomplete"
+        }
     }
 }
 

@@ -3,6 +3,8 @@ import SQLite3
 
 public enum ResolutionAction: String, Codable, Sendable {
     case repaired, recovered, skipped, acknowledged, verified, deletedFromCard
+    /// Card was wiped before verification; the operator chose to stop asking for it.
+    case waived
 }
 
 public struct Resolution: Codable, Sendable, Hashable {
@@ -185,6 +187,32 @@ public final class IndexStore: @unchecked Sendable {
         if resolutionCache[frameKey]?.isEmpty == true { resolutionCache[frameKey] = nil }
     }
 
+    /// Frame keys whose verification was skipped because their card was wiped.
+    public func waivedFrameKeys() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(resolutionCache.compactMap { $0.value.contains(.waived) ? $0.key : nil })
+    }
+
+    public func setResolutions(_ rs: [Resolution]) {
+        lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
+        for r in rs {
+            run("INSERT OR REPLACE INTO resolutions VALUES(?,?,?,?)",
+                [.text(r.frameKey), .text(r.action.rawValue), r.detail.map { .text($0) } ?? .null, .real(r.at.timeIntervalSince1970)])
+            resolutionCache[r.frameKey, default: []].insert(r.action)
+        }
+        try? execLocked("COMMIT")
+    }
+
+    public func removeResolutions(action: ResolutionAction) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM resolutions WHERE action=?", [.text(action.rawValue)])
+        for k in Array(resolutionCache.keys) {
+            resolutionCache[k]?.remove(action)
+            if resolutionCache[k]?.isEmpty == true { resolutionCache[k] = nil }
+        }
+    }
+
     public func resolutions() -> [String: Set<ResolutionAction>] {
         lock.lock(); defer { lock.unlock() }
         return resolutionCache
@@ -273,6 +301,12 @@ public final class AuditLog: @unchecked Sendable {
         public var frameKey: String?
         public var xxh64: String?
         public var note: String?
+
+        public init(at: Date = Date(), action: String, cardID: String? = nil, source: String? = nil,
+                    destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil) {
+            self.at = at; self.action = action; self.cardID = cardID; self.source = source
+            self.destination = destination; self.frameKey = frameKey; self.xxh64 = xxh64; self.note = note
+        }
     }
 
     public let url: URL

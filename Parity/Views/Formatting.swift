@@ -40,6 +40,7 @@ extension Coverage {
     var color: Color {
         switch self {
         case .verified: return .green
+        case .waived: return .orange.opacity(0.6)
         case .unseen: return Color.secondary.opacity(0.35)
         case .proxy: return .red
         }

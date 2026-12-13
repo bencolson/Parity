@@ -221,6 +221,47 @@ import Testing
         #expect(after.days[0].unseen == 0)
     }
 
+    @Test func skippedVerificationStopsRequestsButKeepsIncompleteFlagged() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let project = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let before = TimelineBuilder.build(project, seen: [])
+        let unchecked = Set(before.requests.flatMap(\.uncheckedKeys))
+        #expect(!unchecked.isEmpty)
+        #expect(before.requests.allSatisfy { $0.uncheckedKeys.count == $0.unchecked })
+
+        let after = TimelineBuilder.build(project, seen: [], waived: unchecked)
+        #expect(after.days[0].unseen == 0)
+        #expect(after.days[0].waived == unchecked.count)
+        #expect(after.days[0].proxies == before.days[0].proxies)
+        // Only the incomplete frame is still requested.
+        #expect(after.requests.reduce(0) { $0 + $1.frames } == before.days[0].proxies)
+        #expect(after.requests.allSatisfy { $0.uncheckedKeys.isEmpty })
+
+        // Seen on a card later wins over skipped.
+        let seenLater = TimelineBuilder.build(project, seen: unchecked, waived: unchecked)
+        #expect(seenLater.days[0].waived == 0)
+
+        // Wrap notes don't count skipped frames as verified.
+        let notes = WrapNotes.format(project: project, days: after.days, gaps: [], resolutions: [:], backups: [])
+        #expect(notes.contains("\(unchecked.count) not verified (card wiped)"))
+        #expect(notes.contains("0 verified on cards"))
+    }
+
+    @Test func waivedResolutionsPersistAndRestore() throws {
+        let dir = try TempDir.make()
+        do {
+            let store = try IndexStore(directory: dir)
+            store.setResolutions([Resolution(frameKey: "a", action: .waived), Resolution(frameKey: "b", action: .waived),
+                                  Resolution(frameKey: "b", action: .verified)])
+            #expect(store.waivedFrameKeys() == ["a", "b"])
+        }
+        let reopened = try IndexStore(directory: dir)
+        #expect(reopened.waivedFrameKeys() == ["a", "b"])
+        reopened.removeResolutions(action: .waived)
+        #expect(reopened.waivedFrameKeys().isEmpty)
+        #expect(reopened.resolutions() == ["b": [.verified]])
+    }
+
     @Test func previewCachePurgeMatchesOnlyCaches() throws {
         let dir = try TempDir.make()
         let raw = dir.appendingPathComponent("260115_DEMO_0009.CR3")

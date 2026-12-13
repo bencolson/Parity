@@ -237,13 +237,15 @@ public enum WrapNotes {
 
         // Frame counts
         let totalFrames = days.reduce(0) { $0 + $1.frames }
-        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies }
+        let waivedFrames = days.reduce(0) { $0 + $1.waived }
+        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies } - waivedFrames
         let uncheckedFrames = days.reduce(0) { $0 + $1.unseen }
         let settledProxies = project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) > proxyGracePeriod }.count
         let trashedCount = project.files.filter { $0.bucket == .trash && $0.health == .intact }.count
 
         var frameLine = "Frames: \(totalFrames.formatted()) total · \(verifiedFrames.formatted()) verified on cards"
         if uncheckedFrames > 0 { frameLine += " · \(uncheckedFrames.formatted()) unchecked" }
+        if waivedFrames > 0 { frameLine += " · \(waivedFrames.formatted()) not verified (card wiped)" }
         if trashedCount > 0 { frameLine += " · \(trashedCount.formatted()) in Trash" }
         lines.append(frameLine)
 

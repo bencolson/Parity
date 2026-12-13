@@ -15,6 +15,7 @@ struct MenuPanel: View {
 
     private let maxContentHeight: CGFloat = 500
     @State private var contentHeight: CGFloat = 0
+    @State private var skipRequest: CardRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -403,6 +404,12 @@ struct MenuPanel: View {
                                 .monospacedDigit()
                         }
                         Spacer(minLength: 0)
+                        if r.unchecked > 0 {
+                            Button("Skip…") { skipRequest = r }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .help("The card was wiped before Parity checked it")
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -417,7 +424,25 @@ struct MenuPanel: View {
                 }
             }
             .popoverGroup(padding: 0)
+            .confirmationDialog(
+                "Skip Verification for \(skipRequest.map { Fmt.plural($0.unchecked, "Frame") } ?? "Frames")?",
+                isPresented: Binding(get: { skipRequest != nil }, set: { if !$0 { skipRequest = nil } }),
+                presenting: skipRequest
+            ) { r in
+                Button("Skip Verification") { model.skipVerification(r) }
+            } message: { r in
+                Text(skipMessage(r))
+            }
         }
+    }
+
+    private func skipMessage(_ r: CardRequest) -> String {
+        var m = "Use this when the \(r.label) card for \(Fmt.range(r.start, r.end)) was formatted before Parity checked it. "
+            + "These frames will no longer be requested and are marked as not verified in the timeline and wrap notes."
+        if r.proxies > 0 {
+            m += "\n\n\(Fmt.plural(r.proxies, "incomplete file")) in this range stay flagged."
+        }
+        return m
     }
 
     private func requestDetail(_ r: CardRequest) -> String {
@@ -443,15 +468,27 @@ struct MenuPanel: View {
         }
     }
 
+    private var legendItems: [(Coverage, String)] {
+        var items: [(Coverage, String)] = [(.verified, "Verified"), (.unseen, "Unchecked"), (.proxy, "Incomplete")]
+        if model.waivedFrameCount > 0 { items.insert((.waived, "Skipped"), at: 1) }
+        return items
+    }
+
     private var legend: some View {
         HStack(spacing: 12) {
-            ForEach([(Coverage.verified, "Verified"), (.unseen, "Unchecked"), (.proxy, "Incomplete")], id: \.1) { c, t in
+            ForEach(legendItems, id: \.1) { c, t in
                 HStack(spacing: 5) {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(c.color)
                         .frame(width: 8, height: 8)
                     Text(t)
                 }
+            }
+            if model.waivedFrameCount > 0 {
+                Spacer(minLength: 0)
+                Button("Request Skipped") { model.restoreSkippedVerification() }
+                    .buttonStyle(.link)
+                    .help("Ask for the cards you skipped again")
             }
         }
         .font(.caption2)

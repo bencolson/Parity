@@ -3,6 +3,9 @@ import Foundation
 public enum Coverage: Int, Sendable, Comparable {
     /// Session copy is intact and the frame has been seen on a scanned card.
     case verified
+    /// Session copy is intact, but the card that held it was wiped before Parity saw it and the
+    /// operator chose to skip verification.
+    case waived
     /// Session copy is intact but no scanned card has held this frame yet.
     case unseen
     /// Session only holds a crxp proxy (or a damaged copy).
@@ -25,6 +28,7 @@ public struct BodyLane: Sendable, Identifiable, Hashable {
     public var frames: Int
     public var proxies: Int
     public var unseen: Int
+    public var waived: Int
 }
 
 public struct DayTimeline: Sendable, Identifiable, Hashable {
@@ -36,6 +40,7 @@ public struct DayTimeline: Sendable, Identifiable, Hashable {
     public var frames: Int { lanes.reduce(0) { $0 + $1.frames } }
     public var proxies: Int { lanes.reduce(0) { $0 + $1.proxies } }
     public var unseen: Int { lanes.reduce(0) { $0 + $1.unseen } }
+    public var waived: Int { lanes.reduce(0) { $0 + $1.waived } }
 }
 
 /// "Insert the card from this body that covers this time range."
@@ -47,6 +52,10 @@ public struct CardRequest: Sendable, Identifiable, Hashable {
     public var end: Date
     public var frames: Int
     public var proxies: Int
+    /// Frame keys of the unchecked (intact, never seen on a card) frames in this request: the ones
+    /// verification can be skipped for. Incomplete frames are never skippable.
+    public var uncheckedKeys: [String]
+    public var unchecked: Int { frames - proxies }
 }
 
 public enum TimelineBuilder {
@@ -55,10 +64,11 @@ public enum TimelineBuilder {
 
     /// - seen: frame keys found on any card scanned so far.
     /// - available: frame keys on cards mounted right now (never requested — they're actionable already).
+    /// - waived: frame keys whose card was wiped unverified; they stop being requested.
     /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
     public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
-                             proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
-        struct Frame { var time: Date; var coverage: Coverage; var available: Bool }
+                             waived: Set<String> = [], proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
+        struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String }
         let cal = Calendar.current
         var grouped: [Date: [String: [Frame]]] = [:]
         var labels: [String: String] = [:]
@@ -73,11 +83,12 @@ public enum TimelineBuilder {
                 && project.scannedAt.timeIntervalSince(f.modified) <= proxyGracePeriod
             let cov: Coverage
             if f.health == .intact || isInFlightProxy {
-                cov = seen.contains(k.description) ? .verified : .unseen
+                let id = k.description
+                cov = seen.contains(id) ? .verified : waived.contains(id) ? .waived : .unseen
             } else {
                 cov = .proxy
             }
-            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description)))
+            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description), key: k.description))
             labels[m.bodyID] = m.bodyLabel
         }
 
@@ -101,22 +112,26 @@ public enum TimelineBuilder {
                 dayEnd = max(dayEnd, frames.last!.time)
                 let lane = BodyLane(id: body, label: labels[body] ?? body, segments: segs, frames: frames.count,
                                     proxies: frames.filter { $0.coverage == .proxy }.count,
-                                    unseen: frames.filter { $0.coverage == .unseen }.count)
+                                    unseen: frames.filter { $0.coverage == .unseen }.count,
+                                    waived: frames.filter { $0.coverage == .waived }.count)
                 lanes.append(lane)
 
                 // Merge consecutive frames still needing a card into one request.
                 var current: CardRequest?
                 for fr in frames {
-                    if fr.coverage == .verified || fr.available {
-                        if fr.coverage == .verified, let c = current { requests.append(c); current = nil }
+                    let settled = fr.coverage == .verified || fr.coverage == .waived
+                    if settled || fr.available {
+                        if settled, let c = current { requests.append(c); current = nil }
                         continue
                     }
                     let proxy = fr.coverage == .proxy ? 1 : 0
+                    let keys = fr.coverage == .unseen ? [fr.key] : []
                     if var c = current {
-                        c.end = fr.time; c.frames += 1; c.proxies += proxy
+                        c.end = fr.time; c.frames += 1; c.proxies += proxy; c.uncheckedKeys += keys
                         current = c
                     } else {
-                        current = CardRequest(body: body, label: lane.label, start: fr.time, end: fr.time, frames: 1, proxies: proxy)
+                        current = CardRequest(body: body, label: lane.label, start: fr.time, end: fr.time,
+                                              frames: 1, proxies: proxy, uncheckedKeys: keys)
                     }
                 }
                 if let c = current { requests.append(c) }
