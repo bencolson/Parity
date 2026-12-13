@@ -1,5 +1,11 @@
 # Parity
 
+[![CI](https://github.com/bencolson/Parity/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/bencolson/Parity/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/bencolson/Parity)](https://github.com/bencolson/Parity/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/bencolson/Parity/total)](https://github.com/bencolson/Parity/releases)
+[![License: GPL-3.0](https://img.shields.io/github/license/bencolson/Parity)](LICENSE)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue?logo=apple)](https://github.com/bencolson/Parity/releases/latest)
+
 An open-source macOS menu bar app for Canon wireless tethering into Capture One. Parity checks that every frame on your camera cards reached the session intact, and repairs or recovers any frame that did not.
 
 Wireless tethering into Capture One can fail silently. A transfer can land as a `crxp` proxy stub—same filename, same file size, valid preview, but zero-filled RAW data past the first 128 KB—or never arrive at all. Parity catches both.
