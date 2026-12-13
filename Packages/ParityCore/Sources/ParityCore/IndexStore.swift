@@ -19,6 +19,39 @@ public struct BackupHashRecord: Sendable, Hashable {
     }
 }
 
+/// Last known synced state of a relative path on a backup destination, used for rename/move detection
+/// of non-CR3 files and incremental sync state across relaunches.
+public struct BackupManifestRecord: Sendable, Hashable {
+    public var relativePath: String
+    public var size: UInt64
+    public var mtime: Double
+    public var xxh64: String?
+    public var primaryInode: UInt64?
+    public var frameKey: String?
+
+    public init(relativePath: String, size: UInt64, mtime: Double, xxh64: String? = nil,
+                primaryInode: UInt64? = nil, frameKey: String? = nil) {
+        self.relativePath = relativePath; self.size = size; self.mtime = mtime
+        self.xxh64 = xxh64; self.primaryInode = primaryInode; self.frameKey = frameKey
+    }
+}
+
+/// Saved checkpoint of an interrupted large-file transfer (`<dir>/.<name>.parity-part`), allowing
+/// mid-file resume after verifying the on-disk prefix hash.
+public struct BackupPartialRecord: Sendable, Hashable {
+    public var relativePath: String
+    public var sourceSize: UInt64
+    public var sourceMtime: Double
+    public var bytesWritten: UInt64
+    public var prefixXXH64: String
+
+    public init(relativePath: String, sourceSize: UInt64, sourceMtime: Double,
+                bytesWritten: UInt64, prefixXXH64: String) {
+        self.relativePath = relativePath; self.sourceSize = sourceSize; self.sourceMtime = sourceMtime
+        self.bytesWritten = bytesWritten; self.prefixXXH64 = prefixXXH64
+    }
+}
+
 public struct Resolution: Codable, Sendable, Hashable {
     public var frameKey: String
     public var action: ResolutionAction
@@ -49,6 +82,8 @@ public final class IndexStore: @unchecked Sendable {
     private var seenKeys = Set<String>()
     private var resolutionCache: [String: Set<ResolutionAction>] = [:]
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
+    private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
+    private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
     private let now: () -> Date
 
     /// File cache entries not seen in a scan for this long are dropped at launch.
@@ -75,6 +110,8 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
+            CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
+            CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
             """)
         try migrate()
         pruneFileCache()
@@ -82,6 +119,8 @@ public final class IndexStore: @unchecked Sendable {
         loadSeenKeys()
         loadResolutions()
         loadBackupHashes()
+        loadBackupManifest()
+        loadBackupPartials()
     }
 
     /// Adds `file_cache.seen` (last time a scan saw the path) to databases created before 0.2.2.
@@ -268,7 +307,103 @@ public final class IndexStore: @unchecked Sendable {
     public func removeBackupHashes(destinationID: String) {
         lock.lock(); defer { lock.unlock() }
         run("DELETE FROM backup_hashes WHERE dest_id=?", [.text(destinationID)])
+        run("DELETE FROM backup_manifest WHERE dest_id=?", [.text(destinationID)])
+        run("DELETE FROM backup_partials WHERE dest_id=?", [.text(destinationID)])
         backupHashCache[destinationID] = nil
+        backupManifestCache[destinationID] = nil
+        backupPartialCache[destinationID] = nil
+    }
+
+    // MARK: backup sync manifest & resumable partials
+
+    private func loadBackupManifest() {
+        query("SELECT dest_id, rel_path, size, mtime, xxh64, primary_inode, frame_key FROM backup_manifest") { s in
+            guard let d = sqlite3_column_text(s, 0), let p = sqlite3_column_text(s, 1) else { return }
+            let destID = String(cString: d)
+            let relPath = String(cString: p)
+            let size = UInt64(max(0, sqlite3_column_int64(s, 2)))
+            let mtime = sqlite3_column_double(s, 3)
+            let xxh64 = sqlite3_column_text(s, 4).map { String(cString: $0) }
+            let inode: UInt64? = sqlite3_column_type(s, 5) == SQLITE_NULL ? nil : UInt64(bitPattern: sqlite3_column_int64(s, 5))
+            let frameKey = sqlite3_column_text(s, 6).map { String(cString: $0) }
+            backupManifestCache[destID, default: [:]][relPath] = BackupManifestRecord(
+                relativePath: relPath, size: size, mtime: mtime, xxh64: xxh64, primaryInode: inode, frameKey: frameKey)
+        }
+    }
+
+    public func backupManifest(destinationID: String) -> [String: BackupManifestRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return backupManifestCache[destinationID] ?? [:]
+    }
+
+    public func recordBackupManifest(destinationID: String, _ records: [BackupManifestRecord]) {
+        guard !records.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
+        for r in records {
+            run("INSERT OR REPLACE INTO backup_manifest VALUES(?,?,?,?,?,?,?)", [
+                .text(destinationID),
+                .text(r.relativePath),
+                .int(Int64(r.size)),
+                .real(r.mtime),
+                r.xxh64.map { .text($0) } ?? .null,
+                r.primaryInode.map { .int(Int64(bitPattern: $0)) } ?? .null,
+                r.frameKey.map { .text($0) } ?? .null,
+            ])
+            backupManifestCache[destinationID, default: [:]][r.relativePath] = r
+        }
+        try? execLocked("COMMIT")
+    }
+
+    public func removeBackupManifestEntries(destinationID: String, relativePaths: [String]) {
+        guard !relativePaths.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
+        for p in relativePaths {
+            run("DELETE FROM backup_manifest WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(p)])
+            backupManifestCache[destinationID]?[p] = nil
+        }
+        try? execLocked("COMMIT")
+    }
+
+    private func loadBackupPartials() {
+        query("SELECT dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64 FROM backup_partials") { s in
+            guard let d = sqlite3_column_text(s, 0), let p = sqlite3_column_text(s, 1),
+                  let h = sqlite3_column_text(s, 5) else { return }
+            let destID = String(cString: d)
+            let relPath = String(cString: p)
+            backupPartialCache[destID, default: [:]][relPath] = BackupPartialRecord(
+                relativePath: relPath,
+                sourceSize: UInt64(max(0, sqlite3_column_int64(s, 2))),
+                sourceMtime: sqlite3_column_double(s, 3),
+                bytesWritten: UInt64(max(0, sqlite3_column_int64(s, 4))),
+                prefixXXH64: String(cString: h)
+            )
+        }
+    }
+
+    public func backupPartials(destinationID: String) -> [String: BackupPartialRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return backupPartialCache[destinationID] ?? [:]
+    }
+
+    public func recordBackupPartial(destinationID: String, _ record: BackupPartialRecord) {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT OR REPLACE INTO backup_partials VALUES(?,?,?,?,?,?)", [
+            .text(destinationID),
+            .text(record.relativePath),
+            .int(Int64(record.sourceSize)),
+            .real(record.sourceMtime),
+            .int(Int64(record.bytesWritten)),
+            .text(record.prefixXXH64),
+        ])
+        backupPartialCache[destinationID, default: [:]][record.relativePath] = record
+    }
+
+    public func removeBackupPartial(destinationID: String, relativePath: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM backup_partials WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(relativePath)])
+        backupPartialCache[destinationID]?[relativePath] = nil
     }
 
     // MARK: pending preview purges

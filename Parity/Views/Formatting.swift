@@ -40,6 +40,16 @@ enum Fmt {
         "\(n.formatted()) \(n == 1 ? one : (many ?? one + "s"))"
     }
 
+    static let byteCount: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    static func bytes(_ n: UInt64) -> String {
+        byteCount.string(fromByteCount: Int64(min(n, UInt64(Int64.max))))
+    }
+
     /// e.g. "14 days behind", "1 hour ahead"
     static func clockOffset(_ seconds: Double) -> String {
         let f = DateComponentsFormatter()

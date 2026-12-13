@@ -6,6 +6,8 @@ struct SettingsView: View {
         TabView {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
+            BackupSettingsView()
+                .tabItem { Label("Backups", systemImage: "externaldrive") }
             VerificationSettingsView()
                 .tabItem { Label("Verification", systemImage: "checkmark.shield") }
             UpdateSettingsView()
@@ -70,8 +72,25 @@ struct GeneralSettingsView: View {
             } footer: {
                 Text("Neighboring folder places recovered frames alongside nearby frames from the same camera, falling back to Capture/Recovered.")
             }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
 
+struct BackupSettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        Form {
             Section {
+                if settings.backupDestinations.isEmpty {
+                    Text("No backup destinations configured.")
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(settings.backupDestinations) { dest in
                     HStack(spacing: 8) {
                         Image(systemName: "externaldrive")
@@ -84,7 +103,27 @@ struct GeneralSettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        Spacer()
+                        Spacer(minLength: 8)
+                        Picker("", selection: Binding(
+                            get: { dest.syncMode },
+                            set: { model.setBackupSyncMode(dest, mode: $0) }
+                        )) {
+                            Text("Verify Only").tag(BackupSyncMode.verifyOnly)
+                            Text("Sync").tag(BackupSyncMode.sync)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 108)
+                        if model.hasBackupArchive(for: dest) {
+                            Button {
+                                model.revealBackupArchive(for: dest)
+                            } label: {
+                                Image(systemName: "archivebox")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Reveal _Parity Archive in Finder")
+                        }
                         Button {
                             model.removeBackupDestination(dest)
                         } label: {
@@ -101,9 +140,39 @@ struct GeneralSettingsView: View {
                     }
                 }
             } header: {
-                Text("External Backups")
+                Text("Destinations")
             } footer: {
-                Text("Parity also checks connected drives for matching Capture One sessions and offers to add them as backup destinations.")
+                Text("Verify Only checks existing copies without modifying the drive. Sync performs a strict one-way sync from the primary session, moving renamed files in place without re-copying.")
+            }
+
+            Section {
+                Toggle("Continue backups when shooting pauses", isOn: $settings.autoSyncBackups)
+                    .onChange(of: settings.autoSyncBackups) { _, _ in model.invalidateBackupPreviews() }
+                Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
+                Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+            } header: {
+                Text("Continuing Backups")
+            } footer: {
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes.")
+            }
+
+            Section {
+                Toggle("Archive removed files to _Parity", isOn: $settings.archiveRemovedBackupFiles)
+                    .onChange(of: settings.archiveRemovedBackupFiles) { _, _ in model.invalidateBackupPreviews() }
+                Toggle("Keep previous versions of replaced files", isOn: $settings.archiveReplacedBackupFiles)
+                    .onChange(of: settings.archiveReplacedBackupFiles) { _, _ in model.invalidateBackupPreviews() }
+            } header: {
+                Text("Removed & Replaced Files")
+            } footer: {
+                Text("Moves removed or overwritten files into _Parity/<timestamp>/ inside the backup session instead of deleting them permanently. Archived files are never removed automatically.")
+            }
+
+            Section {
+                Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
+            } header: {
+                Text("Verification")
+            } footer: {
+                Text("Compares CR3 copies byte-for-byte with xxHash64 while idle. Files copied by Parity are verified automatically during transfer.")
             }
         }
         .formStyle(.grouped)
@@ -139,11 +208,10 @@ struct VerificationSettingsView: View {
 
             Section {
                 Toggle("Verify checksums for all card frames", isOn: $settings.hashVerifyAll)
-                Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
             } header: {
                 Text("Integrity")
             } footer: {
-                Text("Compares CR3 files byte-for-byte against card or external backup copies. Backup checks start after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without new frames and pause as soon as shooting resumes. Repaired and recovered files are always verified.")
+                Text("Compares CR3 files byte-for-byte against card copies during card scans. Repaired and recovered files are always verified.")
             }
 
             Section {

@@ -86,6 +86,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openSettingsWindow()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.isSyncingBackups else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Backup in Progress"
+        alert.informativeText = "Quitting now will pause the active backup transfer. Large files will resume from where they stopped next time Parity runs."
+        alert.addButton(withTitle: "Keep Running")
+        alert.addButton(withTitle: "Pause and Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn {
+            model.pauseBackupSync()
+            return .terminateNow
+        }
+        return .terminateCancel
+    }
+
     // MARK: Status Item & Popover
 
     private func setupStatusItem() {
@@ -234,6 +249,7 @@ private final class SettingsTabViewController: NSTabViewController {
         transitionOptions = []
 
         addTab(title: "General", symbol: "gearshape", view: GeneralSettingsView())
+        addTab(title: "Backups", symbol: "externaldrive", view: BackupSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
         observeDynamicLayout()
@@ -243,6 +259,7 @@ private final class SettingsTabViewController: NSTabViewController {
         withObservationTracking {
             _ = model.settings.projectRoots
             _ = model.settings.backupDestinations
+            _ = model.settings.archiveRemovedBackupFiles
             _ = model.c1Session
             _ = model.sessions
         } onChange: { [weak self] in
