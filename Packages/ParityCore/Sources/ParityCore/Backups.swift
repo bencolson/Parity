@@ -50,11 +50,13 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var lastHashVerifiedAt: Date?
     /// The checksum run was stopped before every pending frame was compared (results so far are kept).
     public var hashInterrupted = false
+    /// Files that couldn't be read for hashing in this run. Not stored: they stay pending and are retried.
+    public var hashReadErrorCount = 0
     /// Matched frames whose checksums haven't been compared yet.
     public var hashPendingCount: Int { max(matchedCount - hashCheckedCount, 0) }
 
     public var isComplete: Bool {
-        isConnected && missingCount == 0 && damagedCount == 0 && hashMismatchCount == 0
+        isConnected && missingCount == 0 && damagedCount == 0 && hashMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -236,6 +238,7 @@ public enum BackupVerifier {
         }
 
         var interrupted = false
+        var readErrors = 0
         if verifyHash, !pending.isEmpty {
             var records: [String: BackupHashRecord] = [:]
             // Save in batches so an interrupted run keeps its progress.
@@ -247,9 +250,16 @@ public enum BackupVerifier {
             let total = pending.count
             for (i, p) in pending.enumerated() {
                 if shouldStop?() == true { interrupted = true; break }
-                let h1 = try? XXHash64.hashFile(p.primary.url)
-                let h2 = try? XXHash64.hashFile(p.backup.url)
-                let matched = h1 != nil && h1 == h2
+                // A read error isn't a verdict on the bytes: report it, but leave the frame pending
+                // (not counted or stored as checked) so it's retried.
+                guard let h1 = try? XXHash64.hashFile(p.primary.url),
+                      let h2 = try? XXHash64.hashFile(p.backup.url) else {
+                    readErrors += 1
+                    frames[p.key] = .problem
+                    if i % 10 == 0 || i == total - 1 { progress?(i + 1, total) }
+                    continue
+                }
+                let matched = h1 == h2
                 hashChecked += 1
                 if matched {
                     frames[p.key] = .checksumVerified
@@ -257,12 +267,9 @@ public enum BackupVerifier {
                     hashMismatches += 1
                     frames[p.key] = .problem
                 }
-                // A read error isn't a verdict on the bytes; only store real comparisons.
-                if h1 != nil, h2 != nil {
-                    records[p.key] = BackupHashRecord(primaryMtime: p.primary.modified.timeIntervalSince1970,
-                                                      backupMtime: p.backup.modified.timeIntervalSince1970,
-                                                      at: now, matched: matched)
-                }
+                records[p.key] = BackupHashRecord(primaryMtime: p.primary.modified.timeIntervalSince1970,
+                                                  backupMtime: p.backup.modified.timeIntervalSince1970,
+                                                  at: now, matched: matched)
                 if records.count >= 25 { flush() }
                 if i % 10 == 0 || i == total - 1 { progress?(i + 1, total) }
             }
@@ -281,7 +288,8 @@ public enum BackupVerifier {
             checkedAt: now,
             frames: frames,
             lastHashVerifiedAt: lastVerified,
-            hashInterrupted: interrupted
+            hashInterrupted: interrupted,
+            hashReadErrorCount: readErrors
         )
     }
 

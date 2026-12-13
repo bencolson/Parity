@@ -540,6 +540,24 @@ import Testing
         #expect(resumed.hashPendingCount == 1)
         #expect(BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true).isHashVerified)
 
+        // An unreadable backup copy is reported, not counted as checked or stored, so it stays pending
+        // (the app's retry gate relies on that count).
+        let f = SyntheticCR3.make(.init(subSec: "60", payloadSize: 1_200_000, seed: 6))
+        try f.write(to: primaryCapture.appendingPathComponent("B_0006.CR3"))
+        let locked = backupCapture.appendingPathComponent("B_0006.CR3")
+        try f.write(to: locked)
+        project = ProjectScanner.scan(sessions: [session], store: reopened)
+        let scanned = BackupVerifier.check(primary: project, destination: dest, store: reopened)
+        #expect(scanned.hashPendingCount == 1)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
+        let unreadable = BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true)
+        #expect(unreadable.hashReadErrorCount == 1)
+        #expect(unreadable.hashMismatchCount == 0)
+        #expect(unreadable.hashPendingCount == 1)
+        #expect(!unreadable.isComplete)
+        #expect(BackupVerifier.check(primary: project, destination: dest, store: reopened).hashPendingCount == 1)
+
         reopened.removeBackupHashes(destinationID: dest.id)
         #expect(reopened.backupHashes(destinationID: dest.id).isEmpty)
     }

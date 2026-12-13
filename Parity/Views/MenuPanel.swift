@@ -390,6 +390,7 @@ struct MenuPanel: View {
         var issues: [String] = []
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
+        if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
         if s.isHashVerified {
             var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
@@ -404,7 +405,7 @@ struct MenuPanel: View {
     }
 
     private var verifyResultRow: some View {
-        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
         let paused = ok && model.backupVerifyPaused
         return HStack(spacing: 6) {
             Image(systemName: paused ? "pause.circle.fill" : ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")

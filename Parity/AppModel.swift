@@ -592,6 +592,8 @@ final class AppModel {
             return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "frame" : "frames") left to check"
         }
         let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let unreadable = statuses.reduce(0) { $0 + $1.hashReadErrorCount }
+        if unreadable > 0 { return "\(unreadable.formatted()) \(unreadable == 1 ? "file" : "files") couldn't be read; will retry" }
         let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
         let checked = statuses.reduce(0) { $0 + $1.hashCheckedCount }
         if mismatches > 0 { return "\(mismatches.formatted()) \(mismatches == 1 ? "checksum does" : "checksums do") not match" }
