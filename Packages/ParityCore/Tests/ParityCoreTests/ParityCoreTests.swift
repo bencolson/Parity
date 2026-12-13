@@ -247,6 +247,32 @@ import Testing
         #expect(notes.contains("0 verified on cards"))
     }
 
+    @Test func missingFrameDiagnosisNamesNeighboursAndLocations() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let project = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let report = Reconciler.reconcile(card: fx.card, files: CardScanner.scan(fx.card), project: project)
+        let missing = try #require(report.items(.missing).first)
+        let d = FrameDiagnostics.diagnose(missing, project: project)
+        #expect(d.cardFile.lastPathComponent == "IMG_0003.CR3")
+        #expect(d.cardPath.hasSuffix("100EOSR5/IMG_0003.CR3"))
+        #expect(d.before?.location == "Day1/Capture/StudioA/260115_DEMO_0003.CR3")
+        #expect(d.after?.location == "Day1/Capture/StudioA/260115_DEMO_0004.CR3")
+        #expect(d.recoverTo == "Day1/Capture/Recovered")
+        #expect(d.findings.first?.contains("either side") == true)
+        #expect(d.sameName.isEmpty)
+    }
+
+    @Test func timelineSegmentsRevealTheirSessionFolder() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let project = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let (days, _) = TimelineBuilder.build(project, seen: [])
+        let segs = days.flatMap(\.lanes).flatMap(\.segments)
+        #expect(segs.reduce(0) { $0 + $1.files.count } == segs.reduce(0) { $0 + $1.frames })
+        let proxy = try #require(segs.first { $0.coverage == .proxy })
+        #expect(proxy.revealTarget?.files.map(\.lastPathComponent) == ["260115_DEMO_0003.CR3"])
+        #expect(proxy.revealTarget?.folder.lastPathComponent == "StudioA")
+    }
+
     @Test func waivedResolutionsPersistAndRestore() throws {
         let dir = try TempDir.make()
         do {
