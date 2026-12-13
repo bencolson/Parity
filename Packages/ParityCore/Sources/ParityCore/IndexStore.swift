@@ -37,18 +37,42 @@ public struct BackupManifestRecord: Sendable, Hashable {
 }
 
 /// Saved checkpoint of an interrupted large-file transfer (`<dir>/.<name>.parity-part`), allowing
-/// mid-file resume after verifying the on-disk prefix hash.
+/// instant zero-reread resume after a clean pause (`cleanFlush == true`) or stride-verified recovery
+/// after an unexpected crash or power loss (`cleanFlush == false`).
 public struct BackupPartialRecord: Sendable, Hashable {
     public var relativePath: String
     public var sourceSize: UInt64
     public var sourceMtime: Double
     public var bytesWritten: UInt64
     public var prefixXXH64: String
+    /// True when the staging descriptor was flushed cleanly before pausing.
+    public var cleanFlush: Bool
+    /// Serialized `XXHash64` streaming state at `bytesWritten` for instant zero-reread resume.
+    public var hashState: Data?
+    /// `XXHash64` hex digest of the final 64 KiB boundary ending at `bytesWritten`.
+    public var tailXXH64: String?
 
     public init(relativePath: String, sourceSize: UInt64, sourceMtime: Double,
-                bytesWritten: UInt64, prefixXXH64: String) {
+                bytesWritten: UInt64, prefixXXH64: String,
+                cleanFlush: Bool = false, hashState: Data? = nil, tailXXH64: String? = nil) {
         self.relativePath = relativePath; self.sourceSize = sourceSize; self.sourceMtime = sourceMtime
         self.bytesWritten = bytesWritten; self.prefixXXH64 = prefixXXH64
+        self.cleanFlush = cleanFlush; self.hashState = hashState; self.tailXXH64 = tailXXH64
+    }
+}
+
+/// Lightweight per-stride digest recorded during streaming of large files so crash recovery
+/// can verify contiguous prefixes up to the last intact stride without mid-file `fsync`.
+public struct BackupStrideRecord: Sendable, Hashable {
+    public var relativePath: String
+    public var strideIndex: Int
+    public var strideOffset: UInt64
+    public var strideLength: UInt64
+    public var xxh64: String
+
+    public init(relativePath: String, strideIndex: Int, strideOffset: UInt64, strideLength: UInt64, xxh64: String) {
+        self.relativePath = relativePath; self.strideIndex = strideIndex
+        self.strideOffset = strideOffset; self.strideLength = strideLength; self.xxh64 = xxh64
     }
 }
 
@@ -84,6 +108,7 @@ public final class IndexStore: @unchecked Sendable {
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
     private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
+    private var backupStrideCache: [String: [String: [BackupStrideRecord]]] = [:]
     private let now: () -> Date
 
     /// File cache entries not seen in a scan for this long are dropped at launch.
@@ -111,7 +136,8 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
-            CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
+            CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
+            CREATE TABLE IF NOT EXISTS backup_strides(dest_id TEXT, rel_path TEXT, stride_index INTEGER, stride_offset INTEGER, stride_len INTEGER, stride_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path, stride_index));
             """)
         try migrate()
         pruneFileCache()
@@ -121,17 +147,33 @@ public final class IndexStore: @unchecked Sendable {
         loadBackupHashes()
         loadBackupManifest()
         loadBackupPartials()
+        loadBackupStrides()
     }
 
-    /// Adds `file_cache.seen` (last time a scan saw the path) to databases created before 0.2.2.
+    /// Migrates existing databases forward cleanly (adding `file_cache.seen` and `backup_partials` columns).
     private func migrate() throws {
         var hasSeen = false
         query("PRAGMA table_info(file_cache)") { s in
             if let n = sqlite3_column_text(s, 1), String(cString: n) == "seen" { hasSeen = true }
         }
-        guard !hasSeen else { return }
-        try exec("ALTER TABLE file_cache ADD COLUMN seen REAL")
-        run("UPDATE file_cache SET seen=?", [.real(now().timeIntervalSince1970)])
+        if !hasSeen {
+            try exec("ALTER TABLE file_cache ADD COLUMN seen REAL")
+            run("UPDATE file_cache SET seen=?", [.real(now().timeIntervalSince1970)])
+        }
+
+        var partialCols = Set<String>()
+        query("PRAGMA table_info(backup_partials)") { s in
+            if let n = sqlite3_column_text(s, 1) { partialCols.insert(String(cString: n)) }
+        }
+        if !partialCols.contains("clean_flush") {
+            try exec("ALTER TABLE backup_partials ADD COLUMN clean_flush INTEGER DEFAULT 0")
+        }
+        if !partialCols.contains("hash_state") {
+            try exec("ALTER TABLE backup_partials ADD COLUMN hash_state BLOB")
+        }
+        if !partialCols.contains("tail_xxh64") {
+            try exec("ALTER TABLE backup_partials ADD COLUMN tail_xxh64 TEXT")
+        }
     }
 
     private func pruneFileCache() {
@@ -309,9 +351,11 @@ public final class IndexStore: @unchecked Sendable {
         run("DELETE FROM backup_hashes WHERE dest_id=?", [.text(destinationID)])
         run("DELETE FROM backup_manifest WHERE dest_id=?", [.text(destinationID)])
         run("DELETE FROM backup_partials WHERE dest_id=?", [.text(destinationID)])
+        run("DELETE FROM backup_strides WHERE dest_id=?", [.text(destinationID)])
         backupHashCache[destinationID] = nil
         backupManifestCache[destinationID] = nil
         backupPartialCache[destinationID] = nil
+        backupStrideCache[destinationID] = nil
     }
 
     // MARK: backup sync manifest & resumable partials
@@ -367,17 +411,27 @@ public final class IndexStore: @unchecked Sendable {
     }
 
     private func loadBackupPartials() {
-        query("SELECT dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64 FROM backup_partials") { s in
+        query("SELECT dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64, clean_flush, hash_state, tail_xxh64 FROM backup_partials") { s in
             guard let d = sqlite3_column_text(s, 0), let p = sqlite3_column_text(s, 1),
                   let h = sqlite3_column_text(s, 5) else { return }
             let destID = String(cString: d)
             let relPath = String(cString: p)
+            let cleanFlush = sqlite3_column_int(s, 6) != 0
+            var hashState: Data?
+            if let blob = sqlite3_column_blob(s, 7) {
+                let len = Int(sqlite3_column_bytes(s, 7))
+                if len > 0 { hashState = Data(bytes: blob, count: len) }
+            }
+            let tail = sqlite3_column_text(s, 8).map { String(cString: $0) }
             backupPartialCache[destID, default: [:]][relPath] = BackupPartialRecord(
                 relativePath: relPath,
                 sourceSize: UInt64(max(0, sqlite3_column_int64(s, 2))),
                 sourceMtime: sqlite3_column_double(s, 3),
                 bytesWritten: UInt64(max(0, sqlite3_column_int64(s, 4))),
-                prefixXXH64: String(cString: h)
+                prefixXXH64: String(cString: h),
+                cleanFlush: cleanFlush,
+                hashState: hashState,
+                tailXXH64: tail
             )
         }
     }
@@ -389,13 +443,16 @@ public final class IndexStore: @unchecked Sendable {
 
     public func recordBackupPartial(destinationID: String, _ record: BackupPartialRecord) {
         lock.lock(); defer { lock.unlock() }
-        run("INSERT OR REPLACE INTO backup_partials VALUES(?,?,?,?,?,?)", [
+        run("INSERT OR REPLACE INTO backup_partials VALUES(?,?,?,?,?,?,?,?,?)", [
             .text(destinationID),
             .text(record.relativePath),
             .int(Int64(record.sourceSize)),
             .real(record.sourceMtime),
             .int(Int64(record.bytesWritten)),
             .text(record.prefixXXH64),
+            .int(record.cleanFlush ? 1 : 0),
+            record.hashState.map { .blob($0) } ?? .null,
+            record.tailXXH64.map { .text($0) } ?? .null,
         ])
         backupPartialCache[destinationID, default: [:]][record.relativePath] = record
     }
@@ -403,7 +460,57 @@ public final class IndexStore: @unchecked Sendable {
     public func removeBackupPartial(destinationID: String, relativePath: String) {
         lock.lock(); defer { lock.unlock() }
         run("DELETE FROM backup_partials WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(relativePath)])
+        run("DELETE FROM backup_strides WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(relativePath)])
         backupPartialCache[destinationID]?[relativePath] = nil
+        backupStrideCache[destinationID]?[relativePath] = nil
+    }
+
+    private func loadBackupStrides() {
+        query("SELECT dest_id, rel_path, stride_index, stride_offset, stride_len, stride_xxh64 FROM backup_strides ORDER BY stride_index ASC") { s in
+            guard let d = sqlite3_column_text(s, 0), let p = sqlite3_column_text(s, 1),
+                  let h = sqlite3_column_text(s, 5) else { return }
+            let destID = String(cString: d)
+            let relPath = String(cString: p)
+            let rec = BackupStrideRecord(
+                relativePath: relPath,
+                strideIndex: Int(sqlite3_column_int64(s, 2)),
+                strideOffset: UInt64(max(0, sqlite3_column_int64(s, 3))),
+                strideLength: UInt64(max(0, sqlite3_column_int64(s, 4))),
+                xxh64: String(cString: h)
+            )
+            backupStrideCache[destID, default: [:]][relPath, default: []].append(rec)
+        }
+    }
+
+    public func backupStrides(destinationID: String, relativePath: String) -> [BackupStrideRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return backupStrideCache[destinationID]?[relativePath] ?? []
+    }
+
+    public func recordBackupStride(destinationID: String, _ record: BackupStrideRecord) {
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT OR REPLACE INTO backup_strides VALUES(?,?,?,?,?,?)", [
+            .text(destinationID),
+            .text(record.relativePath),
+            .int(Int64(record.strideIndex)),
+            .int(Int64(record.strideOffset)),
+            .int(Int64(record.strideLength)),
+            .text(record.xxh64),
+        ])
+        var list = backupStrideCache[destinationID, default: [:]][record.relativePath, default: []]
+        if let idx = list.firstIndex(where: { $0.strideIndex == record.strideIndex }) {
+            list[idx] = record
+        } else {
+            let insertIdx = list.firstIndex(where: { $0.strideIndex > record.strideIndex }) ?? list.endIndex
+            list.insert(record, at: insertIdx)
+        }
+        backupStrideCache[destinationID, default: [:]][record.relativePath] = list
+    }
+
+    public func removeBackupStrides(destinationID: String, relativePath: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM backup_strides WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(relativePath)])
+        backupStrideCache[destinationID]?[relativePath] = nil
     }
 
     // MARK: pending preview purges

@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import ServiceManagement
 import UserNotifications
 import Sparkle
@@ -65,6 +66,54 @@ enum VolumeEjector {
         proc.waitUntilExit()
         let text = String(data: data, encoding: .utf8) ?? ""
         return (proc.terminationStatus, text)
+    }
+}
+
+// MARK: - Power Assertion Guard
+
+/// Prevents macOS idle system sleep and App Nap while an active backup transfer is running
+/// (the display can still sleep). Releases both assertions cleanly on `end()` or `deinit`.
+@MainActor
+final class PowerAssertionGuard {
+    private var processToken: NSObjectProtocol?
+    private nonisolated(unsafe) var pmAssertionID: IOPMAssertionID = 0
+    private nonisolated(unsafe) var hasPMAssertion = false
+
+    func begin(reason: String) {
+        guard processToken == nil else { return }
+        processToken = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled, .automaticTerminationDisabled],
+            reason: reason
+        )
+        var id: IOPMAssertionID = 0
+        let rc = IOPMAssertionCreateWithName(
+            kIOPMAssertPreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            reason as CFString,
+            &id
+        )
+        if rc == kIOReturnSuccess {
+            pmAssertionID = id
+            hasPMAssertion = true
+        }
+    }
+
+    func end() {
+        if let token = processToken {
+            ProcessInfo.processInfo.endActivity(token)
+            processToken = nil
+        }
+        if hasPMAssertion {
+            IOPMAssertionRelease(pmAssertionID)
+            pmAssertionID = 0
+            hasPMAssertion = false
+        }
+    }
+
+    deinit {
+        if hasPMAssertion {
+            IOPMAssertionRelease(pmAssertionID)
+        }
     }
 }
 

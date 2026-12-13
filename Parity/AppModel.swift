@@ -115,7 +115,8 @@ final class AppModel {
     /// When a session frame or file last arrived or changed (shooting / export activity).
     private var lastFrameActivity = Date()
     private var autoVerifyStop: StopFlag?
-    private var activeSyncStop: StopFlag?
+    private var activeSyncGate: ExecutionGate?
+    private let backupPowerGuard = PowerAssertionGuard()
     private var lastAutoVerify: (at: Date, pending: Int)?
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
@@ -227,7 +228,7 @@ final class AppModel {
         }
         if hasSessionActivity {
             lastFrameActivity = Date()
-            if isAutoSyncing { activeSyncStop?.stop() }
+            if isAutoSyncing { activeSyncGate?.cancel() }
         }
         pendingChanges += batch
         if activeRescanTask == nil { Task { await runUpdates() } }
@@ -538,7 +539,7 @@ final class AppModel {
         guard changed else { return }
         lastFrameActivity = Date()
         if isAutoVerifying { autoVerifyStop?.stop() }
-        if isAutoSyncing { activeSyncStop?.stop() }
+        if isAutoSyncing { activeSyncGate?.cancel() }
     }
 
     private func startAutoBackupWorkIfIdle() {
@@ -611,8 +612,10 @@ final class AppModel {
         pendingBackupPlans[destID] = nil
     }
 
+    /// Stops the active backup pass cleanly by cancelling its gate, flushing open staging files
+    /// and recording a clean-pause checkpoint (`clean_flush = 1`) for instant zero-reread resume.
     func pauseBackupSync() {
-        activeSyncStop?.stop()
+        activeSyncGate?.cancel()
     }
 
     /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
@@ -666,26 +669,22 @@ final class AppModel {
         let openC1 = c1Session?.url
         let simultaneous = settings.syncBackupsSimultaneously
 
-        let stop = StopFlag()
-        activeSyncStop = stop
+        let gate = ExecutionGate()
+        activeSyncGate = gate
         isSyncingBackups = true
         isAutoSyncing = auto
         backupSyncPaused = false
 
-        // Prevent macOS idle sleep while an active backup transfer is running (display may still sleep).
-        let activity = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
-            reason: "Parity backup sync"
-        )
+        // Prevent macOS idle sleep and App Nap while an active backup transfer is running (display may still sleep).
+        backupPowerGuard.begin(reason: "Parity backup sync")
         defer {
-            ProcessInfo.processInfo.endActivity(activity)
+            backupPowerGuard.end()
             isSyncingBackups = false
             isAutoSyncing = false
             backupSyncProgress = nil
-            activeSyncStop = nil
+            activeSyncGate = nil
         }
 
-        let shouldStop: @Sendable () -> Bool = { stop.isStopped }
         let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
             Task { @MainActor in self.backupSyncProgress = p }
         }
@@ -731,7 +730,7 @@ final class AppModel {
                         store: store,
                         audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
-                        shouldStop: shouldStop,
+                        gate: gate,
                         progress: onProgress
                     )
                     box.lock.lock(); box.results.append(r); box.lock.unlock()
@@ -739,13 +738,13 @@ final class AppModel {
                 out.append(contentsOf: box.results)
             } else {
                 for p in runnable {
-                    if shouldStop() { break }
+                    if gate.isCancelled { break }
                     let r = BackupSyncer.execute(
                         plan: p,
                         store: store,
                         audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
-                        shouldStop: shouldStop,
+                        gate: gate,
                         progress: onProgress
                     )
                     out.append(r)

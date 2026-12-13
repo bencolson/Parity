@@ -462,4 +462,282 @@ struct BackupSyncTests {
         #expect(decoded.syncMode == .verifyOnly)
         #expect(decoded.volumeUUID == nil)
     }
+
+    @Test func xxhash64StateSerializationRoundTripsAtArbitraryOffsets() {
+        var payload = Data(count: 256 * 1024 + 19)
+        payload.withUnsafeMutableBytes { ptr in
+            var rng: UInt64 = 0xDEAD_BEEF_1234_5678
+            let bytes = ptr.bindMemory(to: UInt8.self)
+            for i in 0..<bytes.count {
+                rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                bytes[i] = UInt8(truncatingIfNeeded: rng >> 56)
+            }
+        }
+        let expected = XXHash64.hash(payload)
+
+        for split in [0, 1, 17, 31, 32, 33, 65_536, 131_072 + 13, payload.count] {
+            var first = XXHash64()
+            first.update(payload.prefix(split))
+            let blob = first.serializeState()
+            #expect(blob.count == 92)
+            var restored = try! #require(XXHash64(serializedState: blob))
+            restored.update(payload.dropFirst(split))
+            #expect(restored.digest() == expected)
+        }
+    }
+
+    @Test func twoModeResumeSupportsZeroRereadCleanPauseAndStrideCrashRecovery() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primaryURL = tmp.appendingPathComponent("Primary/ShootResume", isDirectory: true)
+        let backupURL = tmp.appendingPathComponent("Backup/ShootResume", isDirectory: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        try fm.createDirectory(at: primaryURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupURL, withIntermediateDirectories: true)
+
+        // Build a 9 MB deterministic clip with 2 MB stride checkpoints.
+        let totalSize = 9 * 1024 * 1024
+        var bytes = Data(count: totalSize)
+        bytes.withUnsafeMutableBytes { ptr in
+            let words = ptr.bindMemory(to: UInt64.self)
+            var rng: UInt64 = 0x1122_3344_5566_7788
+            for i in 0..<words.count {
+                rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                words[i] = rng
+            }
+        }
+        let clipSrc = primaryURL.appendingPathComponent("Capture/CLIP_TWO_MODE.MOV")
+        try bytes.write(to: clipSrc)
+        let expectedHash = try XXHash64.hashFile(clipSrc, noCache: false)
+
+        let session = SessionRef(url: primaryURL)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backupURL, volumeName: "DriveR", syncMode: .sync)
+        let policy = BackupSyncPolicy(settleWindow: 0, resumableThresholdBytes: 2 << 20, strideBytes: 2 << 20)
+
+        // --- Part 1: Clean pause -> zero-reread resume ---
+        final class StopAt4MB: @unchecked Sendable {
+            let lock = NSLock()
+            var seen: UInt64 = 0
+        }
+        let tracker = StopAt4MB()
+        let p1 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        let r1 = BackupSyncer.execute(
+            plan: p1, store: store, audit: nil,
+            shouldStop: { tracker.lock.lock(); defer { tracker.lock.unlock() }; return tracker.seen >= (4 << 20) },
+            progress: { p in tracker.lock.lock(); tracker.seen = p.bytesDone; tracker.lock.unlock() }
+        )
+        #expect(r1.interrupted)
+        let savedClean = try #require(store.backupPartials(destinationID: dest.id)["Capture/CLIP_TWO_MODE.MOV"])
+        #expect(savedClean.cleanFlush == true)
+        #expect(savedClean.hashState != nil)
+        #expect(savedClean.tailXXH64 != nil)
+        #expect(store.backupStrides(destinationID: dest.id, relativePath: "Capture/CLIP_TWO_MODE.MOV").count == 2)
+
+        // Resume cleanly: should use zero-reread path.
+        let p2 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        let r2 = BackupSyncer.execute(plan: p2, store: store, audit: nil)
+        #expect(r2.succeeded)
+        #expect(r2.resumedZeroRereadCount == 1)
+        #expect(r2.bytesCopied == UInt64(totalSize - (4 << 20)))
+        let clipDst = backupURL.appendingPathComponent("Capture/CLIP_TWO_MODE.MOV")
+        #expect(try XXHash64.hashFile(clipDst, noCache: false) == expectedHash)
+
+        // --- Part 2: Unclean crash with mid-file bitflip inside stride 1 ---
+        try fm.removeItem(at: clipDst)
+        tracker.lock.lock(); tracker.seen = 0; tracker.lock.unlock()
+        let p3 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        let r3 = BackupSyncer.execute(
+            plan: p3, store: store, audit: nil,
+            shouldStop: { tracker.lock.lock(); defer { tracker.lock.unlock() }; return tracker.seen >= (4 << 20) },
+            progress: { p in tracker.lock.lock(); tracker.seen = p.bytesDone; tracker.lock.unlock() }
+        )
+        #expect(r3.interrupted)
+
+        // Simulate power loss: mark partial as unclean (cleanFlush = false) AND corrupt 1 byte inside stride 1
+        // (at 2.5 MB — leaving stride 0 intact and the final 64 KiB tail intact!).
+        let partURL = BackupPlanner.partialURL(for: clipDst)
+        let fh = try FileHandle(forUpdating: partURL)
+        try fh.seek(toOffset: UInt64(2_500_000))
+        let origByte = try fh.read(upToCount: 1)!.first!
+        try fh.seek(toOffset: UInt64(2_500_000))
+        try fh.write(contentsOf: Data([origByte ^ 0xFF]))
+        try fh.close()
+
+        var unclean = try #require(store.backupPartials(destinationID: dest.id)["Capture/CLIP_TWO_MODE.MOV"])
+        unclean.cleanFlush = false
+        unclean.hashState = nil
+        store.recordBackupPartial(destinationID: dest.id, unclean)
+
+        // Stride recovery must catch the bitflip in stride 1, keep stride 0 (2 MB), and re-copy the remaining 7 MB!
+        let p4 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        let r4 = BackupSyncer.execute(plan: p4, store: store, audit: nil)
+        #expect(r4.succeeded)
+        #expect(r4.strideRecoveredCount == 1)
+        #expect(r4.bytesCopied == UInt64(totalSize - (2 << 20)))
+        #expect(try XXHash64.hashFile(clipDst, noCache: false) == expectedHash)
+
+        // --- Part 3: Unclean crash at exact stride boundary == file size (pre-rename) ---
+        let exactSize = 4 << 20
+        var exactBuf = Data(count: exactSize)
+        exactBuf.withUnsafeMutableBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for i in 0..<exactSize { p[i] = UInt8((i &* 131 &+ 7) & 0xFF) }
+        }
+        let exactSrc = primaryURL.appendingPathComponent("Capture/EXACT_STRIDE.MOV")
+        try exactBuf.write(to: exactSrc)
+        let exactExpected = XXHash64.hash(exactBuf)
+        let exactDst = backupURL.appendingPathComponent("Capture/EXACT_STRIDE.MOV")
+        let exactPart = BackupPlanner.partialURL(for: exactDst)
+        try exactBuf.write(to: exactPart)
+        store.recordBackupStride(destinationID: dest.id, BackupStrideRecord(
+            relativePath: "Capture/EXACT_STRIDE.MOV",
+            strideIndex: 0,
+            strideOffset: 0,
+            strideLength: 2 << 20,
+            xxh64: XXHash64.hash(exactBuf.prefix(2 << 20)).hex16
+        ))
+        store.recordBackupStride(destinationID: dest.id, BackupStrideRecord(
+            relativePath: "Capture/EXACT_STRIDE.MOV",
+            strideIndex: 1,
+            strideOffset: 2 << 20,
+            strideLength: 2 << 20,
+            xxh64: XXHash64.hash(exactBuf.suffix(2 << 20)).hex16
+        ))
+        let p5 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        #expect(p5.totalBytesToCopy == 0)
+        let r5 = BackupSyncer.execute(plan: p5, store: store, audit: nil)
+        #expect(r5.succeeded)
+        #expect(r5.strideRecoveredCount == 1)
+        #expect(r5.bytesCopied == 0)
+        #expect(try XXHash64.hashFile(exactDst, noCache: false) == exactExpected)
+    }
+
+    @Test func atomicMetadataDeferredLockingAndPostOrderDirectoryTimestamps() throws {
+        let tmp = try TempDir.make()
+        let fm = FileManager.default
+        let primaryURL = tmp.appendingPathComponent("Primary/ShootMeta", isDirectory: true)
+        let backupURL = tmp.appendingPathComponent("Backup/ShootMeta", isDirectory: true)
+        let lockedSrc = primaryURL.appendingPathComponent("Output/Sub/locked.txt")
+        let lockedDst = backupURL.appendingPathComponent("Output/Sub/locked.txt")
+        defer {
+            // Clear immutable flags before removing temp directory.
+            _ = chflags(lockedSrc.path, 0)
+            _ = chflags(lockedDst.path, 0)
+            try? fm.removeItem(at: tmp)
+        }
+
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let srcSub = primaryURL.appendingPathComponent("Output/Sub", isDirectory: true)
+        try fm.createDirectory(at: srcSub, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupURL, withIntermediateDirectories: true)
+
+        let roSrc = srcSub.appendingPathComponent("readonly.txt")
+        try Data("read-only-bytes".utf8).write(to: roSrc)
+        try Data("locked-bytes".utf8).write(to: lockedSrc)
+
+        // Add custom xattr on readonly.txt, make it 0o444, and lock locked.txt with UF_IMMUTABLE.
+        let tagVal = Array("hero-tag".utf8)
+        #expect(setxattr(roSrc.path, "com.parity.test.tag", tagVal, tagVal.count, 0, 0) == 0)
+        #expect(chmod(roSrc.path, 0o444) == 0)
+        #expect(chflags(lockedSrc.path, UInt32(UF_IMMUTABLE)) == 0)
+
+        // Set a distinct historical mtime on Output/Sub (2 days ago).
+        let historical = Date().addingTimeInterval(-2 * 86_400)
+        try fm.setAttributes([.modificationDate: historical], ofItemAtPath: srcSub.path)
+
+        let session = SessionRef(url: primaryURL)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backupURL, volumeName: "DriveM", syncMode: .sync)
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        let plan = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        let res = BackupSyncer.execute(plan: plan, store: store, audit: nil)
+        #expect(res.succeeded)
+        #expect(res.copiedCount == 2)
+
+        // Verify xattr and 0o444 mode preserved on readonly.txt.
+        let roDst = backupURL.appendingPathComponent("Output/Sub/readonly.txt")
+        var readTag = [UInt8](repeating: 0, count: tagVal.count)
+        #expect(getxattr(roDst.path, "com.parity.test.tag", &readTag, readTag.count, 0, 0) == tagVal.count)
+        #expect(readTag == tagVal)
+        var roSt = stat()
+        #expect(lstat(roDst.path, &roSt) == 0)
+        #expect((roSt.st_mode & 0o777) == 0o444)
+
+        // Verify UF_IMMUTABLE applied strictly AFTER commit on locked.txt.
+        var lockedSt = stat()
+        #expect(lstat(lockedDst.path, &lockedSt) == 0)
+        #expect((lockedSt.st_flags & UInt32(UF_IMMUTABLE)) != 0)
+
+        // Verify post-order directory mtime restoration preserved Output/Sub's 2-days-ago date.
+        let dstSub = backupURL.appendingPathComponent("Output/Sub", isDirectory: true)
+        let dstSubMtime = try #require(fm.attributesOfItem(atPath: dstSub.path)[.modificationDate] as? Date)
+        #expect(abs(dstSubMtime.timeIntervalSince(historical)) < 2.0)
+    }
+
+    @Test func preflightCatchesFAT32CeilingExFATIllegalNamesAndExecutionGateWakesCleanly() throws {
+        // 1. VolumeProfile validation for FAT32 4 GiB limit and ExFAT/SMB illegal names.
+        let fat32 = BackupVolumeProfile(filesystemType: "msdos", supportsExtendedAttributes: false, isCaseSensitive: false, supportsLargeFiles: false)
+        #expect(fat32.validateEntry(relativePath: "Capture/BIG.MOV", size: (4 << 30) + 1) != nil)
+        #expect(fat32.validateEntry(relativePath: "Capture/OK.CR3", size: 40 << 20) == nil)
+        #expect(fat32.validateEntry(relativePath: "Output/CON.txt", size: 10) != nil)
+        #expect(fat32.validateEntry(relativePath: "Output/bad.txt ", size: 10) != nil)
+        #expect(fat32.validateEntry(relativePath: "Output/trailing.", size: 10) != nil)
+
+        // 2. Planner surfaces `.incompatiblePaths` upfront when targeting an ExFAT volume with illegal filenames.
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let primaryURL = tmp.appendingPathComponent("Primary/ShootExFAT", isDirectory: true)
+        let backupURL = tmp.appendingPathComponent("Backup/ShootExFAT", isDirectory: true)
+        try fm.createDirectory(at: primaryURL.appendingPathComponent("Output"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupURL, withIntermediateDirectories: true)
+        try Data("hi".utf8).write(to: primaryURL.appendingPathComponent("Output/note?.txt"))
+
+        let session = SessionRef(url: primaryURL)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backupURL, volumeName: "ExFATDrive", syncMode: .sync)
+        let exfat = BackupVolumeProfile(filesystemType: "exfat", supportsExtendedAttributes: false, isCaseSensitive: false, supportsLargeFiles: true)
+        let plan = BackupPlanner.plan(
+            primarySession: session, destination: dest, store: nil,
+            policy: BackupSyncPolicy(settleWindow: 0),
+            destinationProfileOverride: exfat
+        )
+        if case .incompatiblePaths(let list) = plan.preflightIssue {
+            #expect(list.count == 1)
+        } else {
+            Issue.record("Expected incompatiblePaths preflight issue, got \(String(describing: plan.preflightIssue))")
+        }
+
+        // 3. ExecutionGate: zero-polling pause with idle descriptor release + instant cancel wakeup.
+        let gate = ExecutionGate()
+        gate.pause()
+        final class FlagBox: @unchecked Sendable {
+            let lock = NSLock()
+            var released = false
+            var resumed = false
+        }
+        let box = FlagBox()
+        let releaseSem = DispatchSemaphore(value: 0)
+        let doneSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let ok = gate.waitIfPaused(idleReleaseDelay: 0.05) {
+                box.lock.lock(); box.released = true; box.lock.unlock()
+                releaseSem.signal()
+            }
+            box.lock.lock(); box.resumed = ok; box.lock.unlock()
+            doneSem.signal()
+        }
+        #expect(releaseSem.wait(timeout: .now() + 2) == .success)
+        gate.resume()
+        #expect(doneSem.wait(timeout: .now() + 2) == .success)
+        #expect(box.released == true)
+        #expect(box.resumed == true)
+
+        let cancelStart = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.cancel() }
+        let sleptFull = gate.sleepInterruptible(5.0)
+        #expect(sleptFull == false)
+        #expect(Date().timeIntervalSince(cancelStart) < 1.0)
+    }
 }
