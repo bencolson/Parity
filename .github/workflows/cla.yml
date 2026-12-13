@@ -1,0 +1,30 @@
+name: CLA
+
+# Checks that the pull request author has ticked the CLA box in the description. It reads only the
+# pull request's metadata and never checks out or runs its code.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check agreement
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          OWNER: ${{ github.repository_owner }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$AUTHOR" = "$OWNER" ] || [[ "$AUTHOR" == *"[bot]" ]]; then
+            echo "No CLA needed for $AUTHOR."
+            exit 0
+          fi
+          if printf '%s' "$BODY" | grep -qiE '^\s*[-*] \[x\] I have read and agree to the \[Contributor License Agreement\]'; then
+            echo "$AUTHOR agreed to the CLA."
+          else
+            echo "::error::Please tick the Contributor License Agreement box in the pull request description (see CLA.md)."
+            exit 1
+          fi

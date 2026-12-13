@@ -19,6 +19,16 @@ public struct TimelineSegment: Sendable, Hashable {
     public var end: Date
     public var coverage: Coverage
     public var frames: Int
+    /// Session copies of this segment's frames (the one counted for each frame).
+    public var files: [URL] = []
+
+    /// The session folder holding most of this segment's frames, and the frames in it: what to show
+    /// in Finder.
+    public var revealTarget: (folder: URL, files: [URL])? {
+        let byFolder = Dictionary(grouping: files) { $0.deletingLastPathComponent() }
+        guard let best = byFolder.max(by: { ($0.value.count, $1.key.path) < ($1.value.count, $0.key.path) }) else { return nil }
+        return (best.key, best.value)
+    }
 }
 
 public struct BodyLane: Sendable, Identifiable, Hashable {
@@ -68,7 +78,7 @@ public enum TimelineBuilder {
     /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
     public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
                              waived: Set<String> = [], proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
-        struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String }
+        struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String; var url: URL }
         let cal = Calendar.current
         var grouped: [Date: [String: [Frame]]] = [:]
         var labels: [String: String] = [:]
@@ -88,7 +98,7 @@ public enum TimelineBuilder {
             } else {
                 cov = .proxy
             }
-            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description), key: k.description))
+            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description), key: k.description, url: f.url))
             labels[m.bodyID] = m.bodyLabel
         }
 
@@ -102,10 +112,10 @@ public enum TimelineBuilder {
                 var segs: [TimelineSegment] = []
                 for fr in frames {
                     if var last = segs.last, last.coverage == fr.coverage, fr.time.timeIntervalSince(last.end) < breakGap {
-                        last.end = fr.time; last.frames += 1
+                        last.end = fr.time; last.frames += 1; last.files.append(fr.url)
                         segs[segs.count - 1] = last
                     } else {
-                        segs.append(TimelineSegment(start: fr.time, end: fr.time, coverage: fr.coverage, frames: 1))
+                        segs.append(TimelineSegment(start: fr.time, end: fr.time, coverage: fr.coverage, frames: 1, files: [fr.url]))
                     }
                 }
                 dayStart = min(dayStart, frames.first!.time)

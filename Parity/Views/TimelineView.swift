@@ -43,7 +43,7 @@ struct DayTimelineView: View {
                     }
                     LaneBar(lane: lane, start: day.start, end: day.end)
                         .frame(height: 8)
-                        .help(laneHelp(lane))
+                        .help(laneHelp(lane) + "\nClick a segment to show its frames in Finder.")
                 }
             }
 
@@ -82,18 +82,64 @@ struct LaneBar: View {
     let end: Date
 
     var body: some View {
+        GeometryReader { geo in
+            canvas
+                .contentShape(Rectangle())
+                .onTapGesture(coordinateSpace: .local) { point in
+                    if let seg = segment(atX: point.x, width: geo.size.width), let target = seg.revealTarget {
+                        reveal(target.files)
+                    }
+                }
+                .linkPointer()
+        }
+    }
+
+    private var span: TimeInterval { max(end.timeIntervalSince(start), 60) }
+
+    private func xRange(_ seg: TimelineSegment, width: CGFloat) -> ClosedRange<CGFloat> {
+        let x0 = CGFloat(seg.start.timeIntervalSince(start) / span) * width
+        let x1 = CGFloat(seg.end.timeIntervalSince(start) / span) * width
+        let w = max(x1 - x0, 3)
+        let lo = min(x0, width - w)
+        return lo...(lo + w)
+    }
+
+    /// The segment under the click, preferring the most urgent one (as drawn on top), else the nearest
+    /// within a few points so thin segments stay clickable.
+    private func segment(atX x: CGFloat, width: CGFloat) -> TimelineSegment? {
+        let ordered = lane.segments.sorted { $0.coverage > $1.coverage }
+        if let hit = ordered.first(where: { xRange($0, width: width).contains(x) }) { return hit }
+        let nearest = lane.segments.min { distance(x, xRange($0, width: width)) < distance(x, xRange($1, width: width)) }
+        return nearest.flatMap { distance(x, xRange($0, width: width)) <= 4 ? $0 : nil }
+    }
+
+    private func distance(_ x: CGFloat, _ r: ClosedRange<CGFloat>) -> CGFloat {
+        r.contains(x) ? 0 : min(abs(x - r.lowerBound), abs(x - r.upperBound))
+    }
+
+    private var canvas: some View {
         Canvas { ctx, size in
             let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: size.height / 2)
             ctx.fill(track, with: .color(.secondary.opacity(0.12)))
 
-            let span = max(end.timeIntervalSince(start), 60)
             // Draw incomplete segments last so they stay visible.
             for seg in lane.segments.sorted(by: { $0.coverage < $1.coverage }) {
-                let x0 = CGFloat(seg.start.timeIntervalSince(start) / span) * size.width
-                let x1 = CGFloat(seg.end.timeIntervalSince(start) / span) * size.width
-                let w = max(x1 - x0, 3)
-                let rect = CGRect(x: min(x0, size.width - w), y: 0, width: w, height: size.height)
+                let r = xRange(seg, width: size.width)
+                let rect = CGRect(x: r.lowerBound, y: 0, width: r.upperBound - r.lowerBound, height: size.height)
                 ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(seg.coverage.color))
+            }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func linkPointer() -> some View {
+        if #available(macOS 15, *) {
+            pointerStyle(.link)
+        } else {
+            onContinuousHover { phase in
+                if case .active = phase { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
             }
         }
     }

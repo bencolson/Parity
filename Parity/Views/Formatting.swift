@@ -10,6 +10,13 @@ enum Fmt {
         return f
     }()
 
+    static let seconds: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .medium
+        return f
+    }()
+
     static let day: DateFormatter = {
         let f = DateFormatter()
         f.setLocalizedDateFormatFromTemplate("EEE d MMM")

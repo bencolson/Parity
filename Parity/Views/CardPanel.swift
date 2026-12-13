@@ -8,6 +8,7 @@ struct CardPanel: View {
     @State private var confirmOther = false
     @State private var showAnomalies = false
     @State private var showOtherMedia = false
+    @State private var diagnosedRow: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -153,6 +154,8 @@ struct CardPanel: View {
         let count: Int
         let tint: Color
         let emphasized: Bool
+        /// Frames behind the count; when present, clicking the count explains them.
+        var items: [CardItem] = []
     }
 
     private func summaryRows(_ r: CardReport) -> [CountRow] {
@@ -160,16 +163,35 @@ struct CardPanel: View {
         let unackedMedia = model.settings.flagNonCR3Media
             ? r.otherMedia.filter { !model.isMediaAcknowledged($0, on: card) }.count
             : 0
+        // Frames already dealt with (skipped in Missing review, anomalies marked reviewed) don't block
+        // formatting, so don't show them as warnings.
+        let missing = r.items(.missing)
+        let skipped = missing.filter { model.isResolved($0, .skipped, cardID: card.id) }
+        let skippedMissing = skipped.count
+        let skippedIDs = Set(skipped.map(\.id))
+        let unackedAnomalies = r.items.filter {
+            ($0.verdict == .anomaly || $0.verdict == .unreadable) && !model.isResolved($0, .acknowledged, cardID: card.id)
+        }.count
         let all: [CountRow] = [
             CountRow(id: "repair", title: "Incomplete", count: r.count(.repair), tint: .red, emphasized: true),
-            CountRow(id: "missing", title: "Missing", count: r.count(.missing), tint: .orange, emphasized: true),
-            CountRow(id: "anomaly", title: anomalyCount == 1 ? "Anomaly" : "Anomalies", count: anomalyCount, tint: .orange, emphasized: true),
+            CountRow(id: "missing", title: "Missing", count: missing.count - skippedMissing, tint: .orange, emphasized: true,
+                     items: missing.filter { !skippedIDs.contains($0.id) }),
+            CountRow(id: "anomaly", title: anomalyCount == 1 ? "Anomaly" : "Anomalies", count: anomalyCount,
+                     tint: unackedAnomalies > 0 ? .orange : .secondary, emphasized: unackedAnomalies > 0),
             CountRow(id: "media", title: "Other Media", count: model.settings.flagNonCR3Media ? r.otherMedia.count : 0, tint: unackedMedia > 0 ? .orange : .secondary, emphasized: unackedMedia > 0),
             CountRow(id: "intact", title: "In Session", count: r.count(.intact), tint: .primary, emphasized: false),
             CountRow(id: "trashed", title: "In Trash", count: r.count(.trashed), tint: .secondary, emphasized: false),
+            CountRow(id: "skipped", title: "Skipped (Not in Session)", count: skippedMissing, tint: .secondary, emphasized: false, items: skipped),
             CountRow(id: "ignored", title: "Other Shoots", count: r.count(.ignored), tint: .secondary, emphasized: false),
         ]
         return all.filter { $0.count > 0 }
+    }
+
+    private func countText(_ row: CountRow) -> some View {
+        Text(row.count.formatted())
+            .font(.callout.weight(row.emphasized ? .semibold : .regular))
+            .foregroundStyle(row.tint)
+            .monospacedDigit()
     }
 
     private func mediaExtensionSummary(_ media: [CardMediaFile]) -> String {
@@ -194,10 +216,30 @@ struct CardPanel: View {
                                 .font(.callout)
                                 .foregroundStyle(row.emphasized ? .primary : .secondary)
                             Spacer()
-                            Text(row.count.formatted())
-                                .font(.callout.weight(row.emphasized ? .semibold : .regular))
-                                .foregroundStyle(row.tint)
-                                .monospacedDigit()
+                            if row.items.isEmpty {
+                                countText(row)
+                            } else {
+                                Button {
+                                    diagnosedRow = row.id
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        countText(row)
+                                        Image(systemName: "info.circle")
+                                            .font(.caption)
+                                            .foregroundStyle(row.tint)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Show details")
+                                .popover(isPresented: Binding(
+                                    get: { diagnosedRow == row.id },
+                                    set: { if !$0 { diagnosedRow = nil } }
+                                ), arrowEdge: .trailing) {
+                                    FrameDiagnosisList(title: "\(row.title): \(Fmt.plural(row.count, "Frame"))", items: row.items)
+                                        .environment(model)
+                                }
+                            }
                         }
                     }
                 }
