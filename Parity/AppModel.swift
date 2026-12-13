@@ -94,6 +94,16 @@ final class AppModel {
     var backupSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
     var isVerifyingBackups = false
+    var isSyncingBackups = false
+    var isAutoSyncing = false
+    var backupSyncProgress: BackupSyncProgress?
+    var backupSyncResults: [String: BackupSyncResult] = [:]
+    var pendingBackupPlans: [String: BackupSyncPlan] = [:]
+    var backupSyncNotice: String?
+    var backupSyncNoticeAt: Date?
+    var backupSyncNoticeIsWarning = false
+    var backupSyncPaused = false
+    var backupPermissionDenied = false
     /// Outcome of the last checksum run ("All 1,823 checksums match").
     var backupVerifyResult: String?
     var backupVerifyResultAt: Date?
@@ -102,10 +112,12 @@ final class AppModel {
     var backupVerifyProgress: (done: Int, total: Int)?
     /// The running checksum pass was started automatically while shooting was idle.
     var isAutoVerifying = false
-    /// When a session frame last arrived or changed (shooting activity).
+    /// When a session frame or file last arrived or changed (shooting / export activity).
     private var lastFrameActivity = Date()
     private var autoVerifyStop: StopFlag?
+    private var activeSyncStop: StopFlag?
     private var lastAutoVerify: (at: Date, pending: Int)?
+    private var lastAutoSync: Date?
     var wrapNotesCopied = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
@@ -189,10 +201,12 @@ final class AppModel {
     /// Every 20 s: follow Capture One's open session, and fall back to a full scan when FSEvents can't
     /// be relied on. On local disks file changes arrive through `enqueue` instead.
     private func backgroundTick() {
-        startAutoVerifyIfIdle()
-        // An automatic checksum pass yields to scanning: a rescan is how polled (network) sessions
+        startAutoBackupWorkIfIdle()
+        // An automatic backup/checksum pass yields to scanning: a rescan is how polled (network) sessions
         // notice new frames, which is what pauses it.
-        guard !isScanningProject, !cards.contains(where: \.isBusy), !isVerifyingBackups || isAutoVerifying else { return }
+        guard !isScanningProject, !cards.contains(where: \.isBusy),
+              (!isVerifyingBackups || isAutoVerifying),
+              (!isSyncingBackups || isAutoSyncing) else { return }
         Task {
             let roots = await currentRoots().map(\.standardizedFileURL.path)
             let safetyDue = lastFullScan.map { Date().timeIntervalSince($0) >= Self.safetyScanInterval } ?? true
@@ -205,6 +219,16 @@ final class AppModel {
 
     private func enqueue(_ batch: [FileChange]) {
         guard !batch.isEmpty else { return }
+        let hasSessionActivity = batch.contains { change in
+            let parts = change.path.split(separator: "/").map(String.init)
+            if let last = parts.last, BackupExclusions.shouldSkipFile(name: last) { return false }
+            if BackupExclusions.shouldSkipDirectory(relativeComponents: parts) { return false }
+            return !parts.contains("Cache")
+        }
+        if hasSessionActivity {
+            lastFrameActivity = Date()
+            if isAutoSyncing { activeSyncStop?.stop() }
+        }
         pendingChanges += batch
         if activeRescanTask == nil { Task { await runUpdates() } }
     }
@@ -255,7 +279,7 @@ final class AppModel {
 
     var statusIcon: StatusIcon {
         if !settledStubs.isEmpty { return .alert }
-        if cards.contains(where: \.isBusy) || isVerifyingBackups { return .busy }
+        if cards.contains(where: \.isBusy) || isVerifyingBackups || isSyncingBackups { return .busy }
         if settings.detectDroppedFrames && !gaps.isEmpty { return .warning }
         if sessions.isEmpty { return .idle }
         return .active
@@ -484,9 +508,28 @@ final class AppModel {
         return Date().timeIntervalSince(last) >= Self.backupRefreshInterval
     }
 
-    // MARK: Automatic backup checksums
+    // MARK: Automatic backup sync & checksums
 
-    /// New or changed CR3s in the session mean shooting is under way: pause any automatic checksum pass
+    var backupSyncPolicy: BackupSyncPolicy {
+        BackupSyncPolicy(
+            archiveRemovedFiles: settings.archiveRemovedBackupFiles,
+            archiveReplacedFiles: settings.archiveReplacedBackupFiles
+        )
+    }
+
+    /// Configured active destinations opted into Sync mode.
+    var activeSyncDestinations: [BackupDestination] {
+        activeBackupDestinations.filter { $0.syncMode == .sync }
+    }
+
+    /// Destinations currently held by the bulk-removal safety guard awaiting user confirmation.
+    var bulkRemovalHeldPlans: [BackupSyncPlan] {
+        pendingBackupPlans.values
+            .filter(\.requiresBulkRemovalConfirmation)
+            .sorted { $0.destination.volumeName < $1.destination.volumeName }
+    }
+
+    /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
     /// so it doesn't compete with transfers for disk bandwidth.
     private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
         guard let old else { return }
@@ -495,10 +538,32 @@ final class AppModel {
         guard changed else { return }
         lastFrameActivity = Date()
         if isAutoVerifying { autoVerifyStop?.stop() }
+        if isAutoSyncing { activeSyncStop?.stop() }
+    }
+
+    private func startAutoBackupWorkIfIdle() {
+        guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
+              !cards.contains(where: \.isBusy),
+              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+
+        // 1. Continue backups on opted-in Sync destinations first.
+        let syncDests = activeSyncDestinations
+        let connectedIDs = Set(backupStatuses.filter(\.isConnected).map(\.destination.id))
+        let readySyncDests = syncDests.filter { connectedIDs.contains($0.id) || pendingBackupPlans[$0.id] == nil }
+        if settings.autoSyncBackups, !readySyncDests.isEmpty {
+            let syncDue = lastAutoSync.map { Date().timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
+            if syncDue {
+                Task { await runBackupSync(auto: true, allowBulkRemovalFor: []) }
+                return
+            }
+        }
+
+        // 2. Verify any remaining unhashed frames across connected destinations.
+        startAutoVerifyIfIdle()
     }
 
     private func startAutoVerifyIfIdle() {
-        guard settings.hashVerifyBackups, !isVerifyingBackups, !isScanningProject,
+        guard settings.hashVerifyBackups, !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
               Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
         let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
@@ -514,6 +579,249 @@ final class AppModel {
             autoVerifyStop = nil
             let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
             lastAutoVerify = backupStatuses.contains(where: \.hashInterrupted) ? nil : (Date(), left)
+        }
+    }
+
+    func invalidateBackupPreviews() {
+        pendingBackupPlans = [:]
+    }
+
+    func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
+        guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+        settings.backupDestinations[idx].syncMode = mode
+        pendingBackupPlans[dest.id] = nil
+        backupSyncResults[dest.id] = nil
+        if mode == .sync {
+            Task { await previewBackupSync() }
+        }
+    }
+
+    func hasBackupArchive(for dest: BackupDestination) -> Bool {
+        let url = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func revealBackupArchive(for dest: BackupDestination) {
+        let url = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+        let target = FileManager.default.fileExists(atPath: url.path) ? url : dest.backupURL
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
+    func dismissBulkRemovalHold(for destID: String) {
+        pendingBackupPlans[destID] = nil
+    }
+
+    func pauseBackupSync() {
+        activeSyncStop?.stop()
+    }
+
+    /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
+    func previewBackupSync() async {
+        guard let project, !activeSyncDestinations.isEmpty else {
+            pendingBackupPlans = [:]
+            return
+        }
+        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let dests = activeSyncDestinations
+        let policy = backupSyncPolicy
+        let store = self.store
+        let openC1 = c1Session?.url
+
+        let plans = await Task.detached(priority: .userInitiated) { () -> [BackupSyncPlan] in
+            dests.compactMap { dest in
+                guard let session = sessionsByID[dest.primarySessionID] else { return nil }
+                return BackupPlanner.plan(
+                    primarySession: session,
+                    destination: dest,
+                    store: store,
+                    policy: policy,
+                    openCaptureOneSessionURL: openC1
+                )
+            }
+        }.value
+
+        var map: [String: BackupSyncPlan] = [:]
+        var permDenied = false
+        for p in plans {
+            map[p.destination.id] = p
+            if case .permissionDenied = p.preflightIssue { permDenied = true }
+        }
+        pendingBackupPlans = map
+        backupPermissionDenied = permDenied
+    }
+
+    func syncBackupsNow(allowBulkRemovalFor: Set<String> = []) {
+        Task { await runBackupSync(auto: false, allowBulkRemovalFor: allowBulkRemovalFor) }
+    }
+
+    private func runBackupSync(auto: Bool, allowBulkRemovalFor: Set<String>) async {
+        guard let project, !isSyncingBackups, !isVerifyingBackups else { return }
+        let dests = activeSyncDestinations
+        guard !dests.isEmpty else { return }
+
+        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let policy = backupSyncPolicy
+        let store = self.store
+        let audit = AuditLog(directory: Self.supportDirectory)
+        let openC1 = c1Session?.url
+        let simultaneous = settings.syncBackupsSimultaneously
+
+        let stop = StopFlag()
+        activeSyncStop = stop
+        isSyncingBackups = true
+        isAutoSyncing = auto
+        backupSyncPaused = false
+
+        // Prevent macOS idle sleep while an active backup transfer is running (display may still sleep).
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+            reason: "Parity backup sync"
+        )
+        defer {
+            ProcessInfo.processInfo.endActivity(activity)
+            isSyncingBackups = false
+            isAutoSyncing = false
+            backupSyncProgress = nil
+            activeSyncStop = nil
+        }
+
+        let shouldStop: @Sendable () -> Bool = { stop.isStopped }
+        let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
+            Task { @MainActor in self.backupSyncProgress = p }
+        }
+
+        let (plans, results) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+            () -> ([BackupSyncPlan], [BackupSyncResult]) in
+            // Plan all destinations first.
+            let planned: [BackupSyncPlan] = dests.compactMap { dest in
+                guard let session = sessionsByID[dest.primarySessionID] else { return nil }
+                return BackupPlanner.plan(
+                    primarySession: session,
+                    destination: dest,
+                    store: store,
+                    policy: policy,
+                    openCaptureOneSessionURL: openC1
+                )
+            }
+
+            let runnable = planned.filter { p in
+                if p.preflightIssue != nil { return false }
+                if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) { return false }
+                return p.hasWork
+            }
+
+            var out: [BackupSyncResult] = []
+            for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
+                var r = BackupSyncResult(destination: p.destination)
+                r.preflightIssue = p.preflightIssue
+                r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id)
+                out.append(r)
+            }
+
+            if simultaneous && runnable.count > 1 {
+                final class Box: @unchecked Sendable {
+                    let lock = NSLock()
+                    var results: [BackupSyncResult] = []
+                }
+                let box = Box()
+                DispatchQueue.concurrentPerform(iterations: runnable.count) { i in
+                    let p = runnable[i]
+                    let r = BackupSyncer.execute(
+                        plan: p,
+                        store: store,
+                        audit: audit,
+                        allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
+                        shouldStop: shouldStop,
+                        progress: onProgress
+                    )
+                    box.lock.lock(); box.results.append(r); box.lock.unlock()
+                }
+                out.append(contentsOf: box.results)
+            } else {
+                for p in runnable {
+                    if shouldStop() { break }
+                    let r = BackupSyncer.execute(
+                        plan: p,
+                        store: store,
+                        audit: audit,
+                        allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
+                        shouldStop: shouldStop,
+                        progress: onProgress
+                    )
+                    out.append(r)
+                }
+            }
+            return (planned, out)
+        }.value
+
+        var newPlans: [String: BackupSyncPlan] = [:]
+        var permDenied = false
+        for p in plans {
+            if case .permissionDenied = p.preflightIssue { permDenied = true }
+            // Retain plans that are held for bulk-removal confirmation or hit a preflight error.
+            if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
+                newPlans[p.destination.id] = p
+            } else if p.preflightIssue != nil {
+                newPlans[p.destination.id] = p
+            }
+        }
+        pendingBackupPlans = newPlans
+        backupPermissionDenied = permDenied
+
+        for r in results {
+            backupSyncResults[r.destination.id] = r
+        }
+
+        let interrupted = results.contains(where: \.interrupted)
+        if !interrupted {
+            lastAutoSync = Date()
+        }
+
+        let copied = results.reduce(0) { $0 + $1.copiedCount }
+        let moved = results.reduce(0) { $0 + $1.movedCount }
+        let archived = results.reduce(0) { $0 + $1.archivedCount }
+        let deleted = results.reduce(0) { $0 + $1.deletedCount }
+        let errors = results.flatMap(\.errors)
+        let disconnected = results.contains(where: \.disconnected)
+        let bulkHeld = results.contains(where: \.bulkRemovalBlocked)
+        let hadChanges = (copied + moved + archived + deleted) > 0
+
+        backupSyncPaused = interrupted
+        if interrupted {
+            backupSyncNotice = auto ? "Backup paused while shooting" : "Backup paused — large files will resume next run"
+            backupSyncNoticeIsWarning = false
+            backupSyncNoticeAt = Date()
+        } else if disconnected {
+            backupSyncNotice = "Backup stopped because a drive was disconnected"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if bulkHeld {
+            backupSyncNotice = "Backup paused for confirmation before archiving removed files"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if !errors.isEmpty {
+            backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if hadChanges {
+            var parts: [String] = []
+            if copied > 0 { parts.append("\(copied.formatted()) copied") }
+            if moved > 0 { parts.append("\(moved.formatted()) moved") }
+            if archived > 0 { parts.append("\(archived.formatted()) archived") }
+            if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
+            backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
+            backupSyncNoticeIsWarning = false
+            backupSyncNoticeAt = Date()
+        } else if !auto {
+            let issueMsg = results.compactMap(\.preflightIssue?.message).first
+            backupSyncNotice = issueMsg ?? "Backups are up to date"
+            backupSyncNoticeIsWarning = issueMsg != nil
+            backupSyncNoticeAt = Date()
+        }
+
+        await refreshBackups(verifyHash: false)
+        if auto && !interrupted && !disconnected {
+            startAutoVerifyIfIdle()
         }
     }
 
@@ -539,16 +847,29 @@ final class AppModel {
         lastBackupRefresh = Date()
         lastBackupSessionIDs = Set(sessions.map(\.id))
         let configured = activeBackupDestinations
+        let allConfigured = settings.backupDestinations
         let configuredIDs = Set(configured.map(\.id))
         let dismissed = settings.dismissedBackupSuggestions
+        let suggestPatterns = settings.suggestPatternBackups
         let store = self.store
         let shouldStop: (@Sendable () -> Bool)? = stop.map { flag in { @Sendable in flag.isStopped } }
 
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
-            let discovered = BackupDiscovery.discover(for: sessions).filter { s in
+            var discoveredMap: [String: BackupSuggestion] = [:]
+            for s in BackupDiscovery.discover(for: sessions) {
                 let dest = BackupDestination(primarySessionID: s.primarySession.id, backupURL: s.backupSession.url, volumeName: s.volumeName)
-                return !configuredIDs.contains(dest.id) && !dismissed.contains(s.id)
+                if !configuredIDs.contains(dest.id) && !dismissed.contains(s.id) {
+                    discoveredMap[s.id] = s
+                }
             }
+            if suggestPatterns {
+                for s in BackupDiscovery.suggestFromPattern(for: sessions, existing: allConfigured) {
+                    if discoveredMap[s.id] == nil && !configuredIDs.contains(s.id) && !dismissed.contains(s.id) {
+                        discoveredMap[s.id] = s
+                    }
+                }
+            }
+            let discovered = discoveredMap.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
             var out: [BackupStatus] = []
             for dest in configured {
                 let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
@@ -602,17 +923,26 @@ final class AppModel {
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {
+        if suggestion.isNewFolderSuggestion {
+            try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+        }
         let dest = BackupDestination(
             primarySessionID: suggestion.primarySession.id,
             backupURL: suggestion.backupSession.url,
-            volumeName: suggestion.volumeName
+            volumeName: suggestion.volumeName,
+            volumeUUID: suggestion.volumeUUID,
+            syncMode: suggestion.isNewFolderSuggestion ? .sync : .verifyOnly
         )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         backupSuggestions.removeAll { $0.id == suggestion.id }
-        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
-        Task { await refreshBackups(verifyHash: false) }
+        Task {
+            await refreshBackups(verifyHash: false)
+            if suggestion.isNewFolderSuggestion {
+                await runBackupSync(auto: false, allowBulkRemovalFor: [])
+            }
+        }
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {
@@ -631,18 +961,27 @@ final class AppModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let target = SessionLocator.session(containing: url)?.url ?? url
         guard target.standardizedFileURL != session.url.standardizedFileURL else { return }
-        let volName = (try? target.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? target.lastPathComponent
-        let dest = BackupDestination(primarySessionID: session.id, backupURL: target, volumeName: volName)
+        let rv = try? target.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+        let volName = rv?.volumeName ?? target.lastPathComponent
+        let dest = BackupDestination(
+            primarySessionID: session.id,
+            backupURL: target,
+            volumeName: volName,
+            volumeUUID: rv?.volumeUUIDString,
+            syncMode: .verifyOnly
+        )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
-        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
+        // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         Task { await refreshBackups(verifyHash: false) }
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
         settings.backupDestinations.removeAll { $0.id == dest.id }
         backupStatuses.removeAll { $0.id == dest.id }
+        pendingBackupPlans[dest.id] = nil
+        backupSyncResults[dest.id] = nil
         store?.removeBackupHashes(destinationID: dest.id)
         Task { await refreshBackups(verifyHash: false) }
     }
@@ -696,7 +1035,11 @@ final class AppModel {
         if let ref = CardDiscovery.card(at: url) {
             addCard(ref)
         } else {
-            Task { await refreshBackups(verifyHash: false) }
+            Task {
+                await refreshBackups(verifyHash: false)
+                lastAutoSync = nil
+                startAutoBackupWorkIfIdle()
+            }
         }
     }
 

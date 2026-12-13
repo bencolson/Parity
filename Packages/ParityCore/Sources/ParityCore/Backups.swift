@@ -1,16 +1,45 @@
 import Foundation
 
+/// How Parity interacts with a configured backup destination.
+public enum BackupSyncMode: String, Codable, Sendable, Hashable {
+    /// Read-only integrity & checksum verification (default for newly added destinations).
+    case verifyOnly
+    /// Strict one-way sync from the primary session to the backup destination.
+    case sync
+}
+
 /// A user-configured external backup copy of a Capture One session.
 public struct BackupDestination: Codable, Sendable, Hashable, Identifiable {
     public var id: String { "\(primarySessionID)|\(backupURL.path)" }
     public var primarySessionID: String
     public var backupURL: URL
     public var volumeName: String
+    /// Volume UUID captured when the backup was configured, used to guard against swapped drives
+    /// that happen to share the same volume name.
+    public var volumeUUID: String?
+    /// Whether Parity only verifies this backup or actively continues syncing changes to it.
+    public var syncMode: BackupSyncMode
 
-    public init(primarySessionID: String, backupURL: URL, volumeName: String) {
+    public init(primarySessionID: String, backupURL: URL, volumeName: String,
+                volumeUUID: String? = nil, syncMode: BackupSyncMode = .verifyOnly) {
         self.primarySessionID = primarySessionID
         self.backupURL = backupURL.standardizedFileURL
         self.volumeName = volumeName
+        self.volumeUUID = volumeUUID
+        self.syncMode = syncMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case primarySessionID, backupURL, volumeName, volumeUUID, syncMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        primarySessionID = try c.decode(String.self, forKey: .primarySessionID)
+        backupURL = try c.decode(URL.self, forKey: .backupURL).standardizedFileURL
+        volumeName = try c.decode(String.self, forKey: .volumeName)
+        volumeUUID = try c.decodeIfPresent(String.self, forKey: .volumeUUID)
+        syncMode = try c.decodeIfPresent(BackupSyncMode.self, forKey: .syncMode) ?? .verifyOnly
     }
 }
 
@@ -23,13 +52,28 @@ extension Array where Element == BackupDestination {
     }
 }
 
-/// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive.
+/// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive,
+/// or a suggested destination path inferred from an existing backup pattern on that drive.
 public struct BackupSuggestion: Sendable, Hashable, Identifiable {
     public var id: String { "\(primarySession.id)|\(backupSession.id)" }
     public var primarySession: SessionRef
     public var backupSession: SessionRef
     public var volumeName: String
     public var volumeURL: URL
+    public var volumeUUID: String?
+    /// True when the backup folder doesn't exist yet and was inferred from another session's
+    /// backup under the same parent directory on this drive.
+    public var isNewFolderSuggestion: Bool
+
+    public init(primarySession: SessionRef, backupSession: SessionRef, volumeName: String,
+                volumeURL: URL, volumeUUID: String? = nil, isNewFolderSuggestion: Bool = false) {
+        self.primarySession = primarySession
+        self.backupSession = backupSession
+        self.volumeName = volumeName
+        self.volumeURL = volumeURL
+        self.volumeUUID = volumeUUID
+        self.isNewFolderSuggestion = isNewFolderSuggestion
+    }
 }
 
 /// Result of a CR3 integrity check between a primary session and a backup destination.
@@ -79,8 +123,10 @@ public enum BackupFrameState: Int, Sendable, Hashable, Comparable {
 
 public enum BackupDiscovery {
     static let skippedDirectories: Set<String> = [
-        "CaptureOne", "Output", "Cache", "DCIM", "Backups.backupdb",
+        "CaptureOne", "Output", "Cache", "DCIM", "Backups.backupdb", "_Parity",
         ".Trashes", ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100",
+        "#snapshot", "@Recently-Snapshot", ".snapshot", "~snapshot", ".zfs",
+        "@eaDir", "#recycle", "@Recycle", ".@__thumb",
         "System", "Library", "Applications", "node_modules", ".git",
     ]
 
@@ -114,7 +160,7 @@ public enum BackupDiscovery {
         let fm = FileManager.default
         var found: [String: BackupSuggestion] = [:]
 
-        func visit(_ dir: URL, volumeURL: URL, volumeName: String, depth: Int) {
+        func visit(_ dir: URL, volumeURL: URL, volumeName: String, volumeUUID: String?, depth: Int) {
             guard let items = try? fm.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: [.isDirectoryKey],
@@ -130,7 +176,9 @@ public enum BackupDiscovery {
                         primarySession: primary,
                         backupSession: candidate,
                         volumeName: volumeName,
-                        volumeURL: volumeURL
+                        volumeURL: volumeURL,
+                        volumeUUID: volumeUUID,
+                        isNewFolderSuggestion: false
                     )
                     found[suggestion.id] = suggestion
                 }
@@ -143,16 +191,75 @@ public enum BackupDiscovery {
                 if skippedDirectories.contains(name) || name.hasSuffix(".app") || name.hasSuffix(".photoslibrary") || name.hasSuffix(".fcpbundle") {
                     continue
                 }
-                visit(item, volumeURL: volumeURL, volumeName: volumeName, depth: depth + 1)
+                visit(item, volumeURL: volumeURL, volumeName: volumeName, volumeUUID: volumeUUID, depth: depth + 1)
             }
         }
 
         for vol in roots {
-            let rv = try? vol.resourceValues(forKeys: [.volumeNameKey])
+            let rv = try? vol.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
             let volName = rv?.volumeName ?? vol.lastPathComponent
-            visit(vol.standardizedFileURL, volumeURL: vol.standardizedFileURL, volumeName: volName, depth: 0)
+            let volUUID = rv?.volumeUUIDString
+            visit(vol.standardizedFileURL, volumeURL: vol.standardizedFileURL, volumeName: volName, volumeUUID: volUUID, depth: 0)
         }
         return found.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
+    }
+
+    /// Infers one-click backup suggestions for active sessions that don't yet have a backup on a
+    /// connected drive where another session from the same primary parent folder is already backed up.
+    public static func suggestFromPattern(
+        for sessions: [SessionRef],
+        existing: [BackupDestination],
+        volumes: [URL]? = nil
+    ) -> [BackupSuggestion] {
+        guard !sessions.isEmpty, !existing.isEmpty else { return [] }
+        let fm = FileManager.default
+        let mounted = (volumes ?? externalVolumes()).map { $0.standardizedFileURL.resolvingSymlinksInPath() }
+        // Map primary parent folder → [(backupParentURL, volumeName, volumeUUID)]
+        var rulesByPrimaryParent: [String: [(parent: URL, volumeURL: URL, volumeName: String, volumeUUID: String?)]] = [:]
+        var seenRuleKeys = Set<String>()
+        for dest in existing {
+            let primaryParent = URL(fileURLWithPath: dest.primarySessionID).deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            let backupParent = dest.backupURL.deletingLastPathComponent().standardizedFileURL
+            // Only suggest when the backup's parent directory is on a currently mounted volume (never auto-mount).
+            guard let vol = mounted.first(where: { backupParent.path == $0.path || backupParent.path.hasPrefix($0.path + "/") }) else {
+                continue
+            }
+            // Verify volume UUID matches if recorded.
+            let rv = try? vol.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+            if let expectedUUID = dest.volumeUUID, let actualUUID = rv?.volumeUUIDString, expectedUUID != actualUUID {
+                continue
+            }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: backupParent.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let ruleKey = "\(primaryParent)|\(backupParent.path)"
+            guard seenRuleKeys.insert(ruleKey).inserted else { continue }
+            rulesByPrimaryParent[primaryParent, default: []].append((
+                backupParent, vol, rv?.volumeName ?? dest.volumeName, rv?.volumeUUIDString ?? dest.volumeUUID
+            ))
+        }
+
+        let configuredKeys = Set(existing.map(\.id))
+        var out: [BackupSuggestion] = []
+        for session in sessions {
+            let primaryParent = session.url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            guard let rules = rulesByPrimaryParent[primaryParent] else { continue }
+            for rule in rules {
+                let candidateURL = rule.parent.appendingPathComponent(session.name, isDirectory: true).standardizedFileURL
+                guard candidateURL != session.url.standardizedFileURL else { continue }
+                let id = "\(session.id)|\(candidateURL.path)"
+                guard !configuredKeys.contains(id) else { continue }
+                let exists = fm.fileExists(atPath: candidateURL.path)
+                out.append(BackupSuggestion(
+                    primarySession: session,
+                    backupSession: SessionRef(url: candidateURL),
+                    volumeName: rule.volumeName,
+                    volumeURL: rule.volumeURL,
+                    volumeUUID: rule.volumeUUID,
+                    isNewFolderSuggestion: !exists
+                ))
+            }
+        }
+        return out.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
     }
 }
 

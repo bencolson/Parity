@@ -164,8 +164,14 @@ public enum ProjectScanner {
 
     static let resourceKeys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
 
-    /// Folders inside a session that never hold shots Parity tracks (Capture One's own data, exports).
-    static func isExcludedFolder(_ name: String) -> Bool { name == "CaptureOne" || name == "Output" }
+    /// Folders inside a session that never hold shots Parity tracks (Capture One's own data, exports,
+    /// Parity's backup archive, and NAS snapshot/recycle directories).
+    static let excludedFolders: Set<String> = [
+        "CaptureOne", "Output", "_Parity",
+        "#snapshot", "@Recently-Snapshot", ".snapshot", "~snapshot", ".zfs",
+        "@eaDir", "#recycle", "@Recycle", ".@__thumb",
+    ]
+    static func isExcludedFolder(_ name: String) -> Bool { excludedFolders.contains(name) }
 
     struct PendingFile: Sendable {
         var session: SessionRef; var url: URL; var size: UInt64; var mtime: Date?; var created: Date?

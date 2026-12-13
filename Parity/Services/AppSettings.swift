@@ -22,9 +22,18 @@ final class AppSettings {
     var recoverToNeighborFolder: Bool { didSet { d.set(recoverToNeighborFolder, forKey: "recoverToNeighborFolder") } }
     /// Full-file xxHash64 of every intact frame against its card copy (slower; valid CR3s are trusted otherwise).
     var hashVerifyAll: Bool { didSet { d.set(hashVerifyAll, forKey: "hashVerifyAll") } }
-    /// Perform xxHash64 byte-for-byte verification on CR3 backups (when verifying external backup drives).
     /// Compare backup checksums automatically whenever shooting is idle.
     var hashVerifyBackups: Bool { didSet { d.set(hashVerifyBackups, forKey: "hashVerifyBackups") } }
+    /// Automatically continue syncing opted-in backup destinations when shooting pauses or drives connect.
+    var autoSyncBackups: Bool { didSet { d.set(autoSyncBackups, forKey: "autoSyncBackups") } }
+    /// Move removed files to `<Backup>/_Parity/<timestamp>/` instead of deleting them.
+    var archiveRemovedBackupFiles: Bool { didSet { d.set(archiveRemovedBackupFiles, forKey: "archiveRemovedBackupFiles") } }
+    /// Move previous versions of overwritten files to `_Parity` before replacing them.
+    var archiveReplacedBackupFiles: Bool { didSet { d.set(archiveReplacedBackupFiles, forKey: "archiveReplacedBackupFiles") } }
+    /// Sync multiple connected backup drives at the same time instead of one after another.
+    var syncBackupsSimultaneously: Bool { didSet { d.set(syncBackupsSimultaneously, forKey: "syncBackupsSimultaneously") } }
+    /// Suggest creating matching session folders under the same parent directory on known backup drives.
+    var suggestPatternBackups: Bool { didSet { d.set(suggestPatternBackups, forKey: "suggestPatternBackups") } }
     /// Offer to delete verified frames from the card.
     var allowCardDeletion: Bool { didSet { d.set(allowCardDeletion, forKey: "allowCardDeletion") } }
     /// xxHash64 card vs session before every card deletion.
@@ -57,6 +66,11 @@ final class AppSettings {
             "recoverToNeighborFolder": false,
             "hashVerifyAll": false,
             "hashVerifyBackups": true,
+            "autoSyncBackups": true,
+            "archiveRemovedBackupFiles": true,
+            "archiveReplacedBackupFiles": true,
+            "syncBackupsSimultaneously": false,
+            "suggestPatternBackups": true,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
             "regeneratePreviews": true,
@@ -71,6 +85,11 @@ final class AppSettings {
         recoverToNeighborFolder = d.bool(forKey: "recoverToNeighborFolder")
         hashVerifyAll = d.bool(forKey: "hashVerifyAll")
         hashVerifyBackups = d.bool(forKey: "hashVerifyBackups")
+        autoSyncBackups = d.bool(forKey: "autoSyncBackups")
+        archiveRemovedBackupFiles = d.bool(forKey: "archiveRemovedBackupFiles")
+        archiveReplacedBackupFiles = d.bool(forKey: "archiveReplacedBackupFiles")
+        syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
+        suggestPatternBackups = d.bool(forKey: "suggestPatternBackups")
         allowCardDeletion = d.bool(forKey: "allowCardDeletion")
         hashBeforeDelete = d.bool(forKey: "hashBeforeDelete")
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
