@@ -28,6 +28,14 @@ enum Fmt {
         return s == e ? s : "\(s)–\(e)"
     }
 
+    /// "just now", "5 min ago", "2 hr ago"
+    static func relative(_ date: Date) -> String {
+        if Date().timeIntervalSince(date) < 60 { return "just now" }
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f.localizedString(for: date, relativeTo: Date())
+    }
+
     static func plural(_ n: Int, _ one: String, _ many: String? = nil) -> String {
         "\(n.formatted()) \(n == 1 ? one : (many ?? one + "s"))"
     }
@@ -40,6 +48,16 @@ enum Fmt {
         f.allowedUnits = [.day, .hour, .minute]
         let mag = f.string(from: abs(seconds)) ?? "\(Int(abs(seconds)))s"
         return seconds > 0 ? "\(mag) behind" : "\(mag) ahead"
+    }
+}
+
+extension BackupFrameState {
+    var color: Color {
+        switch self {
+        case .checksumVerified: return .green
+        case .copied: return Color.secondary.opacity(0.35)
+        case .problem: return .orange
+        }
     }
 }
 

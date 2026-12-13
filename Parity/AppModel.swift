@@ -84,6 +84,9 @@ final class AppModel {
     var backupSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
     var isVerifyingBackups = false
+    /// Outcome of the last checksum run ("All 1,823 checksums match").
+    var backupVerifyResult: String?
+    var backupVerifyResultAt: Date?
     var backupVerifyProgress: (done: Int, total: Int)?
     var wrapNotesCopied = false
 
@@ -426,7 +429,9 @@ final class AppModel {
         let mounted = Set(cards.flatMap { $0.files.compactMap { $0.key?.description } })
         let grace = settings.proxyGracePeriod
         let waived = store?.waivedFrameKeys() ?? []
-        let built = TimelineBuilder.build(project, seen: seen, available: mounted, waived: waived, proxyGracePeriod: grace)
+        let backup = BackupVerifier.combinedFrames(backupStatuses)
+        let built = TimelineBuilder.build(project, seen: seen, available: mounted, waived: waived, backup: backup,
+                                          proxyGracePeriod: grace)
         days = built.days
         requests = built.requests
         gaps = settings.detectDroppedFrames ? GapDetector.detect(project, gracePeriod: grace) : []
@@ -482,7 +487,6 @@ final class AppModel {
         let configuredIDs = Set(configured.map(\.id))
         let dismissed = settings.dismissedBackupSuggestions
         let store = self.store
-        let existingHashStatuses = Dictionary(backupStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
             let discovered = BackupDiscovery.discover(for: sessions).filter { s in
@@ -491,20 +495,10 @@ final class AppModel {
             }
             var out: [BackupStatus] = []
             for dest in configured {
-                var status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash) { done, total in
+                let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash) { done, total in
                     if verifyHash {
                         Task { @MainActor in self.backupVerifyProgress = (done, total) }
                     }
-                }
-                // Preserve previous xxHash64 result during cursory scans if CR3 counts didn't change.
-                if !verifyHash,
-                   let prev = existingHashStatuses[dest.id],
-                   prev.isHashVerified,
-                   status.isComplete,
-                   prev.primaryCR3Count == status.primaryCR3Count,
-                   prev.matchedCount == status.matchedCount {
-                    status.hashCheckedCount = prev.hashCheckedCount
-                    status.hashMismatchCount = prev.hashMismatchCount
                 }
                 out.append(status)
             }
@@ -513,6 +507,22 @@ final class AppModel {
 
         backupSuggestions = suggestions
         backupStatuses = statuses
+        if verifyHash {
+            backupVerifyResult = Self.verifyResult(statuses.filter(\.isConnected))
+            backupVerifyResultAt = Date()
+        }
+        refreshDerived()
+    }
+
+    /// One-line outcome of a checksum run, shown until the next one.
+    static func verifyResult(_ statuses: [BackupStatus]) -> String? {
+        guard !statuses.isEmpty else { return nil }
+        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
+        let checked = statuses.reduce(0) { $0 + $1.hashCheckedCount }
+        if mismatches > 0 { return "\(mismatches.formatted()) \(mismatches == 1 ? "checksum does" : "checksums do") not match" }
+        if problems > 0 { return "Checksums match, but \(problems.formatted()) \(problems == 1 ? "frame is" : "frames are") missing or damaged on backup" }
+        return "All \(checked.formatted()) checksums match"
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {
@@ -555,6 +565,7 @@ final class AppModel {
     func removeBackupDestination(_ dest: BackupDestination) {
         settings.backupDestinations.removeAll { $0.id == dest.id }
         backupStatuses.removeAll { $0.id == dest.id }
+        store?.removeBackupHashes(destinationID: dest.id)
         Task { await refreshBackups(verifyHash: false) }
     }
 

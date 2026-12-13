@@ -7,6 +7,18 @@ public enum ResolutionAction: String, Codable, Sendable {
     case waived
 }
 
+/// Result of comparing a frame's session and backup copies, valid while neither file changes.
+public struct BackupHashRecord: Sendable, Hashable {
+    public var primaryMtime: Double
+    public var backupMtime: Double
+    public var at: Date
+    public var matched: Bool
+
+    public init(primaryMtime: Double, backupMtime: Double, at: Date, matched: Bool = true) {
+        self.primaryMtime = primaryMtime; self.backupMtime = backupMtime; self.at = at; self.matched = matched
+    }
+}
+
 public struct Resolution: Codable, Sendable, Hashable {
     public var frameKey: String
     public var action: ResolutionAction
@@ -25,6 +37,8 @@ public struct Resolution: Codable, Sendable, Hashable {
 /// - card_frames: every frame key seen on a scanned card (drives the "cards seen" timeline).
 /// - resolutions: repaired / recovered / skipped / verified decisions per frame.
 /// - pending_purges: Capture One preview caches to clear once Capture One quits.
+/// - backup_hashes: xxHash64 comparison of each frame's session and backup copies (match or mismatch),
+///   with both files' modification times so a later change invalidates the result.
 public final class IndexStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSLock()
@@ -34,6 +48,7 @@ public final class IndexStore: @unchecked Sendable {
     /// In-memory mirrors of `card_frames` and `resolutions`, so the 20 s refresh never queries SQLite.
     private var seenKeys = Set<String>()
     private var resolutionCache: [String: Set<ResolutionAction>] = [:]
+    private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private let now: () -> Date
 
     /// File cache entries not seen in a scan for this long are dropped at launch.
@@ -59,12 +74,14 @@ public final class IndexStore: @unchecked Sendable {
             CREATE INDEX IF NOT EXISTS card_frames_key ON card_frames(frame_key);
             CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
+            CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
             """)
         try migrate()
         pruneFileCache()
         loadFileCache()
         loadSeenKeys()
         loadResolutions()
+        loadBackupHashes()
     }
 
     /// Adds `file_cache.seen` (last time a scan saw the path) to databases created before 0.2.2.
@@ -216,6 +233,42 @@ public final class IndexStore: @unchecked Sendable {
     public func resolutions() -> [String: Set<ResolutionAction>] {
         lock.lock(); defer { lock.unlock() }
         return resolutionCache
+    }
+
+    // MARK: backup checksums
+
+    private func loadBackupHashes() {
+        query("SELECT dest_id, frame_key, primary_mtime, backup_mtime, at, matched FROM backup_hashes") { s in
+            guard let d = sqlite3_column_text(s, 0), let k = sqlite3_column_text(s, 1) else { return }
+            backupHashCache[String(cString: d), default: [:]][String(cString: k)] = BackupHashRecord(
+                primaryMtime: sqlite3_column_double(s, 2), backupMtime: sqlite3_column_double(s, 3),
+                at: Date(timeIntervalSince1970: sqlite3_column_double(s, 4)), matched: sqlite3_column_int(s, 5) != 0)
+        }
+    }
+
+    /// Stored checksum comparisons for one backup destination, by frame key.
+    public func backupHashes(destinationID: String) -> [String: BackupHashRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return backupHashCache[destinationID] ?? [:]
+    }
+
+    public func recordBackupHashes(destinationID: String, _ records: [String: BackupHashRecord]) {
+        guard !records.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        try? execLocked("BEGIN")
+        for (k, r) in records {
+            run("INSERT OR REPLACE INTO backup_hashes VALUES(?,?,?,?,?,?)",
+                [.text(destinationID), .text(k), .real(r.primaryMtime), .real(r.backupMtime),
+                 .real(r.at.timeIntervalSince1970), .int(r.matched ? 1 : 0)])
+            backupHashCache[destinationID, default: [:]][k] = r
+        }
+        try? execLocked("COMMIT")
+    }
+
+    public func removeBackupHashes(destinationID: String) {
+        lock.lock(); defer { lock.unlock() }
+        run("DELETE FROM backup_hashes WHERE dest_id=?", [.text(destinationID)])
+        backupHashCache[destinationID] = nil
     }
 
     // MARK: pending preview purges

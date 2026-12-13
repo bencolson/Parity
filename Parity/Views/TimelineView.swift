@@ -34,6 +34,12 @@ struct DayTimelineView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
+                        if !lane.backupSegments.isEmpty {
+                            backupBadge(lane)
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .help(backupHelp(lane))
+                        }
                         if lane.unseen > 0 {
                             Text("\(lane.unseen.formatted()) unchecked")
                                 .font(.caption2)
@@ -44,6 +50,11 @@ struct DayTimelineView: View {
                     LaneBar(lane: lane, start: day.start, end: day.end)
                         .frame(height: 8)
                         .help(laneHelp(lane) + "\nClick a segment to show its frames in Finder.")
+                    if !lane.backupSegments.isEmpty {
+                        BackupStrip(segments: lane.backupSegments, start: day.start, end: day.end)
+                            .frame(height: 3)
+                            .help(backupHelp(lane))
+                    }
                 }
             }
 
@@ -56,6 +67,28 @@ struct DayTimelineView: View {
             .foregroundStyle(.tertiary)
             .monospacedDigit()
         }
+    }
+
+    @ViewBuilder
+    private func backupBadge(_ lane: BodyLane) -> some View {
+        let problems = lane.backupCounts[.problem, default: 0]
+        let copied = lane.backupCounts[.copied, default: 0]
+        if problems > 0 {
+            Label("\(problems.formatted()) not backed up", systemImage: "externaldrive.badge.exclamationmark")
+                .foregroundStyle(.orange)
+        } else if copied == 0 {
+            Label("Checksums match", systemImage: "externaldrive.badge.checkmark")
+                .foregroundStyle(.green)
+        } else {
+            Label("\(copied.formatted()) not checksummed", systemImage: "externaldrive")
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func backupHelp(_ lane: BodyLane) -> String {
+        let names: [BackupFrameState: String] = [.checksumVerified: "checksum match", .copied: "copied, not checksummed", .problem: "missing, damaged or mismatched"]
+        let lines = lane.backupSegments.map { "\(Fmt.range($0.start, $0.end)): \(names[$0.state]!) (\($0.frames.formatted()))" }
+        return (["Backup"] + lines).joined(separator: "\n")
     }
 
     private func laneHelp(_ lane: BodyLane) -> String {
@@ -127,6 +160,25 @@ struct LaneBar: View {
                 let r = xRange(seg, width: size.width)
                 let rect = CGRect(x: r.lowerBound, y: 0, width: r.upperBound - r.lowerBound, height: size.height)
                 ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(seg.coverage.color))
+            }
+        }
+    }
+}
+
+struct BackupStrip: View {
+    let segments: [BackupSegment]
+    let start: Date
+    let end: Date
+
+    var body: some View {
+        Canvas { ctx, size in
+            let span = max(end.timeIntervalSince(start), 60)
+            for seg in segments.sorted(by: { $0.state < $1.state }) {
+                let x0 = CGFloat(seg.start.timeIntervalSince(start) / span) * size.width
+                let x1 = CGFloat(seg.end.timeIntervalSince(start) / span) * size.width
+                let w = max(x1 - x0, 3)
+                let rect = CGRect(x: min(x0, size.width - w), y: 0, width: w, height: size.height)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: size.height / 2), with: .color(seg.state.color))
             }
         }
     }

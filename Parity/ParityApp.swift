@@ -34,7 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // PARITY_SNAPSHOT=/path.png renders the menu panel offscreen after scanning (UI review without clicks).
         if let path = ProcessInfo.processInfo.environment["PARITY_SNAPSHOT"] {
             Task { @MainActor in
-                try? await Task.sleep(for: .seconds(8))
+                let delay = ProcessInfo.processInfo.environment["PARITY_SNAPSHOT_DELAY"].flatMap(Double.init) ?? 8
+                try? await Task.sleep(for: .seconds(delay))
                 let view = MenuPanel(expanded: true)
                     .environment(model)
                     .background(Color(nsColor: .windowBackgroundColor))
