@@ -1941,8 +1941,14 @@ public enum BackupSyncer {
                 for lane in lanes {
                     if lane.fd >= 0 {
                         if !interrupted && !sourceMutated && lane.failedError == nil {
-                            do { try PosixIOHints.flushDescriptor(lane.fd, strict: true) }
-                            catch { lane.failedError = error }
+                            do {
+                                try PosixIOHints.flushDescriptor(lane.fd, strict: true)
+                            } catch {
+                                if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                    lane.disconnected = true
+                                }
+                                lane.failedError = error
+                            }
                         }
                         close(lane.fd); lane.fd = -1
                     }

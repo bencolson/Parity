@@ -278,10 +278,12 @@ enum PosixIOHints {
         )
         if fcntl(fd, F_PREALLOCATE, &store) == 0 { return }
         // On APFS, F_ALLOCATECONTIG returns ENOSPC when contiguous extents are fragmented;
-        // always fall back to non-contiguous F_ALLOCATEALL before treating ENOSPC as fatal.
+        // always fall back to non-contiguous F_ALLOCATEALL before treating space/I/O errors as fatal.
         store.fst_flags = UInt32(F_ALLOCATEALL)
-        if fcntl(fd, F_PREALLOCATE, &store) != 0 && errno == ENOSPC {
-            throw ParityError.io("Preallocate space", ENOSPC)
+        if fcntl(fd, F_PREALLOCATE, &store) != 0 {
+            let err = errno
+            if err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL { return }
+            throw ParityError.io("Preallocate space", err)
         }
     }
 
