@@ -1781,23 +1781,30 @@ public enum BackupSyncer {
                                     unlink(tmpURL.path)
                                     throw asSourceError(error)
                                 }
-                                addProgressBytes(item.bytesRemaining, "Cloning files", item.relativePath)
-                                let job = PipelinedVerifier.PendingCommit(
-                                    item: item, tmpURL: tmpURL, expectedHash: hash, copiedBytes: item.sourceSize,
-                                    resumeModeWasZeroReread: false, resumeModeWasStride: false,
-                                    sourceMtime: mtimeSeconds(cloneStat),
-                                    archiveExisting: { existingURL in
-                                        if plan.policy.archiveReplacedFiles { try archiveFile(existingURL, item.relativePath) }
+                                // Clone and hash read the source separately; only commit the clone if the source
+                                // didn't change in between. Otherwise discard it and use the streaming path below,
+                                // which has its own mutation handling.
+                                var afterStat = stat()
+                                if lstat(item.sourceURL.path, &afterStat) == 0, sameFileState(cloneStat, afterStat) {
+                                    addProgressBytes(item.bytesRemaining, "Cloning files", item.relativePath)
+                                    let job = PipelinedVerifier.PendingCommit(
+                                        item: item, tmpURL: tmpURL, expectedHash: hash, copiedBytes: item.sourceSize,
+                                        resumeModeWasZeroReread: false, resumeModeWasStride: false,
+                                        sourceMtime: mtimeSeconds(cloneStat),
+                                        archiveExisting: { existingURL in
+                                            if plan.policy.archiveReplacedFiles { try archiveFile(existingURL, item.relativePath) }
+                                        }
+                                    )
+                                    switch PipelinedVerifier.verifyAndCommit(
+                                        job, profile: plan.volumeProfile, tuning: tuning,
+                                        destinationID: plan.destination.id, store: store
+                                    ) {
+                                    case .success(let committed): recordCompletedCopy(committed, wasCloned: true)
+                                    case .failure(let err): throw err
                                     }
-                                )
-                                switch PipelinedVerifier.verifyAndCommit(
-                                    job, profile: plan.volumeProfile, tuning: tuning,
-                                    destinationID: plan.destination.id, store: store
-                                ) {
-                                case .success(let committed): recordCompletedCopy(committed, wasCloned: true)
-                                case .failure(let err): throw err
+                                    break
                                 }
-                                break
+                                unlink(tmpURL.path)
                             }
                         }
 
@@ -2113,6 +2120,9 @@ public enum BackupSyncer {
                 let liveTargets = targets.filter { !fanoutBox.deadLanes.contains($0.plan.destination.id) }
                 fanoutBox.lock.unlock()
                 guard liveTargets.count >= 2 else { continue }
+                // One read feeds every lane, so every lane's plan must agree on the file it expects. If the
+                // source changed between plan builds, leave it to the per-destination passes.
+                guard Set(liveTargets.map(\.item.sourceSize)).count == 1 else { continue }
                 let srcURL = liveTargets[0].item.sourceURL
                 let srcSize = liveTargets[0].item.sourceSize
                 let srcMtime = liveTargets[0].item.sourceMtime
@@ -2459,6 +2469,13 @@ public enum BackupSyncer {
         return true
     }
 
+    /// True when two stats of the same path show no change in size, mtime or ctime.
+    static func sameFileState(_ a: stat, _ b: stat) -> Bool {
+        a.st_size == b.st_size
+            && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+            && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+    }
+
     /// Re-tags a ParityError raised while reading the primary so it is never classed as a backup disconnect.
     static func asSourceError(_ error: Error) -> Error {
         if let pe = error as? ParityError, case .io(let what, let code) = pe { return ParityError.sourceIO(what, code) }
@@ -2488,7 +2505,14 @@ public enum BackupSyncer {
                     unlink(tmpURL.path)
                     throw asSourceError(error)
                 }
-                return .staged(StagedSmallFile(tmpURL: tmpURL, hash: hash, sourceMtime: mtimeSeconds(before), wasCloned: true))
+                // The clone and the hash are two separate reads of the source: only trust the pair if the
+                // source didn't change across both. Otherwise drop the clone and take the read-once path
+                // below, which has its own pre/post mutation check.
+                var after = stat()
+                if lstat(item.sourceURL.path, &after) == 0, sameFileState(before, after) {
+                    return .staged(StagedSmallFile(tmpURL: tmpURL, hash: hash, sourceMtime: mtimeSeconds(before), wasCloned: true))
+                }
+                unlink(tmpURL.path)
             }
         }
 

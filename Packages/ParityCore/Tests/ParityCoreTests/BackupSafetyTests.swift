@@ -420,6 +420,44 @@ struct BackupSafetyTests {
         }
     }
 
+    @Test func fanoutWithPlansThatDisagreeOnSizeFallsBackPerDestination() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let primary = tmp.appendingPathComponent("Primary/ShootSplit", isDirectory: true)
+        let backups = ["A", "B"].map { tmp.appendingPathComponent("Backup\($0)/ShootSplit", isDirectory: true) }
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        for b in backups { try fm.createDirectory(at: b, withIntermediateDirectories: true) }
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let session = SessionRef(url: primary)
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        func plan(_ i: Int) -> BackupSyncPlan {
+            BackupPlanner.plan(
+                primarySession: session,
+                destination: BackupDestination(primarySessionID: session.id, backupURL: backups[i], volumeName: "Split\(i)", syncMode: .sync),
+                store: store, policy: policy
+            )
+        }
+
+        let clip = primary.appendingPathComponent("Capture/CLIP.MOV")
+        try pseudoRandom(4 << 20, seed: 0xA7).write(to: clip)
+        try setMtime(clip, Date().addingTimeInterval(-600))
+        let planB = plan(1)
+        // The clip shrinks between the two plan builds: plan B expects 4 MiB, plan A (and the disk) 3 MiB.
+        // Plan A leads the fan-out group, so the shared read would be sized for A and handed to B too.
+        let shrunk = pseudoRandom(3 << 20, seed: 0xB8)
+        try shrunk.write(to: clip)
+        try setMtime(clip, Date().addingTimeInterval(-300))
+        let planA = plan(0)
+
+        let results = BackupSyncer.executeFanout(plans: [planA, planB], store: store, audit: nil)
+        #expect(results[0].succeeded && results[0].copiedCount == 1 && results[0].fanoutSharedCount == 0)
+        #expect(try Data(contentsOf: backups[0].appendingPathComponent("Capture/CLIP.MOV")) == shrunk)
+        #expect(results[1].changedDuringCopy == ["Capture/CLIP.MOV"])
+        #expect(results[1].copiedCount == 0)
+        #expect(!fm.fileExists(atPath: backups[1].appendingPathComponent("Capture/CLIP.MOV").path))
+    }
+
     @Test func primaryFolderNamedLikeAThirdPartyArchiveSyncsOnceNotEveryRun() throws {
         let f = try makeFixture("ShootOwnArchive")
         defer { try? FileManager.default.removeItem(at: f.tmp) }

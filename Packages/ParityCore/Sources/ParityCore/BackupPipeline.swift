@@ -492,6 +492,15 @@ final class PipelinedVerifier: @unchecked Sendable {
                 close(syncFD)
                 throw error
             }
+            // Backstop: the staged file must be exactly the planned size. A short read hashed into
+            // `expectedHash` would otherwise verify against itself and commit a truncated copy.
+            var stagedStat = stat()
+            guard fstat(syncFD, &stagedStat) == 0, UInt64(max(0, stagedStat.st_size)) == item.sourceSize else {
+                close(syncFD)
+                unlink(tmpURL.path)
+                store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+                throw ParityError.verification("Staged copy of \(item.relativePath) is not the planned size")
+            }
             PosixIOHints.evictFromCache(fd: syncFD, size: item.sourceSize)
             close(syncFD)
 
