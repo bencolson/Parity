@@ -591,6 +591,12 @@ struct BackupSyncTests {
         let exactDst = backupURL.appendingPathComponent("Capture/EXACT_STRIDE.MOV")
         let exactPart = BackupPlanner.partialURL(for: exactDst)
         try exactBuf.write(to: exactPart)
+        // The engine records which source version its strides describe when a transfer starts.
+        let exactMtime = try #require(fm.attributesOfItem(atPath: exactSrc.path)[.modificationDate] as? Date).timeIntervalSince1970
+        store.recordBackupPartial(destinationID: dest.id, BackupPartialRecord(
+            relativePath: "Capture/EXACT_STRIDE.MOV", sourceSize: UInt64(exactSize), sourceMtime: exactMtime,
+            bytesWritten: 0, prefixXXH64: "", cleanFlush: false, hashState: nil, tailXXH64: nil
+        ))
         store.recordBackupStride(destinationID: dest.id, BackupStrideRecord(
             relativePath: "Capture/EXACT_STRIDE.MOV",
             strideIndex: 0,

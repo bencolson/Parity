@@ -86,7 +86,8 @@ public struct XXHash64: Sendable {
         }
     }
 
-    /// Full-file hash. Uses F_NOCACHE by default so the bytes come from the device.
+    /// Full-file hash. Uses F_NOCACHE by default; note this only avoids *populating* the cache — pages
+    /// already resident are still served from RAM (see `PosixIOHints.evictFromCache`).
     /// `chunkSize` defaults to 8 MiB on local sequential reads.
     public static func hashFile(_ url: URL, noCache: Bool = true, readAhead: Bool = false, chunkSize: Int = 8 << 20) throws -> UInt64 {
         let reader = try FileReader(url: url, noCache: noCache, readAhead: readAhead)

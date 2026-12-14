@@ -3,13 +3,16 @@ import Foundation
 /// Errors surfaced by ParityCore. Messages are user-facing.
 public enum ParityError: Error, LocalizedError, Sendable, Equatable {
     case io(String, Int32)
+    /// I/O failure reading the *source* (primary) side of a copy. Kept distinct from `.io` so a bad
+    /// sector on the primary is never mistaken for the backup drive being disconnected.
+    case sourceIO(String, Int32)
     case preflight(String)
     case verification(String)
     case unsupported(String)
 
     public var errorDescription: String? {
         switch self {
-        case .io(let what, let code): return "\(what): \(String(cString: strerror(code)))"
+        case .io(let what, let code), .sourceIO(let what, let code): return "\(what): \(String(cString: strerror(code)))"
         case .preflight(let why): return "Safety check failed: \(why)"
         case .verification(let why): return "Verification failed: \(why)"
         case .unsupported(let why): return why

@@ -309,6 +309,20 @@ enum PosixIOHints {
         return false
     }
 
+    /// Drops `fd`'s pages from the unified buffer cache so the next read comes from the device.
+    /// `F_NOCACHE` alone does not do this: reads of pages that are already resident (every file we
+    /// just wrote through the cache) are still served from RAM. `msync(MS_INVALIDATE)` on a shared
+    /// mapping evicts them (the same technique `vmtouch -e` uses on macOS). Call only after the
+    /// file's dirty pages have been pushed with `flushDescriptor`.
+    @discardableResult
+    static func evictFromCache(fd: Int32, size: UInt64) -> Bool {
+        guard size > 0, size <= UInt64(Int.max) else { return true }
+        let len = Int(size)
+        guard let map = mmap(nil, len, PROT_READ, MAP_SHARED, fd, 0), map != MAP_FAILED else { return false }
+        defer { munmap(map, len) }
+        return msync(map, len, MS_INVALIDATE) == 0
+    }
+
     static func flushDescriptor(_ fd: Int32, strict: Bool) throws {
         if strict && fcntl(fd, F_FULLFSYNC) == 0 { return }
         if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
@@ -332,6 +346,11 @@ final class PipelinedVerifier: @unchecked Sendable {
         var copiedBytes: UInt64
         var resumeModeWasZeroReread: Bool
         var resumeModeWasStride: Bool
+        /// Source modification time captured from the descriptor the bytes were read through.
+        /// Stamped onto the backup instead of re-reading the source at commit time, so an edit that
+        /// lands after the read leaves the backup visibly older (and recopied next pass) rather than
+        /// carrying the new mtime over stale content.
+        var sourceMtime: Double?
         var archiveExisting: @Sendable (URL) throws -> Void
     }
 
@@ -463,7 +482,28 @@ final class PipelinedVerifier: @unchecked Sendable {
         let item = job.item
         let tmpURL = job.tmpURL
         do {
-            // 1. Read back staging file from media (F_NOCACHE + F_RDAHEAD with tuned slab size) BEFORE rename.
+            // 1. Push the staging file's dirty pages to the device, evict them from the buffer cache, then
+            //    read it back uncached BEFORE rename so the hash reflects what the drive actually stored.
+            let syncFD = open(tmpURL.path, O_RDONLY | O_NOFOLLOW)
+            guard syncFD >= 0 else { throw ParityError.io("Open staged \(item.relativePath)", errno) }
+            do {
+                try PosixIOHints.flushDescriptor(syncFD, strict: false)
+            } catch {
+                close(syncFD)
+                throw error
+            }
+            // Backstop: the staged file must be exactly the planned size. A short read hashed into
+            // `expectedHash` would otherwise verify against itself and commit a truncated copy.
+            var stagedStat = stat()
+            guard fstat(syncFD, &stagedStat) == 0, UInt64(max(0, stagedStat.st_size)) == item.sourceSize else {
+                close(syncFD)
+                unlink(tmpURL.path)
+                store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+                throw ParityError.verification("Staged copy of \(item.relativePath) is not the planned size")
+            }
+            PosixIOHints.evictFromCache(fd: syncFD, size: item.sourceSize)
+            close(syncFD)
+
             let actualHash = try XXHash64.hashFile(
                 tmpURL,
                 noCache: true,
@@ -490,7 +530,7 @@ final class PipelinedVerifier: @unchecked Sendable {
                 from: item.sourceURL,
                 to: tmpURL,
                 profile: profile,
-                overrideMtime: nil
+                overrideMtime: job.sourceMtime
             )
 
             // 3. Archive previous copy before replacing if overwriting.

@@ -238,7 +238,7 @@ struct MenuPanel: View {
             ) {
                 HStack(spacing: 6) {
                     Button("Confirm Sync") {
-                        model.syncBackupsNow(allowBulkRemovalFor: [plan.destination.id])
+                        model.syncBackupsNow(approvedRemovals: [plan.destination.id: Set(plan.archives.map(\.relativePath))])
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

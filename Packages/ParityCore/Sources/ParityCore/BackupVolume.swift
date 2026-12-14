@@ -378,6 +378,8 @@ enum BackupIOErrors {
         let code: Int32?
         if let pe = error as? ParityError, case .io(_, let c) = pe {
             code = c
+        } else if let pe = error as? ParityError, case .sourceIO(_, let c) = pe {
+            code = c
         } else {
             let ns = error as NSError
             code = (ns.domain == NSPOSIXErrorDomain) ? Int32(ns.code) : nil
@@ -386,7 +388,11 @@ enum BackupIOErrors {
         return c == ETIMEDOUT || c == EAGAIN || c == ECONNRESET || c == ENETRESET || c == EPIPE || c == EBUSY
     }
 
+    /// True when an error means the *backup* volume went away. Source-side read failures
+    /// (`ParityError.sourceIO`) never count: a bad sector on the primary must fail that one file,
+    /// not halt every backup run at the same place.
     static func isVolumeDisconnect(_ error: Error) -> Bool {
+        if let pe = error as? ParityError, case .sourceIO = pe { return false }
         let code: Int32?
         if let pe = error as? ParityError, case .io(_, let c) = pe {
             code = c
