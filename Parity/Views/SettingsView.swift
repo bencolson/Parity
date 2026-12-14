@@ -151,7 +151,6 @@ struct BackupSettingsView: View {
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
                 Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
-                    .onChange(of: settings.keepTransferLogsOnBackups) { _, _ in model.invalidateBackupPreviews() }
             } header: {
                 Text("Continuing Backups")
             } footer: {

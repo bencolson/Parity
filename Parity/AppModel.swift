@@ -1071,7 +1071,6 @@ final class AppModel {
             Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
         }
 
-        let runStarted = Date()
         let (plans, results, validatedApprovals) = await Task.detached(priority: auto ? .utility : .userInitiated) {
             () -> ([BackupSyncPlan], [BackupSyncResult], [String: BackupSyncApproval]) in
             // Plan all destinations first.
@@ -1101,9 +1100,13 @@ final class AppModel {
                 return p.hasWork
             }
 
-            for p in runnable {
+            // Each drive's run is logged with its own start and finish, written only when it actually runs.
+            func logStart(_ p: BackupSyncPlan) {
                 BackupSyncer.logAudit(audit, for: p)?.append(
                     Self.runStartEntry(p, auto: auto, approved: validated[p.destination.id] != nil))
+            }
+            func logEnd(_ r: BackupSyncResult, _ p: BackupSyncPlan, started: Date) {
+                BackupSyncer.logAudit(audit, for: p)?.append(Self.runEndEntry(r, plan: p, started: started))
             }
 
             var out: [BackupSyncResult] = []
@@ -1120,6 +1123,9 @@ final class AppModel {
             }
 
             if simultaneous && runnable.count > 1 {
+                // Drives run concurrently here, so they genuinely share one start time.
+                let started = Date()
+                runnable.forEach(logStart)
                 let fanoutResults = BackupSyncer.executeFanout(
                     plans: runnable,
                     store: store,
@@ -1129,10 +1135,15 @@ final class AppModel {
                     throttleProgress: true,
                     progress: onProgress
                 )
+                for r in fanoutResults {
+                    if let p = runnable.first(where: { $0.destination.id == r.destination.id }) { logEnd(r, p, started: started) }
+                }
                 out.append(contentsOf: fanoutResults)
             } else {
                 for p in runnable {
                     if gate.isCancelled { break }
+                    let started = Date()
+                    logStart(p)
                     let r = BackupSyncer.execute(
                         plan: p,
                         store: store,
@@ -1144,14 +1155,9 @@ final class AppModel {
                     )
                     let finishedID = p.destination.id
                     Task { @MainActor in self.backupSyncProgressByDestination.removeValue(forKey: finishedID) }
+                    logEnd(r, p, started: started)
                     out.append(r)
                 }
-            }
-            let planByID = Dictionary(planned.map { ($0.destination.id, $0) }, uniquingKeysWith: { a, _ in a })
-            for r in out where runnable.contains(where: { $0.destination.id == r.destination.id }) {
-                let p = planByID[r.destination.id]
-                let a = p.map { BackupSyncer.logAudit(audit, for: $0) } ?? audit
-                a?.append(Self.runEndEntry(r, plan: p, started: runStarted))
             }
             return (planned, out, validated)
         }.value
