@@ -2812,12 +2812,15 @@ public enum BackupSyncer {
                 bytesDone: bytesDone, bytesTotal: totalBytes, currentFile: c.relativePath))
             bytesDone &+= c.sourceSize
             guard let before = FileStamp.of(c.sourceURL), before.size == c.sourceSize,
-                  abs(before.mtime - c.sourceMtime) < 0.001 else { continue }
+                  abs(before.mtime - c.sourceMtime) < 0.001,
+                  let destinationBefore = FileStamp.of(c.destinationURL) else { continue }
             guard let same = contentsEqual(c.sourceURL, c.destinationURL, shouldStop: shouldStop) else {
                 if shouldStop() { break }
                 continue
             }
-            guard same, FileStamp.of(c.sourceURL) == before else { continue }
+            // Either copy written to while it was compared (another tool still at work) gets the normal
+            // verified copy instead: its bytes may no longer be the ones compared.
+            guard same, FileStamp.of(c.sourceURL) == before, FileStamp.of(c.destinationURL) == destinationBefore else { continue }
 
             var dates: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSince1970: c.sourceMtime)]
             if let created = (try? fm.attributesOfItem(atPath: c.sourceURL.path))?[.creationDate] { dates[.creationDate] = created }

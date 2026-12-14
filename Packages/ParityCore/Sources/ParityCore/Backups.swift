@@ -777,6 +777,8 @@ public enum BackupVerifier {
             let name = relParts.last ?? ""
             let ext = (name as NSString).pathExtension.lowercased()
             if ext == "cr3" || ext == "cosessiondb" || BackupExclusions.shouldSkipFile(name: name) { continue }
+            // Online-only placeholders: hashing would download them (the sync skips them too).
+            if ProjectScanner.isDataless(url) { continue }
             guard let stamp = FileStamp.of(url), stamp.size > 0, stamp.mtime < cutoff else { continue }
             out.append((relParts.joined(separator: "/"), url, stamp))
         }

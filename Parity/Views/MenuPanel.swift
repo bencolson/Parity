@@ -411,7 +411,8 @@ struct MenuPanel: View {
         let hasSyncDest = model.activeSyncDestinations.contains { dest in
             connected.contains { $0.destination.id == dest.id }
         }
-        let allHashVerified = connected.allSatisfy(\.isHashVerified)
+        // Frames all verified isn't enough: videos and sidecars can still be waiting for a checksum.
+        let allHashVerified = connected.allSatisfy { $0.isHashVerified && $0.checksumPendingCount == 0 }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("Backups")
