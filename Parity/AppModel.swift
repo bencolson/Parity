@@ -1016,6 +1016,8 @@ final class AppModel {
 
             let runnable = planned.filter { p in
                 if p.preflightIssue != nil { return false }
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval { return false }
                 if p.requiresConfirmation && validated[p.destination.id] == nil { return false }
                 return p.hasWork
             }
@@ -1024,7 +1026,8 @@ final class AppModel {
             for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = p.preflightIssue
-                if p.requiresConfirmation && validated[p.destination.id] == nil {
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval || (p.requiresConfirmation && validated[p.destination.id] == nil) {
                     r.confirmationBlocked = true
                     r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation
                     r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation
@@ -1067,8 +1070,9 @@ final class AppModel {
         var permDenied = false
         for p in plans {
             if case .permissionDenied = p.preflightIssue { permDenied = true }
-            // Retain plans held for confirmation or blocked by a preflight issue; clear succeeded ones.
-            if p.requiresConfirmation && validatedApprovals[p.destination.id] == nil {
+            // Retain plans held for confirmation, whose supplied approval went stale, or blocked by a preflight issue.
+            let hadUnmetApproval = approvals[p.destination.id] != nil && validatedApprovals[p.destination.id] == nil
+            if hadUnmetApproval || (p.requiresConfirmation && validatedApprovals[p.destination.id] == nil) {
                 newPlans[p.destination.id] = p
             } else if p.preflightIssue != nil {
                 newPlans[p.destination.id] = p

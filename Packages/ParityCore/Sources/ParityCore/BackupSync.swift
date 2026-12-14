@@ -411,64 +411,67 @@ public struct BackupSyncPlan: Sendable, Hashable {
 }
 
 /// Exact set of reviewed operations approved by the user from a `BackupSyncPlan`.
-/// Validated against a fresh plan right before execution so newly appearing changes never slip through.
+/// Validated unconditionally against a fresh plan right before execution so newly appearing
+/// archives, overwrites, moves, or backup-only captures never slip through unreviewed.
 public struct BackupSyncApproval: Sendable, Hashable {
+    public struct MovePair: Sendable, Hashable {
+        public var from: String
+        public var to: String
+
+        public init(from: String, to: String) {
+            self.from = from
+            self.to = to
+        }
+    }
+
     public var archivePaths: Set<String>
     public var backupOnlyPaths: Set<String>
     public var overwritePaths: Set<String>
-    public var movePaths: Set<String>
+    public var movePairs: Set<MovePair>
 
     public init(
         archivePaths: Set<String> = [],
         backupOnlyPaths: Set<String> = [],
         overwritePaths: Set<String> = [],
-        movePaths: Set<String> = []
+        movePairs: Set<MovePair> = []
     ) {
         self.archivePaths = archivePaths
         self.backupOnlyPaths = backupOnlyPaths
         self.overwritePaths = overwritePaths
-        self.movePaths = movePaths
+        self.movePairs = movePairs
     }
 
-    /// Approves every held operation currently present in `plan`.
+    /// Approves every reviewed archive, backup-only capture, overwrite, and move in `plan`.
     public init(plan: BackupSyncPlan) {
         self.archivePaths = Set(plan.archives.map(\.relativePath))
         self.backupOnlyPaths = Set(plan.backupOnlyCaptureArchives.map(\.relativePath))
         self.overwritePaths = Set(plan.nonDatabaseOverwrites.map(\.relativePath))
-        self.movePaths = Set(plan.moves.map(\.toRelativePath))
+        self.movePairs = Set(plan.moves.map { MovePair(from: $0.fromRelativePath, to: $0.toRelativePath) })
     }
 
     public func approvesBackupOnly(_ plan: BackupSyncPlan) -> Bool {
-        !plan.requiresBackupOnlyConfirmation
-            || plan.backupOnlyCaptureArchives.allSatisfy { backupOnlyPaths.contains($0.relativePath) }
+        plan.backupOnlyCaptureArchives.allSatisfy { backupOnlyPaths.contains($0.relativePath) }
     }
 
     public func approvesArchives(_ plan: BackupSyncPlan) -> Bool {
         plan.archives.allSatisfy { archivePaths.contains($0.relativePath) }
     }
 
-    public func approvesSubstantialChanges(_ plan: BackupSyncPlan) -> Bool {
-        for reason in plan.holdReasons {
-            switch reason {
-            case .substantialArchives:
-                if !approvesArchives(plan) { return false }
-            case .substantialOverwrites:
-                if !plan.nonDatabaseOverwrites.allSatisfy({ overwritePaths.contains($0.relativePath) }) { return false }
-            case .substantialRestructure:
-                if !plan.moves.allSatisfy({ movePaths.contains($0.toRelativePath) }) { return false }
-            case .backupOnlyCaptures, .bulkRemoval:
-                continue
-            }
-        }
-        return true
+    public func approvesOverwrites(_ plan: BackupSyncPlan) -> Bool {
+        plan.nonDatabaseOverwrites.allSatisfy { overwritePaths.contains($0.relativePath) }
     }
 
-    /// True if every hold reason on `freshPlan` is strictly covered by this approval.
+    public func approvesMoves(_ plan: BackupSyncPlan) -> Bool {
+        plan.moves.allSatisfy { movePairs.contains(MovePair(from: $0.fromRelativePath, to: $0.toRelativePath)) }
+    }
+
+    /// True if every archive, backup-only capture, non-DB overwrite, and move (`from -> to`) on `freshPlan`
+    /// is covered by this reviewed approval — regardless of whether each individual category crosses a hold threshold.
     public func approves(_ freshPlan: BackupSyncPlan) -> Bool {
-        if freshPlan.requiresBackupOnlyConfirmation && !approvesBackupOnly(freshPlan) { return false }
-        if freshPlan.requiresBulkRemovalConfirmation && !approvesArchives(freshPlan) { return false }
-        if freshPlan.requiresSubstantialChangeConfirmation && !approvesSubstantialChanges(freshPlan) { return false }
-        return true
+        approvesBackupOnly(freshPlan)
+            && approvesArchives(freshPlan)
+            && approvesOverwrites(freshPlan)
+            && approvesMoves(freshPlan)
     }
 }
 
@@ -1500,22 +1503,32 @@ public enum BackupSyncer {
             result.finishedAt = Date()
             return result
         }
-        if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive && !(approval?.approvesBackupOnly(plan) ?? false) {
-            result.backupOnlyBlocked = true
-            result.confirmationBlocked = true
-            result.finishedAt = Date()
-            return result
-        }
-        if plan.requiresBulkRemovalConfirmation && !allowBulkRemoval && !(approval?.approvesArchives(plan) ?? false) {
-            result.bulkRemovalBlocked = true
-            result.confirmationBlocked = true
-            result.finishedAt = Date()
-            return result
-        }
-        if plan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges && !(approval?.approvesSubstantialChanges(plan) ?? false) {
-            result.confirmationBlocked = true
-            result.finishedAt = Date()
-            return result
+        if let approval {
+            if !approval.approves(plan) {
+                result.confirmationBlocked = true
+                result.backupOnlyBlocked = plan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(plan)
+                result.bulkRemovalBlocked = plan.requiresBulkRemovalConfirmation && !approval.approvesArchives(plan)
+                result.finishedAt = Date()
+                return result
+            }
+        } else {
+            if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
+                result.backupOnlyBlocked = true
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
+            if plan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
+                result.bulkRemovalBlocked = true
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
+            if plan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges {
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
         }
 
         let fm = FileManager.default
@@ -2252,23 +2265,29 @@ public enum BackupSyncer {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = issue
                 resultsByID[p.destination.id] = r
-            } else if p.requiresBackupOnlyConfirmation
-                        && !allowBackupOnlyArchiveFor.contains(p.destination.id)
-                        && !(approval?.approvesBackupOnly(p) ?? false) {
+            } else if let approval {
+                if !approval.approves(p) {
+                    var r = BackupSyncResult(destination: p.destination)
+                    r.confirmationBlocked = true
+                    r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(p)
+                    r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !approval.approvesArchives(p)
+                    resultsByID[p.destination.id] = r
+                } else if p.hasWork {
+                    runnable.append(p)
+                } else {
+                    resultsByID[p.destination.id] = BackupSyncResult(destination: p.destination)
+                }
+            } else if p.requiresBackupOnlyConfirmation && !allowBackupOnlyArchiveFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.backupOnlyBlocked = true
                 r.confirmationBlocked = true
                 resultsByID[p.destination.id] = r
-            } else if p.requiresBulkRemovalConfirmation
-                        && !allowBulkRemovalFor.contains(p.destination.id)
-                        && !(approval?.approvesArchives(p) ?? false) {
+            } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.bulkRemovalBlocked = true
                 r.confirmationBlocked = true
                 resultsByID[p.destination.id] = r
-            } else if p.requiresSubstantialChangeConfirmation
-                        && !allowSubstantialChangesFor.contains(p.destination.id)
-                        && !(approval?.approvesSubstantialChanges(p) ?? false) {
+            } else if p.requiresSubstantialChangeConfirmation && !allowSubstantialChangesFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.confirmationBlocked = true
                 resultsByID[p.destination.id] = r

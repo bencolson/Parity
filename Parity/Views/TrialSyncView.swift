@@ -557,7 +557,7 @@ struct TrialSyncView: View {
 
             let canRun = plan.preflightIssue == nil && plan.hasWork && !model.isSyncingBackups && !model.isRecoveringBackupCaptures
             Button(runButtonTitle(plan)) {
-                if plan.requiresBackupOnlyConfirmation || plan.requiresBulkRemovalConfirmation {
+                if requiresDestructiveConfirmation(plan) {
                     confirmDestructivePlan = plan
                 } else {
                     executeReviewedPlan(plan)
@@ -570,6 +570,16 @@ struct TrialSyncView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private func requiresDestructiveConfirmation(_ plan: BackupSyncPlan) -> Bool {
+        if plan.requiresBackupOnlyConfirmation || plan.requiresBulkRemovalConfirmation {
+            return true
+        }
+        return plan.holdReasons.contains {
+            if case .substantialArchives = $0 { return true }
+            return false
+        }
     }
 
     private func runButtonTitle(_ plan: BackupSyncPlan) -> String {
@@ -589,7 +599,12 @@ struct TrialSyncView: View {
         if plan.requiresBackupOnlyConfirmation {
             return "Archive Backup-Only Captures on \(plan.destination.volumeName)?"
         }
-        return "Confirm Bulk Removal on \(plan.destination.volumeName)?"
+        if plan.requiresBulkRemovalConfirmation {
+            return "Confirm Bulk Removal on \(plan.destination.volumeName)?"
+        }
+        return plan.policy.archiveRemovedFiles
+            ? "Confirm Archiving on \(plan.destination.volumeName)?"
+            : "Confirm Permanent Deletion on \(plan.destination.volumeName)?"
     }
 
     private func confirmDialogMessage(_ plan: BackupSyncPlan) -> String {
