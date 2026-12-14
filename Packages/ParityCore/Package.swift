@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "ParityCore", targets: ["ParityCore"]),
+        .executable(name: "parity-bench", targets: ["ParityBench"]),
     ],
     targets: [
         .target(name: "CParityHash"),
@@ -17,6 +18,10 @@ let package = Package(
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("IOKit"),
             ]
+        ),
+        .executableTarget(
+            name: "ParityBench",
+            dependencies: ["ParityCore"]
         ),
         .testTarget(name: "ParityCoreTests", dependencies: ["ParityCore"]),
     ]

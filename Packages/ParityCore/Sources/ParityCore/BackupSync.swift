@@ -487,7 +487,7 @@ public enum BackupPlanner {
         var incompatiblePaths: [String] = []
         var preflightWarnings: [String] = []
         scanPrimary(
-            root: primaryRoot, store: store, policy: policy, profile: profile, now: now,
+            root: primaryRoot, store: store, policy: policy, sourceProfile: sourceProfile, profile: profile, now: now,
             canonicalKey: canonicalKey, entries: &primaryEntries, skipped: &skipped,
             incompatiblePaths: &incompatiblePaths
         )
@@ -581,10 +581,17 @@ public enum BackupPlanner {
         var matchedOrphanKeys = Set<String>()
 
         // Pass A: CR3 matching by FrameKey (camera serial + shutter time + exact size).
+        // Lazily inspect orphaned destination CR3s in parallel ONLY when there are both unmatched primary CR3s
+        // and orphaned destination CR3s — avoiding all destination CR3 reads on normal incremental syncs.
+        let orphanCR3Candidates = orphanedDestinations.filter(\.isCR3)
+        let hasUnmatchedPrimaryCR3 = unmatchedPrimaries.contains(where: { $0.isCR3 && $0.frameKey != nil })
         var orphanCR3ByFrameKey: [String: [FileEntry]] = [:]
-        for o in orphanedDestinations where o.isCR3 {
-            if let fk = o.frameKey {
-                orphanCR3ByFrameKey[fk, default: []].append(o)
+        if hasUnmatchedPrimaryCR3 && !orphanCR3Candidates.isEmpty {
+            let resolvedOrphans = inspectDestinationCR3s(orphanCR3Candidates, store: store)
+            for o in resolvedOrphans {
+                if let fk = o.frameKey {
+                    orphanCR3ByFrameKey[fk, default: []].append(o)
+                }
             }
         }
         for src in unmatchedPrimaries where src.isCR3 {
@@ -788,6 +795,7 @@ public enum BackupPlanner {
         root: URL,
         store: IndexStore?,
         policy: BackupSyncPolicy,
+        sourceProfile: BackupVolumeProfile,
         profile: BackupVolumeProfile,
         now: Date,
         canonicalKey: (String) -> String,
@@ -803,6 +811,7 @@ public enum BackupPlanner {
             options: [.skipsPackageDescendants]
         ) else { return }
 
+        var pendingCR3: [PendingCR3] = []
         for case let rawURL as URL in e {
             let rv = try? rawURL.resourceValues(forKeys: Set(scanKeys))
             let url = rawURL.standardizedFileURL
@@ -843,35 +852,37 @@ public enum BackupPlanner {
                 continue
             }
 
-            var frameKey: String?
-            if isCR3 {
-                let ins: Inspection?
-                if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), cached.header != .crxpStub {
-                    ins = cached
-                } else {
-                    ins = try? CR3Inspector.inspect(url: url)
-                }
-                guard let ins else {
-                    skipped.append(.init(relativePath: relPath, reason: .damagedCR3))
-                    continue
-                }
-                switch ins.health {
-                case .intact:
-                    frameKey = ins.key?.description
-                case .proxyStub:
-                    skipped.append(.init(relativePath: relPath, reason: .proxyStub))
-                    continue
-                case .corrupt, .truncated, .notCR3:
-                    skipped.append(.init(relativePath: relPath, reason: .damagedCR3))
-                    continue
-                }
-            }
-
             let inode = fileInode(url)
             if let reason = profile.validateEntry(relativePath: relPath, size: size) {
                 incompatiblePaths.append(reason)
                 continue
             }
+
+            if isCR3 {
+                if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), cached.header != .crxpStub {
+                    switch cached.health {
+                    case .intact:
+                        let ck = canonicalKey(relPath)
+                        if let existing = entries[ck], existing.relativePath != relPath {
+                            incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(relPath)'")
+                            continue
+                        }
+                        entries[ck] = FileEntry(
+                            relativePath: relPath, canonicalKey: ck, url: url,
+                            size: size, mtime: mtime, inode: inode,
+                            isCR3: true, isSQLiteSessionDB: false, frameKey: cached.key?.description
+                        )
+                    case .proxyStub:
+                        skipped.append(.init(relativePath: relPath, reason: .proxyStub))
+                    case .corrupt, .truncated, .notCR3:
+                        skipped.append(.init(relativePath: relPath, reason: .damagedCR3))
+                    }
+                } else {
+                    pendingCR3.append(PendingCR3(relativePath: relPath, url: url, size: size, mtime: mtime, inode: inode))
+                }
+                continue
+            }
+
             let ck = canonicalKey(relPath)
             if let existing = entries[ck], existing.relativePath != relPath {
                 incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(relPath)'")
@@ -880,9 +891,141 @@ public enum BackupPlanner {
             entries[ck] = FileEntry(
                 relativePath: relPath, canonicalKey: ck, url: url,
                 size: size, mtime: mtime, inode: inode,
-                isCR3: isCR3, isSQLiteSessionDB: isDB, frameKey: frameKey
+                isCR3: false, isSQLiteSessionDB: isDB, frameKey: nil
             )
         }
+
+        if !pendingCR3.isEmpty {
+            let sortedPending = pendingCR3.sorted { $0.relativePath < $1.relativePath }
+            final class InspectBox: @unchecked Sendable {
+                let lock = NSLock()
+                var nextIndex = 0
+                var results: [Int: Inspection?] = [:]
+            }
+            let box = InspectBox()
+            let maxWorkers = sourceProfile.isRotational ? 1 : (sourceProfile.isLocal ? min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)) : 2)
+            let workers = min(maxWorkers, sortedPending.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while true {
+                    box.lock.lock()
+                    let idx = box.nextIndex
+                    if idx >= sortedPending.count {
+                        box.lock.unlock()
+                        return
+                    }
+                    box.nextIndex += 1
+                    box.lock.unlock()
+
+                    let item = sortedPending[idx]
+                    let ins = try? CR3Inspector.inspect(url: item.url)
+                    box.lock.lock()
+                    box.results[idx] = ins
+                    box.lock.unlock()
+                }
+            }
+
+            var toCache: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)] = []
+            toCache.reserveCapacity(sortedPending.count)
+            for (idx, item) in sortedPending.enumerated() {
+                guard let ins = box.results[idx] ?? nil else {
+                    skipped.append(.init(relativePath: item.relativePath, reason: .damagedCR3))
+                    continue
+                }
+                if ins.header != .crxpStub {
+                    toCache.append((item.url.path, item.size, item.mtime, ins))
+                }
+                switch ins.health {
+                case .intact:
+                    let ck = canonicalKey(item.relativePath)
+                    if let existing = entries[ck], existing.relativePath != item.relativePath {
+                        incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(item.relativePath)'")
+                        continue
+                    }
+                    entries[ck] = FileEntry(
+                        relativePath: item.relativePath, canonicalKey: ck, url: item.url,
+                        size: item.size, mtime: item.mtime, inode: item.inode,
+                        isCR3: true, isSQLiteSessionDB: false, frameKey: ins.key?.description
+                    )
+                case .proxyStub:
+                    skipped.append(.init(relativePath: item.relativePath, reason: .proxyStub))
+                case .corrupt, .truncated, .notCR3:
+                    skipped.append(.init(relativePath: item.relativePath, reason: .damagedCR3))
+                }
+            }
+            if !toCache.isEmpty {
+                store?.storeInspections(toCache)
+            }
+        }
+    }
+
+    private struct PendingCR3: Sendable {
+        let relativePath: String
+        let url: URL
+        let size: UInt64
+        let mtime: Double
+        let inode: UInt64?
+    }
+
+    /// Inspects orphaned destination CR3s in parallel (reusing & populating `file_cache`) strictly for rename matching.
+    private static func inspectDestinationCR3s(_ orphans: [FileEntry], store: IndexStore?) -> [FileEntry] {
+        var resolved = orphans
+        var uncachedIndices: [Int] = []
+        for i in resolved.indices {
+            let o = resolved[i]
+            if let cached = store?.cachedInspection(path: o.url.path, size: o.size, mtime: o.mtime), cached.header != .crxpStub {
+                if cached.health == .intact {
+                    resolved[i].frameKey = cached.key?.description
+                }
+            } else {
+                uncachedIndices.append(i)
+            }
+        }
+        guard !uncachedIndices.isEmpty else { return resolved }
+
+        final class OrphanInspectBox: @unchecked Sendable {
+            let lock = NSLock()
+            var nextPos = 0
+            var inspections: [(index: Int, inspection: Inspection)] = []
+        }
+        let box = OrphanInspectBox()
+        let snapshot = resolved
+        let indices = uncachedIndices
+        let workers = min(8, max(1, ProcessInfo.processInfo.activeProcessorCount), indices.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            while true {
+                box.lock.lock()
+                let pos = box.nextPos
+                if pos >= indices.count {
+                    box.lock.unlock()
+                    return
+                }
+                box.nextPos += 1
+                box.lock.unlock()
+
+                let idx = indices[pos]
+                let o = snapshot[idx]
+                if let ins = try? CR3Inspector.inspect(url: o.url) {
+                    box.lock.lock()
+                    box.inspections.append((idx, ins))
+                    box.lock.unlock()
+                }
+            }
+        }
+
+        var toCache: [(path: String, size: UInt64, mtime: Double, inspection: Inspection)] = []
+        for (idx, ins) in box.inspections {
+            let o = resolved[idx]
+            if ins.header != .crxpStub {
+                toCache.append((o.url.path, o.size, o.mtime, ins))
+            }
+            if ins.health == .intact {
+                resolved[idx].frameKey = ins.key?.description
+            }
+        }
+        if !toCache.isEmpty {
+            store?.storeInspections(toCache)
+        }
+        return resolved
     }
 
     private static func scanDestination(
@@ -932,20 +1075,11 @@ public enum BackupPlanner {
             let isCR3 = url.pathExtension.lowercased() == "cr3"
             let isDB = url.pathExtension.lowercased() == "cosessiondb"
 
-            var frameKey: String?
-            if isCR3 {
-                if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), cached.header != .crxpStub {
-                    frameKey = cached.key?.description
-                } else if let ins = try? CR3Inspector.inspect(url: url), ins.health == .intact {
-                    frameKey = ins.key?.description
-                }
-            }
-
             let ck = canonicalKey(relPath)
             entries[ck] = FileEntry(
                 relativePath: relPath, canonicalKey: ck, url: url,
                 size: size, mtime: mtime, inode: fileInode(url),
-                isCR3: isCR3, isSQLiteSessionDB: isDB, frameKey: frameKey
+                isCR3: isCR3, isSQLiteSessionDB: isDB, frameKey: nil
             )
         }
     }
@@ -1259,7 +1393,7 @@ public enum BackupSyncer {
             store?.recordBackupHashes(destinationID: plan.destination.id, h)
         }
 
-        func recordCompletedCopy(_ c: PipelinedVerifier.CompletedCommit, wasCloned: Bool = false) {
+        func recordCompletedCopy(_ c: PipelinedVerifier.CompletedCommit, wasCloned: Bool = false, countProgress: Bool = true) {
             shared.lock.lock()
             if !c.datesPreserved { result.datesNotPreserved = true }
             if c.metadataDegraded { result.metadataDegraded = true }
@@ -1284,7 +1418,7 @@ public enum BackupSyncer {
             shared.lock.unlock()
 
             noteTouchedParent(c.item.relativePath, c.item.destinationURL)
-            addProgressFiles(1)
+            if countProgress { addProgressFiles(1) }
             audit?.append(.init(
                 action: wasCloned ? "backup-clone" : "backup-copy",
                 source: c.item.sourceURL.path,
@@ -1356,6 +1490,10 @@ public enum BackupSyncer {
 
             let workerCount = min(tuning.smallFileWorkers, smallCopies.count)
             let batchSize = tuning.smallFileFlushBatch
+            // On APFS, a single F_BARRIERFSYNC orders the entire volume's copy-on-write transaction log,
+            // avoiding per-file SCSI/NVMe barrier stalls on external SSDs and RAIDs. On non-APFS volumes
+            // (ExFAT, FAT32, HFS+, SMB), flush each staged file individually before closing.
+            let isAPFS = plan.volumeProfile.filesystemType.lowercased() == "apfs"
             let chunks: [[BackupSyncPlan.CopyItem]] = stride(from: 0, to: smallCopies.count, by: batchSize).map {
                 Array(smallCopies[$0..<min($0 + batchSize, smallCopies.count)])
             }
@@ -1400,6 +1538,7 @@ public enum BackupSyncer {
                             if let staged = try copySmallFileToStaging(
                                 item: item,
                                 allowClone: canSameVolumeClone,
+                                perFileFlush: !isAPFS,
                                 policy: plan.policy,
                                 gate: gate,
                                 shouldStop: shouldStop
@@ -1419,38 +1558,78 @@ public enum BackupSyncer {
                     }
                 }
 
-                // Verify, apply metadata, and atomically commit each staged file in this batch.
-                for entry in box.staged {
-                    if box.disconnected || box.interrupted {
-                        unlink(entry.tmpURL.path)
-                        continue
+                // On APFS, issue a single volume transaction barrier for the 64-file batch before verifying & committing.
+                if isAPFS && !box.disconnected && !box.interrupted,
+                   let lastNonCloned = box.staged.last(where: { !$0.wasCloned }) {
+                    let flushFD = open(lastNonCloned.tmpURL.path, O_RDONLY | O_NOFOLLOW)
+                    if flushFD >= 0 {
+                        try? PosixIOHints.flushDescriptor(flushFD, strict: false)
+                        close(flushFD)
                     }
-                    let job = PipelinedVerifier.PendingCommit(
-                        item: entry.item,
-                        tmpURL: entry.tmpURL,
-                        expectedHash: entry.hash,
-                        copiedBytes: entry.item.sourceSize,
-                        resumeModeWasZeroReread: false,
-                        resumeModeWasStride: false,
-                        archiveExisting: { existingURL in
-                            if plan.policy.archiveReplacedFiles {
-                                try archiveFile(existingURL, entry.item.relativePath)
+                }
+
+                // Verify, apply metadata, and atomically commit staged files in parallel across the batch workers.
+                if box.disconnected || box.interrupted {
+                    for entry in box.staged { unlink(entry.tmpURL.path) }
+                } else if !box.staged.isEmpty {
+                    let stagedSnapshot = box.staged
+                    final class CommitBox: @unchecked Sendable {
+                        let lock = NSLock()
+                        var nextIndex = 0
+                        var completed: [(PipelinedVerifier.CompletedCommit, Bool)] = []
+                        var disconnected = false
+                        var errors: [String] = []
+                    }
+                    let cbox = CommitBox()
+                    let commitWorkers = min(workerCount, stagedSnapshot.count)
+                    DispatchQueue.concurrentPerform(iterations: commitWorkers) { _ in
+                        while true {
+                            cbox.lock.lock()
+                            let idx = cbox.nextIndex
+                            if cbox.disconnected || idx >= stagedSnapshot.count {
+                                cbox.lock.unlock()
+                                return
+                            }
+                            cbox.nextIndex += 1
+                            cbox.lock.unlock()
+
+                            let entry = stagedSnapshot[idx]
+                            let job = PipelinedVerifier.PendingCommit(
+                                item: entry.item,
+                                tmpURL: entry.tmpURL,
+                                expectedHash: entry.hash,
+                                copiedBytes: entry.item.sourceSize,
+                                resumeModeWasZeroReread: false,
+                                resumeModeWasStride: false,
+                                archiveExisting: { existingURL in
+                                    if plan.policy.archiveReplacedFiles {
+                                        try archiveFile(existingURL, entry.item.relativePath)
+                                    }
+                                }
+                            )
+                            switch PipelinedVerifier.verifyAndCommit(
+                                job, profile: plan.volumeProfile, tuning: tuning,
+                                destinationID: plan.destination.id, store: store
+                            ) {
+                            case .success(let committed):
+                                addProgressFiles(1)
+                                cbox.lock.lock()
+                                cbox.completed.append((committed, entry.wasCloned))
+                                cbox.lock.unlock()
+                            case .failure(let error):
+                                let disc = checkDisconnected(error)
+                                cbox.lock.lock()
+                                if disc { cbox.disconnected = true }
+                                else { cbox.errors.append("\(entry.item.relativePath): \(error.localizedDescription)") }
+                                cbox.lock.unlock()
                             }
                         }
-                    )
-                    switch PipelinedVerifier.verifyAndCommit(
-                        job, profile: plan.volumeProfile, tuning: tuning,
-                        destinationID: plan.destination.id, store: store
-                    ) {
-                    case .success(let committed):
-                        recordCompletedCopy(committed, wasCloned: entry.wasCloned)
-                    case .failure(let error):
-                        if checkDisconnected(error) {
-                            result.disconnected = true
-                        } else {
-                            result.errors.append("\(entry.item.relativePath): \(error.localizedDescription)")
-                        }
                     }
+                    for (committed, wasCloned) in cbox.completed {
+                        recordCompletedCopy(committed, wasCloned: wasCloned, countProgress: false)
+                    }
+                    if cbox.disconnected { result.disconnected = true }
+                    if !cbox.errors.isEmpty { result.errors.append(contentsOf: cbox.errors) }
                 }
 
                 if box.disconnected { result.disconnected = true; break }
@@ -1473,8 +1652,12 @@ public enum BackupSyncer {
                 profile: plan.volumeProfile,
                 tuning: tuning,
                 destinationID: plan.destination.id,
-                store: store
+                store: store,
+                onComplete: { _ in
+                    addProgressFiles(1)
+                }
             )
+            var submittedToVerifier = false
 
             for item in largeCopies {
                 if stopped() { result.interrupted = true; break }
@@ -1555,6 +1738,7 @@ public enum BackupSyncer {
                                     }
                                 }
                             )
+                            submittedToVerifier = true
                             verifier.submit(job, synchronous: !tuning.pipelineVerification)
                         }
                         break
@@ -1586,9 +1770,12 @@ public enum BackupSyncer {
             }
 
             // Drain all pipelined verification & commit jobs before moving to Phase 3.
+            if submittedToVerifier && tuning.pipelineVerification {
+                emit("Verifying files", nil)
+            }
             let verified = verifier.waitAll()
             for committed in verified.completed {
-                recordCompletedCopy(committed)
+                recordCompletedCopy(committed, countProgress: false)
             }
             for (item, error) in verified.errors {
                 if checkDisconnected(error) {
@@ -1940,7 +2127,7 @@ public enum BackupSyncer {
                     if lane.fd >= 0 {
                         if !interrupted && !sourceMutated && lane.failedError == nil {
                             do {
-                                try PosixIOHints.flushDescriptor(lane.fd, strict: true)
+                                try PosixIOHints.flushDescriptor(lane.fd, strict: false)
                             } catch {
                                 if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
                                     lane.disconnected = true
@@ -2105,6 +2292,7 @@ public enum BackupSyncer {
     private static func copySmallFileToStaging(
         item: BackupSyncPlan.CopyItem,
         allowClone: Bool,
+        perFileFlush: Bool,
         policy: BackupSyncPolicy,
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?
@@ -2185,7 +2373,9 @@ public enum BackupSyncer {
                             }
                         }
                     }
-                    try PosixIOHints.flushDescriptor(outFD, strict: false)
+                    if perFileFlush {
+                        try PosixIOHints.flushDescriptor(outFD, strict: false)
+                    }
                 } catch {
                     close(outFD)
                     unlink(tmpURL.path)
@@ -2514,7 +2704,9 @@ public enum BackupSyncer {
             }
 
             if outFD >= 0 {
-                try PosixIOHints.flushDescriptor(outFD, strict: !interrupted)
+                // F_BARRIERFSYNC orders all F_NOCACHE writes strictly before read-back verify & atomic rename
+                // without draining the external SSD's full NVMe queue per file; Phase 4 fsyncs touched dirs with F_FULLFSYNC.
+                try PosixIOHints.flushDescriptor(outFD, strict: false)
                 close(outFD); outFD = -1
             }
         } catch {
