@@ -1417,15 +1417,7 @@ public enum BackupSyncer {
                 }
                 grp.wait()
 
-                // Single batched durability barrier for this 64-file batch, then verify + metadata + atomic rename.
-                if !box.disconnected && !box.interrupted,
-                   let lastNonCloned = box.staged.last(where: { !$0.wasCloned }) {
-                    let flushFD = open(lastNonCloned.tmpURL.path, O_RDONLY | O_NOFOLLOW)
-                    if flushFD >= 0 {
-                        try? PosixIOHints.flushDescriptor(flushFD, strict: false)
-                        close(flushFD)
-                    }
-                }
+                // Verify, apply metadata, and atomically commit each staged file in this batch.
                 for entry in box.staged {
                     if box.disconnected || box.interrupted {
                         unlink(entry.tmpURL.path)
@@ -1844,11 +1836,13 @@ public enum BackupSyncer {
                         try fm.createDirectory(at: t.item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
                         guard fd >= 0 else { throw ParityError.io("Create staging file", errno) }
+                        lane.fd = fd
                         if tuning.largeFileUncached { _ = fcntl(fd, F_NOCACHE, 1) }
                         if tuning.usePreallocate && srcSize > 0 { try PosixIOHints.preallocate(fd: fd, byteCount: srcSize) }
-                        lane.fd = fd
                         lanes.append(lane)
                     } catch {
+                        if lane.fd >= 0 { close(lane.fd); lane.fd = -1 }
+                        unlink(tmpURL.path)
                         lane.failedError = error
                         if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: t.plan.backupRoot) == nil {
                             lane.disconnected = true
@@ -2187,6 +2181,7 @@ public enum BackupSyncer {
                             }
                         }
                     }
+                    try PosixIOHints.flushDescriptor(outFD, strict: false)
                 } catch {
                     close(outFD)
                     unlink(tmpURL.path)

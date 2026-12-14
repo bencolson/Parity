@@ -265,8 +265,9 @@ public final class ThroughputEstimator: @unchecked Sendable {
 // MARK: - Low-Level POSIX Performance Helpers
 
 enum PosixIOHints {
-    /// Preallocates contiguous (or non-contiguous fallback) blocks on local filesystems before slab 0.
-    /// Throws `ENOSPC` immediately if the filesystem cannot satisfy the allocation.
+    /// Advisory preallocation of contiguous (or non-contiguous fallback) blocks on local filesystems before slab 0.
+    /// Unsupported filesystems (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`) return cleanly so regular writes proceed;
+    /// space and I/O errors (`ENOSPC`, `EIO`, `ENXIO`, `EDQUOT`, etc.) throw immediately.
     static func preallocate(fd: Int32, byteCount: UInt64) throws {
         guard byteCount > 0 else { return }
         var store = fstore_t(
