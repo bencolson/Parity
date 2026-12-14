@@ -737,35 +737,61 @@ public final class AuditLog: @unchecked Sendable {
         public var frameKey: String?
         public var xxh64: String?
         public var note: String?
+        /// Bytes written, where the operation copied data.
+        public var bytes: UInt64?
 
         public init(at: Date = Date(), action: String, cardID: String? = nil, source: String? = nil,
-                    destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil) {
+                    destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil,
+                    bytes: UInt64? = nil) {
             self.at = at; self.action = action; self.cardID = cardID; self.source = source
             self.destination = destination; self.frameKey = frameKey; self.xxh64 = xxh64; self.note = note
+            self.bytes = bytes
         }
     }
 
+    /// Machine-readable log, one JSON object per line.
     public let url: URL
-    private let lock = NSLock()
+    /// Daily human-readable logs (`TransferLog`) kept with the app's data.
+    public let logsDirectory: URL?
+    /// A second copy of the human-readable log, e.g. inside a backup drive's `_Parity` folder.
+    public let mirrorLogsDirectory: URL?
+    private let lock: NSLock
 
-    public init(directory: URL = IndexStore.defaultDirectory) {
+    public init(directory: URL = IndexStore.defaultDirectory, writesTransferLog: Bool = true) {
         url = directory.appendingPathComponent("audit.jsonl")
+        logsDirectory = writesTransferLog ? directory.appendingPathComponent(TransferLog.folderName, isDirectory: true) : nil
+        mirrorLogsDirectory = nil
+        lock = NSLock()
+    }
+
+    private init(url: URL, logsDirectory: URL?, mirror: URL?, lock: NSLock) {
+        self.url = url; self.logsDirectory = logsDirectory; self.mirrorLogsDirectory = mirror; self.lock = lock
+    }
+
+    /// The same log, also writing its human-readable lines under `directory` (nil: no mirror).
+    public func mirrored(to directory: URL?) -> AuditLog {
+        AuditLog(url: url, logsDirectory: logsDirectory, mirror: directory, lock: lock)
     }
 
     public func append(_ e: Entry) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard var line = try? enc.encode(e) else { return }
-        line.append(0x0A)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        if var line = try? enc.encode(e) {
+            line.append(0x0A)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: line)
+                try? h.synchronize()
+                try? h.close()
+            }
         }
-        guard let h = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? h.close() }
-        _ = try? h.seekToEnd()
-        try? h.write(contentsOf: line)
-        try? h.synchronize()
+        lock.unlock()
+        if let logsDirectory { TransferLog.write(e, to: logsDirectory) }
+        if let mirrorLogsDirectory { TransferLog.write(e, to: mirrorLogsDirectory) }
     }
 }
