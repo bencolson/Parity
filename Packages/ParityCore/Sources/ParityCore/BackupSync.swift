@@ -560,11 +560,13 @@ public enum BackupPlanner {
         // 7. Scan primary tree (detecting case/Unicode collisions and filesystem incompatibilities).
         var primaryEntries: [String: FileEntry] = [:] // canonicalKey -> FileEntry
         var skipped: [BackupSyncPlan.SkippedItem] = []
+        var skippedPrimaryFrameKeys = Set<String>()
         var incompatiblePaths: [String] = []
         var preflightWarnings: [String] = []
         scanPrimary(
             root: primaryRoot, store: store, policy: policy, sourceProfile: sourceProfile, profile: profile, now: now,
             canonicalKey: canonicalKey, entries: &primaryEntries, skipped: &skipped,
+            skippedPrimaryFrameKeys: &skippedPrimaryFrameKeys,
             incompatiblePaths: &incompatiblePaths
         )
         if !incompatiblePaths.isEmpty {
@@ -803,7 +805,7 @@ public enum BackupPlanner {
             ))
         }
 
-        let primaryFrameKeys = Set(primaryEntries.values.compactMap(\.frameKey))
+        let primaryFrameKeys = Set(primaryEntries.values.compactMap(\.frameKey)).union(skippedPrimaryFrameKeys)
         for orphan in orphanedDestinations where !matchedOrphanKeys.contains(orphan.canonicalKey) {
             let archivePath = orphan.archivePath ?? orphan.relativePath
             let frameKey = orphan.isCR3 ? orphanCR3FrameKeyByCanonical[orphan.canonicalKey] : nil
@@ -905,6 +907,7 @@ public enum BackupPlanner {
         canonicalKey: (String) -> String,
         entries: inout [String: FileEntry],
         skipped: inout [BackupSyncPlan.SkippedItem],
+        skippedPrimaryFrameKeys: inout Set<String>,
         incompatiblePaths: inout [String]
     ) {
         let rootParts = root.pathComponents
@@ -939,22 +942,32 @@ public enum BackupPlanner {
             guard rv?.isRegularFile == true else { continue }
             if BackupExclusions.shouldSkipFile(name: name) { continue }
 
-            // Skip offline/dataless cloud placeholders without forcing a download.
-            if ProjectScanner.isDataless(url) {
-                skipped.append(.init(relativePath: relPath, reason: .offlinePlaceholder))
-                continue
-            }
-
             let size = UInt64(max(0, rv?.fileSize ?? 0))
             let mtime = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
             let isCR3 = url.pathExtension.lowercased() == "cr3"
             let isDB = url.pathExtension.lowercased() == "cosessiondb"
+
+            // Skip offline/dataless cloud placeholders without forcing a download.
+            if ProjectScanner.isDataless(url) {
+                if isCR3, let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), let fk = cached.key?.description {
+                    skippedPrimaryFrameKeys.insert(fk)
+                }
+                skipped.append(.init(relativePath: relPath, reason: .offlinePlaceholder))
+                continue
+            }
 
             // Skip files currently being written (within settleWindow), except `.cosessiondb` which uses SQLite backup.
             // Only a window around "now" counts: a file stamped far in the future (wrong camera/NAS clock)
             // is not being written, and treating it as settling would keep it out of the backup forever.
             let age = now.timeIntervalSince1970 - mtime
             if !isDB, policy.settleWindow > 0, age < policy.settleWindow, age > -policy.settleWindow {
+                if isCR3 {
+                    if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), let fk = cached.key?.description {
+                        skippedPrimaryFrameKeys.insert(fk)
+                    } else if let ins = try? CR3Inspector.inspect(url: url), let fk = ins.key?.description {
+                        skippedPrimaryFrameKeys.insert(fk)
+                    }
+                }
                 skipped.append(.init(relativePath: relPath, reason: .settling))
                 continue
             }
@@ -980,8 +993,10 @@ public enum BackupPlanner {
                             isCR3: true, isSQLiteSessionDB: false, frameKey: cached.key?.description
                         )
                     case .proxyStub:
+                        if let fk = cached.key?.description { skippedPrimaryFrameKeys.insert(fk) }
                         skipped.append(.init(relativePath: relPath, reason: .proxyStub))
                     case .corrupt, .truncated, .notCR3:
+                        if let fk = cached.key?.description { skippedPrimaryFrameKeys.insert(fk) }
                         skipped.append(.init(relativePath: relPath, reason: .damagedCR3))
                     }
                 } else {
@@ -1054,8 +1069,10 @@ public enum BackupPlanner {
                         isCR3: true, isSQLiteSessionDB: false, frameKey: ins.key?.description
                     )
                 case .proxyStub:
+                    if let fk = ins.key?.description { skippedPrimaryFrameKeys.insert(fk) }
                     skipped.append(.init(relativePath: item.relativePath, reason: .proxyStub))
                 case .corrupt, .truncated, .notCR3:
+                    if let fk = ins.key?.description { skippedPrimaryFrameKeys.insert(fk) }
                     skipped.append(.init(relativePath: item.relativePath, reason: .damagedCR3))
                 }
             }

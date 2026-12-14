@@ -215,6 +215,13 @@ struct MenuPanel: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+                    if wrong.reason == .externalCopyOfMaster {
+                        Button("Use as Master") {
+                            model.dismissWrongSessionAlert()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
         }

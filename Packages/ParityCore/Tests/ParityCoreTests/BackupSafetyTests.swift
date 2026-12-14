@@ -548,6 +548,63 @@ struct BackupSafetyTests {
 
         // 5. sessionDatabaseURL locates the .cosessiondb file.
         #expect(BackupSessionGuard.sessionDatabaseURL(in: localMasterURL)?.lastPathComponent == "ClientShoot.cosessiondb")
+
+        // 6. Namesake external session with completely disjoint captures is NOT misclassified as a backup copy.
+        let disjointExternalURL = tmp.appendingPathComponent("ExternalC/ClientShoot", isDirectory: true)
+        try fm.createDirectory(at: localMasterURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: disjointExternalURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try Data("sqlite".utf8).write(to: disjointExternalURL.appendingPathComponent("ClientShoot.cosessiondb"))
+        try Data("a".utf8).write(to: localMasterURL.appendingPathComponent("Capture/DAY1_0001.CR3"))
+        try Data("b".utf8).write(to: disjointExternalURL.appendingPathComponent("Capture/DAY2_9001.CR3"))
+        let m5 = BackupSessionGuard.classify(
+            openedSession: SessionRef(url: disjointExternalURL),
+            configuredBackups: [],
+            knownMasterSessions: [localMaster],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m5 == nil)
+
+        // 7. External copy sharing captures with one of two same-named local masters picks the overlapping master.
+        let otherLocalURL = tmp.appendingPathComponent("LocalOther/ClientShoot", isDirectory: true)
+        try fm.createDirectory(at: otherLocalURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try Data("sqlite".utf8).write(to: otherLocalURL.appendingPathComponent("ClientShoot.cosessiondb"))
+        try Data("b".utf8).write(to: otherLocalURL.appendingPathComponent("Capture/DAY2_9001.CR3"))
+        let m6 = BackupSessionGuard.classify(
+            openedSession: SessionRef(url: disjointExternalURL),
+            configuredBackups: [],
+            knownMasterSessions: [localMaster, SessionRef(url: otherLocalURL)],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m6?.reason == .externalCopyOfMaster)
+        #expect(m6?.expectedMaster == SessionRef(url: otherLocalURL))
+    }
+
+    @Test func skippedPrimaryCR3AtDifferentPathPreventsFalseBackupOnlyFlag() throws {
+        let f = try makeFixture("ShootSkippedPrimary")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+
+        let raw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:04 13:00:00", fileNumber: 1000801, payloadSize: 64 << 10, seed: 801))
+        try fm.createDirectory(at: f.primary.appendingPathComponent("Selects"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: f.backup.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+
+        // Frame moved to Selects/ on primary and is still within settleWindow (fresh mtime),
+        // while the backup still has it at Capture/IMG_0801.CR3.
+        let primarySelect = f.primary.appendingPathComponent("Selects/IMG_0801.CR3")
+        let backupCapture = f.backup.appendingPathComponent("Capture/IMG_0801.CR3")
+        try raw.write(to: primarySelect)
+        try raw.write(to: backupCapture)
+
+        let plan = BackupPlanner.plan(
+            primarySession: f.session,
+            destination: f.dest,
+            store: f.store,
+            policy: BackupSyncPolicy(settleWindow: 60),
+            now: Date()
+        )
+        #expect(plan.skipped.contains { $0.relativePath == "Selects/IMG_0801.CR3" && $0.reason == .settling })
+        #expect(!plan.requiresBackupOnlyConfirmation)
+        #expect(plan.backupOnlyCaptureArchives.isEmpty)
     }
 
     @Test func backupOnlyCapturesDetectedAndHeldAcrossExecuteAndFanout() throws {

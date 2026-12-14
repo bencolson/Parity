@@ -232,11 +232,37 @@ public enum BackupSessionGuard {
             }
         }
 
-        let sortedCandidates = candidatesByPath.values.sorted { $0.url.path < $1.url.path }
-        if let master = sortedCandidates.first(where: { !sessionMatchKeys(for: $0).isDisjoint(with: openedKeys) }) {
+        let nameMatches = candidatesByPath.values.filter { !sessionMatchKeys(for: $0).isDisjoint(with: openedKeys) }
+        guard !nameMatches.isEmpty else { return nil }
+
+        // Corroborate external copies when both sessions already hold captures: if both have CR3s
+        // under Capture/Selects with zero overlapping filenames, treat the external session as a
+        // separate namesake shoot rather than a backup copy of the local master. When multiple local
+        // masters share a name, prefer the one with the strongest capture overlap (then newest DB).
+        let openedCR3Names = shallowCR3Filenames(in: openedSession.url)
+        var scored: [(master: SessionRef, overlap: Int, dbMtime: TimeInterval)] = []
+        for candidate in nameMatches {
+            let masterCR3Names = shallowCR3Filenames(in: candidate.url)
+            let overlap = openedCR3Names.intersection(masterCR3Names).count
+            if !openedCR3Names.isEmpty && !masterCR3Names.isEmpty && overlap == 0 {
+                continue
+            }
+            let dbMtime: TimeInterval = {
+                guard let db = sessionDatabaseURL(in: candidate.url),
+                      let d = (try? db.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) else { return 0 }
+                return d.timeIntervalSince1970
+            }()
+            scored.append((candidate, overlap, dbMtime))
+        }
+
+        if let best = scored.max(by: { a, b in
+            if a.overlap != b.overlap { return a.overlap < b.overlap }
+            if a.dbMtime != b.dbMtime { return a.dbMtime < b.dbMtime }
+            return a.master.url.path > b.master.url.path
+        }) {
             return WrongSessionMatch(
                 openedSession: openedSession,
-                expectedMaster: master,
+                expectedMaster: best.master,
                 matchedDestination: nil,
                 volumeName: volumeName(for: openedSession.url),
                 reason: .externalCopyOfMaster
@@ -244,6 +270,31 @@ public enum BackupSessionGuard {
         }
 
         return nil
+    }
+
+    /// Collects lowercased CR3 filenames in a session's Capture/Selects trees (bounded for speed).
+    private static func shallowCR3Filenames(in sessionURL: URL, limit: Int = 500) -> Set<String> {
+        let fm = FileManager.default
+        var names = Set<String>()
+        for folder in ["Capture", "Selects"] {
+            let root = sessionURL.appendingPathComponent(folder, isDirectory: true)
+            guard let e = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let url as URL in e {
+                if ProjectScanner.isExcludedFolder(url.lastPathComponent) {
+                    e.skipDescendants()
+                    continue
+                }
+                if url.pathExtension.lowercased() == "cr3" {
+                    names.insert(url.lastPathComponent.lowercased())
+                    if names.count >= limit { return names }
+                }
+            }
+        }
+        return names
     }
 
     private static func canonicalPath(_ url: URL) -> String {

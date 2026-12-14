@@ -93,6 +93,8 @@ final class AppModel {
     /// Raw session Capture One currently reports as open (including a blocked backup session).
     @ObservationIgnored private var rawCaptureOneSessionURL: URL?
     @ObservationIgnored private var lastNotifiedWrongSessionPath: String?
+    /// External-volume sessions the operator explicitly dismissed as standalone masters during this run.
+    @ObservationIgnored private var dismissedExternalSessionPaths: Set<String> = []
     @ObservationIgnored private var notifiedBackupOnlyKeys: [String: Set<String>] = [:]
     var isRecoveringBackupCaptures = false
     var pendingPurges: [String] = []
@@ -393,6 +395,9 @@ final class AppModel {
             return
         }
         guard settings.followCaptureOne || !settings.backupDestinations.isEmpty else {
+            rawCaptureOneSessionURL = nil
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
             return
         }
 
@@ -426,7 +431,7 @@ final class AppModel {
             )
         }.value
 
-        if let match {
+        if let match, !(match.reason == .externalCopyOfMaster && dismissedExternalSessionPaths.contains(match.openedSession.id)) {
             wrongSessionAlert = match
             // Never switch the followed master session to the backup copy; anchor on the expected master if available.
             if c1Session == nil, let expected = match.expectedMaster {
@@ -443,6 +448,16 @@ final class AppModel {
                 c1Session = opened
             }
         }
+    }
+
+    /// Allows the operator to treat an unconfigured external-volume session as a legitimate master session
+    /// for the rest of this run (never dismisses a configured backup destination).
+    func dismissWrongSessionAlert() {
+        guard let alert = wrongSessionAlert, alert.reason == .externalCopyOfMaster else { return }
+        dismissedExternalSessionPaths.insert(alert.openedSession.id)
+        wrongSessionAlert = nil
+        lastNotifiedWrongSessionPath = nil
+        Task { await rescanProject() }
     }
 
     private func notifyWrongSession(_ match: BackupSessionGuard.WrongSessionMatch) {
