@@ -216,6 +216,9 @@ public struct BackupSyncPlan: Sendable, Hashable {
         public var sourceMtime: Double
         public var sourceInode: UInt64?
         public var isOverwrite: Bool
+        /// Overwrite forced because the backup copy failed a checksum comparison although its size and
+        /// date match (it was altered in place). Never resolved as a date-only change.
+        public var isRepair: Bool = false
         public var isSQLiteSessionDB: Bool
         public var isCR3: Bool
         public var frameKey: String?
@@ -327,6 +330,9 @@ public struct BackupSyncPlan: Sendable, Hashable {
 
     public var requiresBulkRemovalConfirmation: Bool
     public var plannedAt: Date
+    /// Set once same-size overwrites have been compared with their backup copies, so a fan-out run
+    /// doesn't compare them again when it hands the remainder to `execute`.
+    var identicalOverwritesResolved = false
 
     /// Orphaned intact, non-trash CR3 captures present on the backup with no copy in the master session.
     public var backupOnlyCaptureArchives: [ArchiveItem] {
@@ -527,6 +533,10 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var metadataDegraded: Bool = false
     public var resumedZeroRereadCount: Int = 0
     public var strideRecoveredCount: Int = 0
+    /// Backup copies re-copied because they failed a checksum comparison.
+    public var repairedCount: Int = 0
+    /// Overwrites skipped because the backup copy was byte-identical; only its dates were corrected.
+    public var datesCorrectedCount: Int = 0
     public var preflightIssue: BackupPreflightIssue?
     public var bulkRemovalBlocked: Bool = false
     public var backupOnlyBlocked: Bool = false
@@ -747,6 +757,16 @@ public enum BackupPlanner {
 
         let partials = store?.backupPartials(destinationID: destination.id) ?? [:]
         let manifest = store?.backupManifest(destinationID: destination.id) ?? [:]
+        let frameChecks = store?.backupHashes(destinationID: destination.id) ?? [:]
+        let fileChecks = store?.backupFileChecks(destinationID: destination.id) ?? [:]
+        /// True when a checksum comparison found this backup copy differs from the session copy and
+        /// neither file has changed since: it was altered without its size or date changing.
+        func hasKnownMismatch(_ src: FileEntry, _ dst: FileEntry) -> Bool {
+            let record = src.isCR3 ? src.frameKey.flatMap { frameChecks[$0] } : fileChecks[src.relativePath]
+            guard let record, !record.matched,
+                  let ps = FileStamp.of(src.url), let bs = FileStamp.of(dst.url) else { return false }
+            return record.isCurrent(primary: ps, backup: bs)
+        }
         var activePartialPaths = Set<String>()
 
         // Primary files skipped this pass (settling, damaged/stub CR3, offline placeholder, symlink) still
@@ -785,7 +805,8 @@ public enum BackupPlanner {
                 } else {
                     needsUpdate = src.size != dst.size || abs(src.mtime - dst.mtime) > effectiveTolerance
                 }
-                if needsUpdate {
+                let isRepair = !needsUpdate && !src.isSQLiteSessionDB && hasKnownMismatch(src, dst)
+                if needsUpdate || isRepair {
                     let dstURL = backupRoot.appendingPathComponent(src.relativePath)
                     let remaining = remainingBytes(
                         for: src, destinationURL: dstURL, destinationID: destination.id,
@@ -799,6 +820,7 @@ public enum BackupPlanner {
                         sourceMtime: src.mtime,
                         sourceInode: src.inode,
                         isOverwrite: true,
+                        isRepair: isRepair,
                         isSQLiteSessionDB: src.isSQLiteSessionDB,
                         isCR3: src.isCR3,
                         frameKey: src.frameKey,
@@ -1477,7 +1499,7 @@ public enum BackupSyncer {
     /// - Path C: Page-aligned `AlignedSlabPool` streaming with `F_PREALLOCATE`, `F_RDADVISE`, two-mode
     ///   resumable checkpoints, and pipelined 1.5× uncached read-back verification on distinct SSDs.
     public static func execute(
-        plan: BackupSyncPlan,
+        plan inputPlan: BackupSyncPlan,
         store: IndexStore?,
         audit: AuditLog?,
         allowBulkRemoval: Bool = false,
@@ -1489,7 +1511,7 @@ public enum BackupSyncer {
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
-        var result = BackupSyncResult(destination: plan.destination)
+        var result = BackupSyncResult(destination: inputPlan.destination)
 
         func stopped() -> Bool {
             if let gate {
@@ -1498,38 +1520,51 @@ public enum BackupSyncer {
             return shouldStop?() == true
         }
 
-        if let issue = plan.preflightIssue {
+        if let issue = inputPlan.preflightIssue {
             result.preflightIssue = issue
             result.finishedAt = Date()
             return result
         }
         if let approval {
-            if !approval.approves(plan) {
+            if !approval.approves(inputPlan) {
                 result.confirmationBlocked = true
-                result.backupOnlyBlocked = plan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(plan)
-                result.bulkRemovalBlocked = plan.requiresBulkRemovalConfirmation && !approval.approvesArchives(plan)
+                result.backupOnlyBlocked = inputPlan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(inputPlan)
+                result.bulkRemovalBlocked = inputPlan.requiresBulkRemovalConfirmation && !approval.approvesArchives(inputPlan)
                 result.finishedAt = Date()
                 return result
             }
         } else {
-            if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
+            if inputPlan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
                 result.backupOnlyBlocked = true
                 result.confirmationBlocked = true
                 result.finishedAt = Date()
                 return result
             }
-            if plan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
+            if inputPlan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
                 result.bulkRemovalBlocked = true
                 result.confirmationBlocked = true
                 result.finishedAt = Date()
                 return result
             }
-            if plan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges {
+            if inputPlan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges {
                 result.confirmationBlocked = true
                 result.finishedAt = Date()
                 return result
             }
         }
+
+        // Backup copies rewritten with identical bytes but new dates (a Finder copy, a sync tool that
+        // doesn't keep dates) only need their dates corrected, not a full copy plus an archived duplicate.
+        // Runs only once the plan is cleared to run (after the holds above).
+        var prepared = inputPlan
+        if !inputPlan.identicalOverwritesResolved {
+            let resolved = resolveIdenticalOverwrites(
+                inputPlan, store: store, audit: audit,
+                shouldStop: { (gate.map { !$0.waitIfPaused() } ?? false) || shouldStop?() == true }, progress: progress)
+            prepared = resolved.plan
+            result.datesCorrectedCount = resolved.corrected
+        }
+        let plan = prepared
 
         let fm = FileManager.default
         let backupRoot = plan.backupRoot
@@ -1721,13 +1756,16 @@ public enum BackupSyncer {
 
         var manifestBatch: [BackupManifestRecord] = []
         var hashBatch: [String: BackupHashRecord] = [:]
+        var fileCheckBatch: [String: BackupHashRecord] = [:]
         func flushStoreBatches() {
             shared.lock.lock()
             let m = manifestBatch; manifestBatch.removeAll()
             let h = hashBatch; hashBatch.removeAll()
+            let f = fileCheckBatch; fileCheckBatch.removeAll()
             shared.lock.unlock()
             store?.recordBackupManifest(destinationID: plan.destination.id, m)
             store?.recordBackupHashes(destinationID: plan.destination.id, h)
+            store?.recordBackupFileChecks(destinationID: plan.destination.id, f)
         }
 
         func recordCompletedCopy(_ c: PipelinedVerifier.CompletedCommit, wasCloned: Bool = false, countProgress: Bool = true) {
@@ -1737,19 +1775,19 @@ public enum BackupSyncer {
             if c.resumeModeWasZeroReread { result.resumedZeroRereadCount += 1 }
             if c.resumeModeWasStride { result.strideRecoveredCount += 1 }
             if wasCloned { result.clonedCount += 1 }
+            if c.item.isRepair { result.repairedCount += 1 }
             result.copiedCount += 1
             result.bytesCopied &+= c.copiedBytes
             manifestBatch.append(BackupManifestRecord(
                 relativePath: c.item.relativePath, size: c.item.sourceSize, mtime: c.item.sourceMtime,
                 xxh64: c.hash.hex16, primaryInode: c.item.sourceInode, frameKey: c.item.frameKey
             ))
-            if c.item.isCR3, let fk = c.item.frameKey {
-                hashBatch[fk] = BackupHashRecord(
-                    primaryMtime: c.item.sourceMtime,
-                    backupMtime: c.backupMtime,
-                    at: Date(),
-                    matched: true
-                )
+            if let record = verifiedCopyRecord(for: c.item) {
+                if c.item.isCR3, let fk = c.item.frameKey {
+                    hashBatch[fk] = record
+                } else {
+                    fileCheckBatch[c.item.relativePath] = record
+                }
             }
             let shouldFlush = manifestBatch.count >= 20
             shared.lock.unlock()
@@ -2312,10 +2350,23 @@ public enum BackupSyncer {
             return plans.compactMap { resultsByID[$0.destination.id] }
         }
 
+        // Compare same-size overwrites before choosing shared files (see `resolveIdenticalOverwrites`).
+        var datesCorrectedByID: [String: Int] = [:]
+        for idx in runnable.indices {
+            let resolved = resolveIdenticalOverwrites(
+                runnable[idx], store: store, audit: audit,
+                shouldStop: { (gate.map { !$0.waitIfPaused() } ?? false) || shouldStop?() == true }, progress: progress)
+            runnable[idx] = resolved.plan
+            datesCorrectedByID[runnable[idx].destination.id] = resolved.corrected
+        }
+
+        let datesCorrectedSnapshot = datesCorrectedByID
+
         // Identify shared large non-SQLite files across 2+ destinations sharing the same primary root
         // (and with no active partial checkpoint so all lanes stream cleanly from offset 0).
         struct FanoutTally {
             var copied: Int = 0
+            var repaired: Int = 0
             var bytes: UInt64 = 0
             var shared: Int = 0
             var errors: [String] = []
@@ -2622,6 +2673,7 @@ public enum BackupSyncer {
                         case .success(let committed):
                             var t = fanoutBox.tallies[id, default: FanoutTally()]
                             t.copied += 1
+                            if lane.item.isRepair { t.repaired += 1 }
                             t.bytes &+= srcSize
                             t.shared += 1
                             if !committed.datesPreserved { t.datesNotPreserved = true }
@@ -2638,10 +2690,12 @@ public enum BackupSyncer {
                                 relativePath: relPath, size: srcSize, mtime: srcMtime,
                                 xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
                             )])
-                            if lane.item.isCR3, let fk = lane.item.frameKey {
-                                store?.recordBackupHashes(destinationID: id, [fk: BackupHashRecord(
-                                    primaryMtime: srcMtime, backupMtime: committed.backupMtime, at: Date(), matched: true
-                                )])
+                            if let record = verifiedCopyRecord(for: lane.item) {
+                                if lane.item.isCR3, let fk = lane.item.frameKey {
+                                    store?.recordBackupHashes(destinationID: id, [fk: record])
+                                } else {
+                                    store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
+                                }
                             }
                             audit?.append(.init(
                                 action: "backup-fanout-copy", source: srcURL.path,
@@ -2703,7 +2757,9 @@ public enum BackupSyncer {
                     )
                     : BackupSyncResult(destination: p.destination)
             }
+            res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
             if let tally {
+                res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied
                 res.bytesCopied &+= tally.bytes
                 res.fanoutSharedCount += tally.shared
@@ -2720,6 +2776,116 @@ public enum BackupSyncer {
 
         for (id, r) in remainderBox.map { resultsByID[id] = r }
         return plans.compactMap { resultsByID[$0.destination.id] }
+    }
+
+    /// Removes same-size overwrites whose backup copy is byte-identical to the session copy, correcting
+    /// the backup's dates instead. Repairs (known checksum mismatches), the session database and any
+    /// copy that can't be compared or re-dated are left to the normal verified copy.
+    static func resolveIdenticalOverwrites(
+        _ input: BackupSyncPlan,
+        store: IndexStore?,
+        audit: AuditLog?,
+        shouldStop: () -> Bool,
+        progress: (@Sendable (BackupSyncProgress) -> Void)?
+    ) -> (plan: BackupSyncPlan, corrected: Int) {
+        var plan = input
+        plan.identicalOverwritesResolved = true
+        let candidates = plan.copies.indices.filter { i in
+            let c = plan.copies[i]
+            return c.isOverwrite && !c.isRepair && !c.isSQLiteSessionDB && FileStamp.of(c.destinationURL)?.size == c.sourceSize
+        }
+        guard !candidates.isEmpty else { return (plan, 0) }
+
+        let fm = FileManager.default
+        let tolerance = max(plan.policy.mtimeTolerance, plan.volumeProfile.timestampTolerance)
+        let totalBytes = candidates.reduce(UInt64(0)) { $0 &+ plan.copies[$1].sourceSize }
+        var bytesDone: UInt64 = 0
+        var resolved = Set<Int>()
+        var manifest: [BackupManifestRecord] = []
+        var frameRecords: [String: BackupHashRecord] = [:]
+        var fileRecords: [String: BackupHashRecord] = [:]
+        for (n, i) in candidates.enumerated() {
+            let c = plan.copies[i]
+            progress?(BackupSyncProgress(
+                destinationID: plan.destination.id, volumeName: plan.destination.volumeName,
+                phase: "Checking for unchanged files", filesDone: n, filesTotal: candidates.count,
+                bytesDone: bytesDone, bytesTotal: totalBytes, currentFile: c.relativePath))
+            bytesDone &+= c.sourceSize
+            guard let before = FileStamp.of(c.sourceURL), before.size == c.sourceSize,
+                  abs(before.mtime - c.sourceMtime) < 0.001 else { continue }
+            guard let same = contentsEqual(c.sourceURL, c.destinationURL, shouldStop: shouldStop) else {
+                if shouldStop() { break }
+                continue
+            }
+            guard same, FileStamp.of(c.sourceURL) == before else { continue }
+
+            var dates: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSince1970: c.sourceMtime)]
+            if let created = (try? fm.attributesOfItem(atPath: c.sourceURL.path))?[.creationDate] { dates[.creationDate] = created }
+            guard (try? fm.setAttributes(dates, ofItemAtPath: c.destinationURL.path)) != nil,
+                  let after = FileStamp.of(c.destinationURL), after.size == c.sourceSize,
+                  abs(after.mtime - c.sourceMtime) <= tolerance else { continue }
+
+            resolved.insert(i)
+            let partial = BackupPlanner.partialURL(for: c.destinationURL)
+            if fm.fileExists(atPath: partial.path) { try? fm.removeItem(at: partial) }
+            store?.removeBackupPartial(destinationID: plan.destination.id, relativePath: c.relativePath)
+            manifest.append(BackupManifestRecord(
+                relativePath: c.relativePath, size: c.sourceSize, mtime: c.sourceMtime,
+                xxh64: nil, primaryInode: c.sourceInode, frameKey: c.frameKey))
+            let record = BackupHashRecord(primary: before, backup: after, at: Date(), matched: true)
+            if c.isCR3, let fk = c.frameKey { frameRecords[fk] = record } else { fileRecords[c.relativePath] = record }
+            audit?.append(.init(action: "backup-date-fix", source: c.sourceURL.path, destination: c.destinationURL.path,
+                                frameKey: c.frameKey, note: "dest=\(plan.destination.volumeName) identical contents"))
+        }
+        guard !resolved.isEmpty else { return (plan, 0) }
+        store?.recordBackupManifest(destinationID: plan.destination.id, manifest)
+        store?.recordBackupHashes(destinationID: plan.destination.id, frameRecords)
+        store?.recordBackupFileChecks(destinationID: plan.destination.id, fileRecords)
+        plan.copies = plan.copies.enumerated().filter { !resolved.contains($0.offset) }.map(\.element)
+        plan.totalBytesToCopy = plan.copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+        return (plan, resolved.count)
+    }
+
+    /// Byte-for-byte comparison of two files of equal size, stopping at the first difference.
+    /// Nil if either can't be read or `shouldStop` returned true.
+    static func contentsEqual(_ a: URL, _ b: URL, chunkSize: Int = 4 << 20, shouldStop: () -> Bool) -> Bool? {
+        let fa = open(a.path, O_RDONLY), fb = open(b.path, O_RDONLY)
+        defer { if fa >= 0 { close(fa) }; if fb >= 0 { close(fb) } }
+        guard fa >= 0, fb >= 0 else { return nil }
+        _ = fcntl(fa, F_NOCACHE, 1); _ = fcntl(fb, F_NOCACHE, 1)
+        let ba = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16384)
+        let bb = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16384)
+        defer { ba.deallocate(); bb.deallocate() }
+        var offset: off_t = 0
+        while true {
+            if shouldStop() { return nil }
+            let ra = readFully(fa, ba, chunkSize, offset), rb = readFully(fb, bb, chunkSize, offset)
+            guard ra >= 0, rb >= 0 else { return nil }
+            if ra != rb || memcmp(ba, bb, ra) != 0 { return false }
+            if ra == 0 { return true }
+            offset += off_t(ra)
+        }
+    }
+
+    private static func readFully(_ fd: Int32, _ buf: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+        var got = 0
+        while got < count {
+            let r = pread(fd, buf + got, count - got, offset + off_t(got))
+            if r < 0 { if errno == EINTR { continue }; return -1 }
+            if r == 0 { break }
+            got += r
+        }
+        return got
+    }
+
+    /// Checksum record for a copy that was just verified and committed, taken from both files' current
+    /// stamps (the commit's rename and attribute changes move the backup's ctime). Nil for the session
+    /// database (copied through SQLite, so its bytes differ) or if the source changed since it was copied.
+    static func verifiedCopyRecord(for item: BackupSyncPlan.CopyItem, at: Date = Date()) -> BackupHashRecord? {
+        guard !item.isSQLiteSessionDB,
+              let ps = FileStamp.of(item.sourceURL), ps.size == item.sourceSize, abs(ps.mtime - item.sourceMtime) < 0.001,
+              let bs = FileStamp.of(item.destinationURL), bs.size == item.sourceSize else { return nil }
+        return BackupHashRecord(primary: ps, backup: bs, at: at, matched: true)
     }
 
     // MARK: Path B — Small-File Cached Staging Copy

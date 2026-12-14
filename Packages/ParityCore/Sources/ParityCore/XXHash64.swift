@@ -89,12 +89,21 @@ public struct XXHash64: Sendable {
     /// Full-file hash. Uses F_NOCACHE by default; note this only avoids *populating* the cache — pages
     /// already resident are still served from RAM (see `PosixIOHints.evictFromCache`).
     /// `chunkSize` defaults to 8 MiB on local sequential reads.
-    public static func hashFile(_ url: URL, noCache: Bool = true, readAhead: Bool = false, chunkSize: Int = 8 << 20) throws -> UInt64 {
+    /// `shouldStop` is polled between chunks so a long file (a multi-gigabyte clip) can be abandoned
+    /// mid-read; it then throws `HashCancelled`.
+    public static func hashFile(_ url: URL, noCache: Bool = true, readAhead: Bool = false, chunkSize: Int = 8 << 20,
+                                shouldStop: (() -> Bool)? = nil) throws -> UInt64 {
         let reader = try FileReader(url: url, noCache: noCache, readAhead: readAhead)
         var h = XXHash64()
-        try reader.stream(chunkSize: chunkSize) { h.update($0) }
+        try reader.stream(chunkSize: chunkSize) { chunk in
+            if let shouldStop, shouldStop() { throw HashCancelled() }
+            h.update(chunk)
+        }
         return h.digest()
     }
+
+    /// Thrown by `hashFile` when its `shouldStop` returns true.
+    public struct HashCancelled: Error, Sendable {}
 }
 
 extension UInt64 {
