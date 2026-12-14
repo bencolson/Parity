@@ -42,11 +42,12 @@ public final class FileReader: ByteSource, @unchecked Sendable {
     public let size: UInt64
     private let fd: Int32
 
-    public init(url: URL, noCache: Bool = false) throws {
+    public init(url: URL, noCache: Bool = false, readAhead: Bool = false) throws {
         self.url = url
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { throw ParityError.io("Open \(url.lastPathComponent)", errno) }
         if noCache { _ = fcntl(fd, F_NOCACHE, 1) }
+        if readAhead { _ = fcntl(fd, F_RDAHEAD, 1) }
         var st = stat()
         guard fstat(fd, &st) == 0 else {
             let err = errno

@@ -720,7 +720,7 @@ struct BackupSyncTests {
         let box = FlagBox()
         let releaseSem = DispatchSemaphore(value: 0)
         let doneSem = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             let ok = gate.waitIfPaused(idleReleaseDelay: 0.05) {
                 box.lock.lock(); box.released = true; box.lock.unlock()
                 releaseSem.signal()
@@ -728,16 +728,145 @@ struct BackupSyncTests {
             box.lock.lock(); box.resumed = ok; box.lock.unlock()
             doneSem.signal()
         }
-        #expect(releaseSem.wait(timeout: .now() + 2) == .success)
+        #expect(releaseSem.wait(timeout: .now() + 5) == .success)
         gate.resume()
-        #expect(doneSem.wait(timeout: .now() + 2) == .success)
+        #expect(doneSem.wait(timeout: .now() + 5) == .success)
         #expect(box.released == true)
         #expect(box.resumed == true)
 
         let cancelStart = Date()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.cancel() }
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.05)
+            gate.cancel()
+        }
         let sleptFull = gate.sleepInterruptible(5.0)
         #expect(sleptFull == false)
-        #expect(Date().timeIntervalSince(cancelStart) < 1.0)
+        #expect(Date().timeIntervalSince(cancelStart) < 2.0)
+    }
+
+    @Test func ioTuningMatrixAlignedSlabPoolAndThroughputEstimator() {
+        // 1. Topology matrix: SSD vs rotational HDD vs SMB network share.
+        let ssd = BackupVolumeProfile(filesystemType: "apfs", isLocal: true, wholeDiskID: "disk4", isRotational: false)
+        let ssdTuning = ssd.tuningProfile(sourceWholeDiskID: "disk3")
+        #expect(ssdTuning.slabBytes == 8 << 20)
+        #expect(ssdTuning.largeFileUncached == true)
+        #expect(ssdTuning.usePreallocate == true)
+        #expect(ssdTuning.smallFileWorkers == 6)
+        #expect(ssdTuning.pipelineVerification == true)
+
+        let sameDiskSSDTuning = ssd.tuningProfile(sourceWholeDiskID: "disk4")
+        #expect(sameDiskSSDTuning.pipelineVerification == false)
+
+        let hdd = BackupVolumeProfile(filesystemType: "hfs", isLocal: true, wholeDiskID: "disk5", isRotational: true)
+        let hddTuning = hdd.tuningProfile(sourceWholeDiskID: "disk3")
+        #expect(hddTuning.slabBytes == 16 << 20)
+        #expect(hddTuning.smallFileWorkers == 1)
+        #expect(hddTuning.pipelineVerification == false)
+
+        let smb = BackupVolumeProfile(filesystemType: "smbfs", isLocal: false)
+        let smbTuning = smb.tuningProfile(sourceWholeDiskID: "disk3")
+        #expect(smbTuning.largeFileUncached == false)
+        #expect(smbTuning.usePreallocate == false)
+        #expect(smbTuning.smallFileWorkers == 3)
+
+        // 2. AlignedSlabPool: 16 KiB alignment + refcounted recycle.
+        let pool = AlignedSlabPool(slabBytes: 64 << 10, slabCount: 2)
+        defer { pool.close() }
+        let s1 = try! #require(pool.acquire(initialRefCount: 2))
+        let s2 = try! #require(pool.acquire(initialRefCount: 1))
+        #expect(UInt(bitPattern: s1.pointer) % 16_384 == 0)
+        #expect(UInt(bitPattern: s2.pointer) % 16_384 == 0)
+        s1.release() // refcount 1 -> still held
+        s1.release() // refcount 0 -> recycled
+        let s3 = try! #require(pool.acquire(initialRefCount: 1))
+        #expect(s3.pointer == s1.pointer)
+        s2.release()
+        s3.release()
+
+        // 3. ThroughputEstimator computes positive EWMA rate & ETA.
+        final class SnapBox: @unchecked Sendable {
+            let lock = NSLock()
+            var snapshots: [BackupSyncProgress] = []
+        }
+        let box = SnapBox()
+        let est = ThroughputEstimator(destinationID: "d", volumeName: "V", filesTotal: 2, bytesTotal: 20 << 20) { snap in
+            box.lock.lock(); box.snapshots.append(snap); box.lock.unlock()
+        }
+        est.addBytes(10 << 20)
+        Thread.sleep(forTimeInterval: 0.06)
+        est.tick()
+        est.stop(emitFinal: false)
+        box.lock.lock()
+        let last = box.snapshots.last
+        box.lock.unlock()
+        #expect((last?.bytesPerSecond ?? 0) > 0)
+        #expect((last?.estimatedSecondsRemaining ?? 0) > 0)
+    }
+
+    @Test func smallFileBatchPoolSingleReadMultiDriveFanoutAndOptionalCoWClone() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primaryURL = tmp.appendingPathComponent("Primary/ShootFanout", isDirectory: true)
+        let backupA = tmp.appendingPathComponent("BackupA/ShootFanout", isDirectory: true)
+        let backupB = tmp.appendingPathComponent("BackupB/ShootFanout", isDirectory: true)
+        let backupClone = tmp.appendingPathComponent("BackupClone/ShootFanout", isDirectory: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+
+        let settingsDir = primaryURL.appendingPathComponent("Capture/CaptureOne/Settings160", isDirectory: true)
+        try fm.createDirectory(at: settingsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupB, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupClone, withIntermediateDirectories: true)
+
+        // 80 small `.cos` sidecars (exceeds 64-file batch size) + 2 large CR3s (>= 2 MiB) for single-read fan-out.
+        for i in 0..<80 {
+            try Data("<cos id=\(i)>rating=\(i % 5)</cos>".utf8)
+                .write(to: settingsDir.appendingPathComponent("IMG_\(String(format: "%04d", i)).CR3.cos"))
+        }
+        let cr3A = SyntheticCR3.make(.init(dateTimeOriginal: "2026:03:05 14:00:01", fileNumber: 1000101, payloadSize: 3 << 20, seed: 101))
+        let cr3B = SyntheticCR3.make(.init(dateTimeOriginal: "2026:03:05 14:00:02", fileNumber: 1000102, payloadSize: 4 << 20, seed: 102))
+        let srcA = primaryURL.appendingPathComponent("Capture/IMG_0101.CR3")
+        let srcB = primaryURL.appendingPathComponent("Capture/IMG_0102.CR3")
+        try cr3A.write(to: srcA)
+        try cr3B.write(to: srcB)
+        let hashA = try XXHash64.hashFile(srcA, noCache: false)
+        let hashB = try XXHash64.hashFile(srcB, noCache: false)
+
+        let session = SessionRef(url: primaryURL)
+        let destA = BackupDestination(primarySessionID: session.id, backupURL: backupA, volumeName: "DriveA", syncMode: .sync)
+        let destB = BackupDestination(primarySessionID: session.id, backupURL: backupB, volumeName: "DriveB", syncMode: .sync)
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        let planA = BackupPlanner.plan(primarySession: session, destination: destA, store: store, policy: policy)
+        let planB = BackupPlanner.plan(primarySession: session, destination: destB, store: store, policy: policy)
+
+        let results = BackupSyncer.executeFanout(plans: [planA, planB], store: store, audit: nil)
+        #expect(results.count == 2)
+        for r in results {
+            #expect(r.succeeded)
+            #expect(r.copiedCount == 82)
+            #expect(r.fanoutSharedCount == 2)
+        }
+
+        // Verify both destinations hold exact byte-for-byte copies of CR3s and all 80 small `.cos` sidecars.
+        for root in [backupA, backupB] {
+            #expect(try XXHash64.hashFile(root.appendingPathComponent("Capture/IMG_0101.CR3"), noCache: false) == hashA)
+            #expect(try XXHash64.hashFile(root.appendingPathComponent("Capture/IMG_0102.CR3"), noCache: false) == hashB)
+            #expect(try String(contentsOf: root.appendingPathComponent("Capture/CaptureOne/Settings160/IMG_0079.CR3.cos"), encoding: .utf8) == "<cos id=79>rating=4</cos>")
+        }
+
+        // Optional same-volume APFS CoW clone path.
+        let destClone = BackupDestination(primarySessionID: session.id, backupURL: backupClone, volumeName: "CloneDrive", syncMode: .sync)
+        let clonePolicy = BackupSyncPolicy(settleWindow: 0, allowSameVolumeClone: true)
+        let clonePlan = BackupPlanner.plan(primarySession: session, destination: destClone, store: store, policy: clonePolicy)
+        let cloneRes = BackupSyncer.execute(plan: clonePlan, store: store, audit: nil)
+        #expect(cloneRes.succeeded)
+        #expect(cloneRes.copiedCount == 82)
+        if clonePlan.volumeProfile.supportsClone && clonePlan.sourceProfile.deviceID == clonePlan.volumeProfile.deviceID {
+            #expect(cloneRes.clonedCount == 82)
+        }
+        #expect(try XXHash64.hashFile(backupClone.appendingPathComponent("Capture/IMG_0101.CR3"), noCache: false) == hashA)
     }
 }

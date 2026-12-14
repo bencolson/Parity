@@ -484,7 +484,13 @@ struct MenuPanel: View {
                 ProgressView(value: Double(min(p.bytesDone, p.bytesTotal)), total: Double(p.bytesTotal))
                 let doneSize = Fmt.bytes(p.bytesDone)
                 let totalSize = Fmt.bytes(p.bytesTotal)
-                Text("\(p.phase) · \(p.volumeName) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) · \(doneSize) of \(totalSize))…")
+                let rateSuffix: String = {
+                    var extras: [String] = []
+                    if let bps = p.bytesPerSecond, bps > 1024 { extras.append(Fmt.speed(bps)) }
+                    if let eta = p.estimatedSecondsRemaining, eta >= 1 { extras.append(Fmt.eta(eta)) }
+                    return extras.isEmpty ? "" : " · " + extras.joined(separator: " · ")
+                }()
+                Text("\(p.phase) · \(p.volumeName) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) · \(doneSize) of \(totalSize)\(rateSuffix))…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()

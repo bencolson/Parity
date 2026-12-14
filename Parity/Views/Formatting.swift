@@ -50,6 +50,21 @@ enum Fmt {
         byteCount.string(fromByteCount: Int64(min(n, UInt64(Int64.max))))
     }
 
+    static func speed(_ bytesPerSecond: Double) -> String {
+        let clamped = max(0, bytesPerSecond)
+        return "\(bytes(UInt64(clamped)))/s"
+    }
+
+    static func eta(_ seconds: Double) -> String {
+        let s = Int(seconds.rounded())
+        if s < 60 { return "\(max(1, s))s left" }
+        let m = s / 60
+        let rem = s % 60
+        if m < 60 { return rem == 0 ? "\(m)m left" : "\(m)m \(rem)s left" }
+        let h = m / 60
+        return "\(h)h \(m % 60)m left"
+    }
+
     /// e.g. "14 days behind", "1 hour ahead"
     static func clockOffset(_ seconds: Double) -> String {
         let f = DateComponentsFormatter()

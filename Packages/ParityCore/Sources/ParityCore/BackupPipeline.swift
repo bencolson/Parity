@@ -1,0 +1,517 @@
+import Darwin
+import Foundation
+
+// MARK: - Adaptive I/O Tuning Profile
+
+/// Adaptive I/O parameters derived from `BackupVolumeProfile` (local SSD, spinning HDD, or network share).
+public struct IoTuningProfile: Sendable, Hashable {
+    public var slabBytes: Int
+    public var ringSlabCount: Int
+    public var smallFileThresholdBytes: UInt64
+    public var largeFileUncached: Bool
+    public var useReadAhead: Bool
+    public var usePreallocate: Bool
+    public var smallFileWorkers: Int
+    public var smallFileFlushBatch: Int
+    public var pipelineVerification: Bool
+
+    public init(
+        slabBytes: Int = 8 << 20,
+        ringSlabCount: Int = 4,
+        smallFileThresholdBytes: UInt64 = 2 << 20,
+        largeFileUncached: Bool = true,
+        useReadAhead: Bool = true,
+        usePreallocate: Bool = true,
+        smallFileWorkers: Int = 6,
+        smallFileFlushBatch: Int = 64,
+        pipelineVerification: Bool = true
+    ) {
+        self.slabBytes = max(slabBytes, 1 << 20)
+        self.ringSlabCount = max(ringSlabCount, 2)
+        self.smallFileThresholdBytes = smallFileThresholdBytes
+        self.largeFileUncached = largeFileUncached
+        self.useReadAhead = useReadAhead
+        self.usePreallocate = usePreallocate
+        self.smallFileWorkers = max(smallFileWorkers, 1)
+        self.smallFileFlushBatch = max(smallFileFlushBatch, 1)
+        self.pipelineVerification = pipelineVerification
+    }
+}
+
+// MARK: - Page-Aligned Zero-Allocation Slab Pool
+
+/// A reference-counted page-aligned raw memory slab managed by `AlignedSlabPool`.
+/// Multiple concurrent consumers (target lanes + inline hasher) can read the same `SlabRef`
+/// without copying; releasing the last reference returns the slab to the pool.
+public final class SlabRef: @unchecked Sendable {
+    public let pointer: UnsafeMutableRawPointer
+    public let capacity: Int
+    public var validLength: Int = 0
+    public var fileOffset: UInt64 = 0
+
+    private let pool: AlignedSlabPool
+    private let lock = NSLock()
+    private var refCount: Int = 1
+
+    init(pointer: UnsafeMutableRawPointer, capacity: Int, pool: AlignedSlabPool) {
+        self.pointer = pointer
+        self.capacity = capacity
+        self.pool = pool
+    }
+
+    public func retain() {
+        lock.lock()
+        refCount += 1
+        lock.unlock()
+    }
+
+    public func release() {
+        lock.lock()
+        refCount -= 1
+        let done = (refCount == 0)
+        lock.unlock()
+        if done {
+            validLength = 0
+            fileOffset = 0
+            pool.recycle(self)
+        }
+    }
+
+    func resetRefCount(_ count: Int = 1) {
+        lock.lock()
+        refCount = count
+        lock.unlock()
+    }
+}
+
+/// Fixed-budget pool of 16 KiB page-aligned raw slabs (`posix_memalign`) eliminating per-chunk
+/// heap allocations on the large-file streaming hot path.
+public final class AlignedSlabPool: @unchecked Sendable {
+    public let slabBytes: Int
+    public let slabCount: Int
+
+    private let condition = NSCondition()
+    private var freeList: [SlabRef] = []
+    private var allPointers: [UnsafeMutableRawPointer] = []
+    private var closed = false
+
+    public init(slabBytes: Int, slabCount: Int) {
+        self.slabBytes = max(slabBytes, 16_384)
+        self.slabCount = max(slabCount, 1)
+        let alignment = 16_384 // Apple Silicon page alignment
+        for _ in 0..<self.slabCount {
+            var ptr: UnsafeMutableRawPointer?
+            let rc = posix_memalign(&ptr, alignment, self.slabBytes)
+            guard rc == 0, let allocated = ptr else {
+                fatalError("posix_memalign failed (\(rc)) for \(self.slabBytes) bytes")
+            }
+            allPointers.append(allocated)
+            freeList.append(SlabRef(pointer: allocated, capacity: self.slabBytes, pool: self))
+        }
+    }
+
+    deinit {
+        for p in allPointers { free(p) }
+    }
+
+    /// Acquires a free slab (blocking with zero polling if all slabs are in flight).
+    public func acquire(initialRefCount: Int = 1) -> SlabRef? {
+        condition.lock()
+        defer { condition.unlock() }
+        while freeList.isEmpty && !closed {
+            condition.wait()
+        }
+        guard !closed, let slab = freeList.popLast() else { return nil }
+        slab.resetRefCount(initialRefCount)
+        return slab
+    }
+
+    fileprivate func recycle(_ slab: SlabRef) {
+        condition.lock()
+        freeList.append(slab)
+        condition.signal()
+        condition.unlock()
+    }
+
+    public func close() {
+        condition.lock()
+        closed = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+// MARK: - 10 Hz EWMA Throughput Telemetry
+
+/// Aggregates raw byte/file progress counters from concurrent I/O workers and emits smooth
+/// 10 Hz EWMA throughput (`bytesPerSecond`) + ETA snapshots without overwhelming the main actor.
+public final class ThroughputEstimator: @unchecked Sendable {
+    private let destinationID: String
+    private let volumeName: String
+    private let filesTotal: Int
+    private let bytesTotal: UInt64
+    private let alpha: Double = 0.25
+    private let onSnapshot: @Sendable (BackupSyncProgress) -> Void
+
+    private let lock = NSLock()
+    private var bytesDone: UInt64 = 0
+    private var filesDone: Int = 0
+    private var phase: String = "Copying files"
+    private var currentFile: String?
+    private var lastSampledBytes: UInt64 = 0
+    private var lastSampledAt = Date()
+    private var ewmaBytesPerSecond: Double?
+    private var timer: DispatchSourceTimer?
+
+    public init(
+        destinationID: String,
+        volumeName: String,
+        filesTotal: Int,
+        bytesTotal: UInt64,
+        onSnapshot: @escaping @Sendable (BackupSyncProgress) -> Void
+    ) {
+        self.destinationID = destinationID
+        self.volumeName = volumeName
+        self.filesTotal = filesTotal
+        self.bytesTotal = bytesTotal
+        self.onSnapshot = onSnapshot
+    }
+
+    public func start() {
+        lock.lock()
+        guard timer == nil else { lock.unlock(); return }
+        lastSampledAt = Date()
+        let q = DispatchQueue(label: "com.bencolson.parity.telemetry", qos: .utility)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        t.setEventHandler { [weak self] in self?.tick() }
+        timer = t
+        lock.unlock()
+        t.resume()
+    }
+
+    public func stop(emitFinal: Bool = true) {
+        lock.lock()
+        let t = timer
+        timer = nil
+        lock.unlock()
+        t?.cancel()
+        if emitFinal { tick() }
+    }
+
+    public func addBytes(_ delta: UInt64) {
+        lock.lock()
+        bytesDone &+= delta
+        lock.unlock()
+    }
+
+    public func addFiles(_ delta: Int = 1) {
+        lock.lock()
+        filesDone += delta
+        lock.unlock()
+    }
+
+    public func setPhase(_ newPhase: String, file: String? = nil) {
+        lock.lock()
+        phase = newPhase
+        currentFile = file
+        lock.unlock()
+    }
+
+    public func tick() {
+        let now = Date()
+        lock.lock()
+        let dt = now.timeIntervalSince(lastSampledAt)
+        let curBytes = bytesDone
+        let curFiles = filesDone
+        let curPhase = phase
+        let curFile = currentFile
+        if dt >= 0.05 {
+            let delta = curBytes >= lastSampledBytes ? curBytes - lastSampledBytes : 0
+            let instantRate = Double(delta) / dt
+            if let prev = ewmaBytesPerSecond {
+                ewmaBytesPerSecond = alpha * instantRate + (1.0 - alpha) * prev
+            } else if delta > 0 {
+                ewmaBytesPerSecond = instantRate
+            }
+            lastSampledBytes = curBytes
+            lastSampledAt = now
+        }
+        let rate = ewmaBytesPerSecond
+        lock.unlock()
+
+        let eta: Double?
+        if let r = rate, r > 1024, bytesTotal > curBytes {
+            eta = Double(bytesTotal - curBytes) / r
+        } else {
+            eta = nil
+        }
+
+        onSnapshot(BackupSyncProgress(
+            destinationID: destinationID,
+            volumeName: volumeName,
+            phase: curPhase,
+            filesDone: curFiles,
+            filesTotal: filesTotal,
+            bytesDone: curBytes,
+            bytesTotal: bytesTotal,
+            currentFile: curFile,
+            bytesPerSecond: rate,
+            estimatedSecondsRemaining: eta
+        ))
+    }
+}
+
+// MARK: - Low-Level POSIX Performance Helpers
+
+enum PosixIOHints {
+    /// Advisory preallocation of contiguous (or non-contiguous fallback) blocks on local filesystems before slab 0.
+    /// Unsupported filesystems (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`) return cleanly so regular writes proceed;
+    /// space and I/O errors (`ENOSPC`, `EIO`, `ENXIO`, `EDQUOT`, etc.) throw immediately.
+    static func preallocate(fd: Int32, byteCount: UInt64) throws {
+        guard byteCount > 0 else { return }
+        var store = fstore_t(
+            fst_flags: UInt32(F_ALLOCATECONTIG | F_ALLOCATEALL),
+            fst_posmode: F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: off_t(byteCount),
+            fst_bytesalloc: 0
+        )
+        if fcntl(fd, F_PREALLOCATE, &store) == 0 { return }
+        // On APFS, F_ALLOCATECONTIG returns ENOSPC when contiguous extents are fragmented;
+        // always fall back to non-contiguous F_ALLOCATEALL before treating space/I/O errors as fatal.
+        store.fst_flags = UInt32(F_ALLOCATEALL)
+        if fcntl(fd, F_PREALLOCATE, &store) != 0 {
+            let err = errno
+            if err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL { return }
+            throw ParityError.io("Preallocate space", err)
+        }
+    }
+
+    /// Issues an asynchronous DMA read-ahead hint for the next slab on local filesystems.
+    static func adviseRead(fd: Int32, offset: UInt64, length: Int) {
+        guard length > 0 else { return }
+        var radv = radvisory(ra_offset: off_t(offset), ra_count: Int32(min(length, Int(Int32.max))))
+        _ = fcntl(fd, F_RDADVISE, &radv)
+    }
+
+    /// Attempts a same-volume APFS copy-on-write clone into `stagingPath`.
+    /// Returns `true` if cloned; `false` if unsupported (`EXDEV`, `ENOTSUP`, `EOPNOTSUPP`) so caller falls back.
+    static func tryClone(from srcPath: String, to stagingPath: String) -> Bool {
+        unlink(stagingPath)
+        if clonefile(srcPath, stagingPath, UInt32(CLONE_NOFOLLOW)) == 0 {
+            return true
+        }
+        return false
+    }
+
+    static func flushDescriptor(_ fd: Int32, strict: Bool) throws {
+        if strict && fcntl(fd, F_FULLFSYNC) == 0 { return }
+        if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
+        if fsync(fd) == 0 { return }
+        let err = errno
+        if err == ENOTSUP || err == EINVAL { return }
+        throw ParityError.io("Flush file", err)
+    }
+}
+
+// MARK: - Pipelined 1.5x Read-Back Verifier
+
+/// Bounded background verifier that runs uncached read-back checksum verification, metadata application,
+/// atomic `rename(2)`, and deferred locking flags for file `N` concurrently while the main writer
+/// streams file `N+1` from the primary drive.
+final class PipelinedVerifier: @unchecked Sendable {
+    struct PendingCommit: @unchecked Sendable {
+        var item: BackupSyncPlan.CopyItem
+        var tmpURL: URL
+        var expectedHash: UInt64
+        var copiedBytes: UInt64
+        var resumeModeWasZeroReread: Bool
+        var resumeModeWasStride: Bool
+        var archiveExisting: @Sendable (URL) throws -> Void
+    }
+
+    struct CompletedCommit: Sendable {
+        var item: BackupSyncPlan.CopyItem
+        var hash: UInt64
+        var copiedBytes: UInt64
+        var backupMtime: Double
+        var datesPreserved: Bool
+        var metadataDegraded: Bool
+        var resumeModeWasZeroReread: Bool
+        var resumeModeWasStride: Bool
+    }
+
+    private let maxInFlight: Int
+    private let profile: BackupVolumeProfile
+    private let tuning: IoTuningProfile
+    private let destinationID: String
+    private let store: IndexStore?
+    private let condition = NSCondition()
+    private var pendingJobs: [PendingCommit] = []
+    private var workerStarted = false
+    private var finishing = false
+    private var workerDone = false
+    private var completed: [CompletedCommit] = []
+    private var errors: [(BackupSyncPlan.CopyItem, Error)] = []
+
+    init(
+        maxInFlight: Int = 2,
+        profile: BackupVolumeProfile,
+        tuning: IoTuningProfile,
+        destinationID: String,
+        store: IndexStore?
+    ) {
+        self.maxInFlight = max(maxInFlight, 1)
+        self.profile = profile
+        self.tuning = tuning
+        self.destinationID = destinationID
+        self.store = store
+    }
+
+    /// Submits a flushed staging file for verification and atomic commit. Blocks with bounded backpressure
+    /// if `maxInFlight` verification jobs are already queued. Runs on a dedicated OS `Thread` when async so
+    /// verification can never starve or deadlock Swift Concurrency's cooperative thread pool.
+    func submit(_ job: PendingCommit, synchronous: Bool) {
+        if synchronous {
+            let outcome = Self.verifyAndCommit(job, profile: profile, tuning: tuning, destinationID: destinationID, store: store)
+            record(job.item, outcome)
+            return
+        }
+        condition.lock()
+        if !workerStarted {
+            workerStarted = true
+            let thread = Thread { [self] in
+                runWorkerLoop()
+            }
+            thread.name = "com.bencolson.parity.verify"
+            thread.qualityOfService = .utility
+            thread.start()
+        }
+        while pendingJobs.count >= maxInFlight {
+            condition.wait()
+        }
+        pendingJobs.append(job)
+        condition.signal()
+        condition.unlock()
+    }
+
+    private func runWorkerLoop() {
+        while true {
+            condition.lock()
+            while pendingJobs.isEmpty && !finishing {
+                condition.wait()
+            }
+            if pendingJobs.isEmpty && finishing {
+                workerDone = true
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            let job = pendingJobs.removeFirst()
+            condition.signal()
+            condition.unlock()
+
+            let outcome = Self.verifyAndCommit(job, profile: profile, tuning: tuning, destinationID: destinationID, store: store)
+            record(job.item, outcome)
+        }
+    }
+
+    func waitAll() -> (completed: [CompletedCommit], errors: [(BackupSyncPlan.CopyItem, Error)]) {
+        condition.lock()
+        finishing = true
+        condition.broadcast()
+        while workerStarted && !workerDone {
+            condition.wait()
+        }
+        let result = (completed, errors)
+        condition.unlock()
+        return result
+    }
+
+    private func record(_ item: BackupSyncPlan.CopyItem, _ outcome: Result<CompletedCommit, Error>) {
+        condition.lock()
+        switch outcome {
+        case .success(let c): completed.append(c)
+        case .failure(let e): errors.append((item, e))
+        }
+        condition.unlock()
+    }
+
+    static func verifyAndCommit(
+        _ job: PendingCommit,
+        profile: BackupVolumeProfile,
+        tuning: IoTuningProfile,
+        destinationID: String,
+        store: IndexStore?
+    ) -> Result<CompletedCommit, Error> {
+        let fm = FileManager.default
+        let item = job.item
+        let tmpURL = job.tmpURL
+        do {
+            // 1. Read back staging file from media (F_NOCACHE + F_RDAHEAD with tuned slab size) BEFORE rename.
+            let actualHash = try XXHash64.hashFile(
+                tmpURL,
+                noCache: true,
+                readAhead: tuning.useReadAhead,
+                chunkSize: tuning.slabBytes
+            )
+            guard actualHash == job.expectedHash else {
+                unlink(tmpURL.path)
+                store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+                throw ParityError.verification("Checksum mismatch copying \(item.relativePath)")
+            }
+
+            if item.isCR3 {
+                let ins = try CR3Inspector.inspect(url: tmpURL, noCache: true)
+                guard ins.health == .intact else {
+                    unlink(tmpURL.path)
+                    store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+                    throw ParityError.verification("Copied CR3 \(item.relativePath) failed integrity check")
+                }
+            }
+
+            // 2. Apply xattrs, timestamps, and non-locking permissions BEFORE atomic rename.
+            let deferredMeta = AttributePreserver.applyBeforeCommit(
+                from: item.sourceURL,
+                to: tmpURL,
+                profile: profile,
+                overrideMtime: nil
+            )
+
+            // 3. Archive previous copy before replacing if overwriting.
+            if item.isOverwrite && fm.fileExists(atPath: item.destinationURL.path) {
+                var existingStat = stat()
+                if lstat(item.destinationURL.path, &existingStat) == 0 && (existingStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
+                    _ = chflags(item.destinationURL.path, existingStat.st_flags & ~UInt32(UF_IMMUTABLE))
+                }
+                try job.archiveExisting(item.destinationURL)
+            }
+
+            // 4. Atomic commit via rename(2).
+            guard rename(tmpURL.path, item.destinationURL.path) == 0 else {
+                let err = errno
+                unlink(tmpURL.path)
+                throw ParityError.io("Commit \(item.relativePath)", err)
+            }
+            store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+
+            // 5. Apply deferred locking attributes strictly AFTER commit.
+            let postCommitDegraded = AttributePreserver.applyAfterCommit(to: item.destinationURL, deferred: deferredMeta)
+
+            let finalMtime = (try? fm.attributesOfItem(atPath: item.destinationURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? item.sourceMtime
+            return .success(CompletedCommit(
+                item: item,
+                hash: job.expectedHash,
+                copiedBytes: job.copiedBytes,
+                backupMtime: finalMtime,
+                datesPreserved: deferredMeta.datesPreserved,
+                metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
+                resumeModeWasZeroReread: job.resumeModeWasZeroReread,
+                resumeModeWasStride: job.resumeModeWasStride
+            ))
+        } catch {
+            return .failure(error)
+        }
+    }
+}
