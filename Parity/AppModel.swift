@@ -844,7 +844,7 @@ final class AppModel {
         guard settings.hashVerifyBackups, !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
               Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
-        let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+        let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
         guard pending > 0 else { return }
         if let last = lastAutoVerify, last.pending == pending,
            Date().timeIntervalSince(last.at) < Self.autoVerifyRetryInterval { return }
@@ -855,7 +855,7 @@ final class AppModel {
             await refreshBackups(verifyHash: true, stop: flag)
             isAutoVerifying = false
             autoVerifyStop = nil
-            let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+            let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
             lastAutoVerify = backupStatuses.contains(where: \.hashInterrupted) ? nil : (Date(), left)
         }
     }
@@ -1097,12 +1097,14 @@ final class AppModel {
         let moved = results.reduce(0) { $0 + $1.movedCount }
         let archived = results.reduce(0) { $0 + $1.archivedCount }
         let deleted = results.reduce(0) { $0 + $1.deletedCount }
+        let repaired = results.reduce(0) { $0 + $1.repairedCount }
+        let datesCorrected = results.reduce(0) { $0 + $1.datesCorrectedCount }
         let errors = results.flatMap(\.errors)
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let disconnected = results.contains(where: \.disconnected)
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let confirmationHeld = results.contains(where: \.confirmationBlocked)
-        let hadChanges = (copied + moved + archived + deleted) > 0
+        let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
 
         backupSyncPaused = interrupted
         if interrupted {
@@ -1127,7 +1129,9 @@ final class AppModel {
             backupSyncNoticeAt = Date()
         } else if hadChanges || changedDuringCopy > 0 {
             var parts: [String] = []
-            if copied > 0 { parts.append("\(copied.formatted()) copied") }
+            if copied > repaired { parts.append("\((copied - repaired).formatted()) copied") }
+            if repaired > 0 { parts.append("\(repaired.formatted()) damaged \(repaired == 1 ? "copy" : "copies") replaced") }
+            if datesCorrected > 0 { parts.append("\(datesCorrected.formatted()) \(datesCorrected == 1 ? "date" : "dates") corrected") }
             if moved > 0 { parts.append("\(moved.formatted()) moved") }
             if archived > 0 { parts.append("\(archived.formatted()) archived") }
             if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
@@ -1229,26 +1233,26 @@ final class AppModel {
 
     /// Notifies once per newly found checksum mismatch count, so a background pass can't fail silently.
     private func notifyBackupProblems(_ statuses: [BackupStatus]) {
-        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
         defer { notifiedBackupMismatches = mismatches }
         guard settings.notify, mismatches > notifiedBackupMismatches else { return }
-        let drives = statuses.filter { $0.hashMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
+        let drives = statuses.filter { $0.checksumMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
         Notifier.post("Backup Checksum Mismatch",
-                      "\(mismatches.formatted()) \(mismatches == 1 ? "frame differs" : "frames differ") from the session on \(drives).")
+                      "\(mismatches.formatted()) backed-up \(mismatches == 1 ? "file differs" : "files differ") from the session on \(drives). Syncing replaces them.")
     }
 
     /// One-line outcome of a checksum run, shown until the next one.
     static func verifyResult(_ statuses: [BackupStatus]) -> String? {
         guard !statuses.isEmpty else { return nil }
         if statuses.contains(where: \.hashInterrupted) {
-            let pending = statuses.reduce(0) { $0 + $1.hashPendingCount }
-            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "frame" : "frames") left to check"
+            let pending = statuses.reduce(0) { $0 + $1.checksumPendingCount }
+            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "file" : "files") left to check"
         }
-        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
         let unreadable = statuses.reduce(0) { $0 + $1.hashReadErrorCount }
         if unreadable > 0 { return "\(unreadable.formatted()) \(unreadable == 1 ? "file" : "files") couldn't be read; will retry" }
         let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
-        let checked = statuses.reduce(0) { $0 + $1.hashCheckedCount }
+        let checked = statuses.reduce(0) { $0 + $1.checksumCheckedCount }
         if mismatches > 0 { return "\(mismatches.formatted()) \(mismatches == 1 ? "checksum does" : "checksums do") not match" }
         if problems > 0 { return "Checksums match, but \(problems.formatted()) \(problems == 1 ? "frame is" : "frames are") missing or damaged on backup" }
         return "All \(checked.formatted()) checksums match"

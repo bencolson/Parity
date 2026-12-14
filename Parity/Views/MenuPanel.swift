@@ -400,9 +400,9 @@ struct MenuPanel: View {
     /// "Verify Checksums", or "Verify 12 New Frames" once earlier frames are already checksummed.
     private var verifyButtonTitle: String {
         let connected = model.backupStatuses.filter(\.isConnected)
-        let pending = connected.reduce(0) { $0 + $1.hashPendingCount }
-        let done = connected.reduce(0) { $0 + $1.hashCheckedCount }
-        return done > 0 && pending > 0 ? "Verify \(Fmt.plural(pending, "New Frame"))" : "Verify Checksums"
+        let pending = connected.reduce(0) { $0 + $1.checksumPendingCount }
+        let done = connected.reduce(0) { $0 + $1.checksumCheckedCount }
+        return done > 0 && pending > 0 ? "Verify \(Fmt.plural(pending, "New File"))" : "Verify Checksums"
     }
 
     private var backupsSection: some View {
@@ -411,7 +411,8 @@ struct MenuPanel: View {
         let hasSyncDest = model.activeSyncDestinations.contains { dest in
             connected.contains { $0.destination.id == dest.id }
         }
-        let allHashVerified = connected.allSatisfy(\.isHashVerified)
+        // Frames all verified isn't enough: videos and sidecars can still be waiting for a checksum.
+        let allHashVerified = connected.allSatisfy { $0.isHashVerified && $0.checksumPendingCount == 0 }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("Backups")
@@ -724,6 +725,7 @@ struct MenuPanel: View {
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
         if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
+        if s.fileMismatchCount > 0 { issues.append("\(s.fileMismatchCount.formatted()) other \(s.fileMismatchCount == 1 ? "file differs" : "files differ")") }
         if s.isHashVerified && !s.hasBackupOnlyCaptures {
             var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
             if let at = s.lastHashVerifiedAt { line += " · \(Fmt.relative(at))" }
@@ -737,7 +739,7 @@ struct MenuPanel: View {
     }
 
     private var verifyResultRow: some View {
-        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.checksumMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
         let paused = ok && model.backupVerifyPaused
         return HStack(spacing: 6) {
             Image(systemName: paused ? "pause.circle.fill" : ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")

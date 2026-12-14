@@ -311,7 +311,8 @@ public enum BackupSessionGuard {
     }
 }
 
-/// Result of a CR3 integrity check between a primary session and a backup destination.
+/// Result of an integrity check between a primary session and a backup destination: CR3 frames
+/// (matched by frame key, so renamed copies count) plus a checksum comparison of every other file.
 public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
@@ -338,8 +339,23 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var backupOnlyCount: Int { backupOnlyCaptures.count }
     public var hasBackupOnlyCaptures: Bool { !backupOnlyCaptures.isEmpty }
 
+    /// Other session files (video, sidecars, exports) whose backup copy was checksum-compared.
+    public var fileCheckedCount = 0
+    /// Relative paths of other session files whose backup copy differs from the session.
+    public var fileMismatchPaths: [String] = []
+    /// Other session files with an in-sync backup copy that hasn't been checksum-compared yet.
+    public var filePendingCount = 0
+    public var fileMismatchCount: Int { fileMismatchPaths.count }
+
+    /// Frames and other files still waiting for a checksum comparison.
+    public var checksumPendingCount: Int { hashPendingCount + filePendingCount }
+    /// Frames and other files whose backup copy differs from the session.
+    public var checksumMismatchCount: Int { hashMismatchCount + fileMismatchCount }
+    /// Frames and other files compared so far.
+    public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
+
     public var isComplete: Bool {
-        isConnected && missingCount == 0 && damagedCount == 0 && hashMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -507,12 +523,19 @@ public enum BackupVerifier {
     /// - `verifyHash`: when true, streams xxHash64 of matched CR3 pairs (primary vs backup) that don't
     ///   already have a stored match for their current modification times. Results are kept in `store`,
     ///   so later checks report them without rehashing.
-    /// - `shouldStop`: polled between files; when it returns true hashing stops, keeping what was compared.
+    /// - Every other file the sync copies (video, sidecars, exports) is compared path for path once its
+    ///   backup copy is in sync, skipping files modified within `settleWindow`. `.cosessiondb` is excluded:
+    ///   it's backed up through SQLite, so its bytes legitimately differ.
+    /// - Stored results stay valid while neither file's modification or status-change time moves, so a
+    ///   copy rewritten with its old date restored is compared again.
+    /// - `shouldStop`: polled while hashing; when it returns true hashing stops, keeping what was compared.
     public static func check(
         primary: ProjectSnapshot,
         destination: BackupDestination,
         store: IndexStore?,
         verifyHash: Bool = false,
+        settleWindow: TimeInterval = 20,
+        mtimeTolerance: TimeInterval = 2,
         shouldStop: (@Sendable () -> Bool)? = nil,
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) -> BackupStatus {
@@ -586,18 +609,21 @@ public enum BackupVerifier {
             }
         }
 
+        // Frames: a stored comparison counts while neither file has changed since (mtime and ctime).
         let stored = store?.backupHashes(destinationID: destination.id) ?? [:]
-        func isCurrent(_ p: (key: String, primary: SessionFile, backup: SessionFile)) -> Bool {
-            guard let r = stored[p.key] else { return false }
-            return r.primaryMtime == p.primary.modified.timeIntervalSince1970 && r.backupMtime == p.backup.modified.timeIntervalSince1970
-        }
-
         var hashChecked = 0
         var hashMismatches = 0
         var lastVerified: Date?
-        var pending: [(key: String, primary: SessionFile, backup: SessionFile)] = []
+        var pendingFrames: [PendingPair] = []
         for p in matchedPairs {
-            guard isCurrent(p), let r = stored[p.key] else { pending.append(p); continue }
+            guard let ps = FileStamp.of(p.primary.url), let bs = FileStamp.of(p.backup.url) else {
+                pendingFrames.append(PendingPair(key: p.key, primary: p.primary.url, backup: p.backup.url))
+                continue
+            }
+            guard let r = stored[p.key], r.isCurrent(primary: ps, backup: bs) else {
+                pendingFrames.append(PendingPair(key: p.key, primary: p.primary.url, backup: p.backup.url))
+                continue
+            }
             hashChecked += 1
             if r.matched {
                 frames[p.key] = .checksumVerified
@@ -608,46 +634,78 @@ public enum BackupVerifier {
             }
         }
 
-        var interrupted = false
-        var readErrors = 0
-        if verifyHash, !pending.isEmpty {
-            var records: [String: BackupHashRecord] = [:]
-            // Save in batches so an interrupted run keeps its progress.
-            func flush() {
-                store?.recordBackupHashes(destinationID: destination.id, records)
-                if records.values.contains(where: \.matched) { lastVerified = now }
-                records.removeAll()
+        // Every other file the sync copies (video, sidecars, exports), compared path for path once the
+        // backup copy is in sync (same size and modification date). Out-of-sync files are the sync's job.
+        let storedFiles = store?.backupFileChecks(destinationID: destination.id) ?? [:]
+        var fileChecked = 0
+        var fileMismatches: [String] = []
+        var pendingFiles: [PendingPair] = []
+        let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
+        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, settledBefore: now.addingTimeInterval(-settleWindow)) {
+            let backupURL = destination.backupURL.appendingPathComponent(rel)
+            guard let bs = FileStamp.of(backupURL), bs.size == ps.size,
+                  abs(bs.mtime - ps.mtime) <= mtimeTolerance else { continue }
+            if let r = storedFiles[rel], r.isCurrent(primary: ps, backup: bs) {
+                fileChecked += 1
+                if r.matched { lastVerified = max(lastVerified ?? r.at, r.at) } else { fileMismatches.append(rel) }
+            } else {
+                pendingFiles.append(PendingPair(key: rel, primary: primaryURL, backup: backupURL))
             }
-            let total = pending.count
-            for (i, p) in pending.enumerated() {
-                if shouldStop?() == true { interrupted = true; break }
-                // A read error isn't a verdict on the bytes: report it, but leave the frame pending
-                // (not counted or stored as checked) so it's retried.
-                guard let h1 = try? XXHash64.hashFile(p.primary.url),
-                      let h2 = try? XXHash64.hashFile(p.backup.url) else {
-                    readErrors += 1
-                    frames[p.key] = .problem
-                    if i % 10 == 0 || i == total - 1 { progress?(i + 1, total) }
-                    continue
-                }
-                let matched = h1 == h2
-                hashChecked += 1
-                if matched {
-                    frames[p.key] = .checksumVerified
-                } else {
-                    hashMismatches += 1
-                    frames[p.key] = .problem
-                }
-                records[p.key] = BackupHashRecord(primaryMtime: p.primary.modified.timeIntervalSince1970,
-                                                  backupMtime: p.backup.modified.timeIntervalSince1970,
-                                                  at: now, matched: matched)
-                if records.count >= 25 { flush() }
-                if i % 10 == 0 || i == total - 1 { progress?(i + 1, total) }
-            }
-            flush()
         }
 
-        return BackupStatus(
+        var interrupted = false
+        var readErrors = 0
+        var filesComparedNow = 0
+        if verifyHash, !(pendingFrames.isEmpty && pendingFiles.isEmpty) {
+            let total = pendingFrames.count + pendingFiles.count
+            var done = 0
+            let stop: () -> Bool = { shouldStop?() == true }
+            // Frames first: they drive the timeline. Results are saved in batches so an interrupted run
+            // keeps its progress.
+            for (isFrame, list) in [(true, pendingFrames), (false, pendingFiles)] {
+                var records: [String: BackupHashRecord] = [:]
+                func flush() {
+                    if isFrame {
+                        store?.recordBackupHashes(destinationID: destination.id, records)
+                    } else {
+                        store?.recordBackupFileChecks(destinationID: destination.id, records)
+                    }
+                    if records.values.contains(where: \.matched) { lastVerified = now }
+                    records.removeAll()
+                }
+                for p in list {
+                    if interrupted || stop() { interrupted = true; break }
+                    done += 1
+                    if done % 10 == 0 || done == total { progress?(done, total) }
+                    switch compare(p, shouldStop: stop) {
+                    case .stopped:
+                        interrupted = true
+                    case .unreadable:
+                        // A read error isn't a verdict on the bytes: report it, but leave the file pending
+                        // (not counted or stored as checked) so it's retried.
+                        readErrors += 1
+                        if isFrame { frames[p.key] = .problem }
+                    case .changed:
+                        // Written to while being read (an edit, or a sync in progress): no verdict, retry later.
+                        break
+                    case .compared(let matched, let ps, let bs):
+                        if isFrame {
+                            hashChecked += 1
+                            if matched { frames[p.key] = .checksumVerified } else { hashMismatches += 1; frames[p.key] = .problem }
+                        } else {
+                            fileChecked += 1
+                            filesComparedNow += 1
+                            if !matched { fileMismatches.append(p.key) }
+                        }
+                        records[p.key] = BackupHashRecord(primary: ps, backup: bs, at: now, matched: matched)
+                        if records.count >= 25 { flush() }
+                    }
+                }
+                flush()
+            }
+        }
+
+        var status = BackupStatus(
             destination: destination,
             isConnected: true,
             primaryCR3Count: primaryByKey.count,
@@ -663,6 +721,68 @@ public enum BackupVerifier {
             hashInterrupted: interrupted,
             hashReadErrorCount: readErrors
         )
+        status.fileCheckedCount = fileChecked
+        status.fileMismatchPaths = fileMismatches.sorted()
+        status.filePendingCount = pendingFiles.count - filesComparedNow
+        return status
+    }
+
+    struct PendingPair {
+        var key: String
+        var primary: URL
+        var backup: URL
+    }
+
+    enum Comparison {
+        case compared(matched: Bool, primary: FileStamp, backup: FileStamp)
+        case unreadable
+        case changed
+        case stopped
+    }
+
+    /// Hashes both copies, then re-reads their stamps so a file written to mid-read isn't judged.
+    static func compare(_ p: PendingPair, shouldStop: @escaping () -> Bool) -> Comparison {
+        guard let ps = FileStamp.of(p.primary), let bs = FileStamp.of(p.backup) else { return .unreadable }
+        let h1: UInt64, h2: UInt64
+        do {
+            h1 = try XXHash64.hashFile(p.primary, shouldStop: shouldStop)
+            h2 = try XXHash64.hashFile(p.backup, shouldStop: shouldStop)
+        } catch is XXHash64.HashCancelled {
+            return .stopped
+        } catch {
+            return .unreadable
+        }
+        guard FileStamp.of(p.primary) == ps, FileStamp.of(p.backup) == bs else { return .changed }
+        return .compared(matched: h1 == h2, primary: ps, backup: bs)
+    }
+
+    /// Regular files under `root` that a sync copies, other than CR3s and the session database,
+    /// last modified before `settledBefore`.
+    static func otherSessionFiles(in root: URL, settledBefore: Date) -> [(String, URL, FileStamp)] {
+        let root = root.standardizedFileURL
+        let rootParts = root.pathComponents
+        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                     options: [.skipsPackageDescendants]) else { return [] }
+        let cutoff = settledBefore.timeIntervalSince1970
+        var out: [(String, URL, FileStamp)] = []
+        for case let raw as URL in e {
+            let url = raw.standardizedFileURL
+            let parts = url.pathComponents
+            guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
+            let relParts = Array(parts.dropFirst(rootParts.count))
+            if (try? raw.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts) { e.skipDescendants() }
+                continue
+            }
+            let name = relParts.last ?? ""
+            let ext = (name as NSString).pathExtension.lowercased()
+            if ext == "cr3" || ext == "cosessiondb" || BackupExclusions.shouldSkipFile(name: name) { continue }
+            // Online-only placeholders: hashing would download them (the sync skips them too).
+            if ProjectScanner.isDataless(url) { continue }
+            guard let stamp = FileStamp.of(url), stamp.size > 0, stamp.mtime < cutoff else { continue }
+            out.append((relParts.joined(separator: "/"), url, stamp))
+        }
+        return out
     }
 
     /// Weakest state of each frame across the given (connected) backups.
