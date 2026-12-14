@@ -752,13 +752,6 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             cardLegend
             if model.days.contains(where: \.hasBackups) { backupLegend }
-            if model.waivedFrameCount > 0 {
-                Button("Re-request Skipped Cards") { model.restoreSkippedVerification() }
-                    .buttonStyle(.borderless)
-                    .font(.caption2)
-                    .foregroundStyle(Color.accentColor)
-                    .help("Ask for the cards you skipped again")
-            }
         }
     }
 
