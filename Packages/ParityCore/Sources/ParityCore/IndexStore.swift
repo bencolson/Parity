@@ -153,6 +153,7 @@ public final class IndexStore: @unchecked Sendable {
     private var resolutionCache: [String: Set<ResolutionAction>] = [:]
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupFileCheckCache: [String: [String: BackupHashRecord]] = [:]
+    private var clockDismissalCache: [String: [String: Double]] = [:]
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
     private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
     private var backupStrideCache: [String: [String: [BackupStrideRecord]]] = [:]
@@ -182,6 +183,7 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
+            CREATE TABLE IF NOT EXISTS clock_dismissals(session_id TEXT, body TEXT, offset REAL, at REAL, PRIMARY KEY(session_id, body));
             CREATE TABLE IF NOT EXISTS backup_file_checks(dest_id TEXT, rel_path TEXT, primary_mtime REAL, backup_mtime REAL, primary_ctime REAL, backup_ctime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
@@ -194,6 +196,7 @@ public final class IndexStore: @unchecked Sendable {
         loadResolutions()
         loadBackupHashes()
         loadBackupFileChecks()
+        loadClockDismissals()
         loadBackupManifest()
         loadBackupPartials()
         loadBackupStrides()
@@ -375,6 +378,42 @@ public final class IndexStore: @unchecked Sendable {
     public func resolutions() -> [String: Set<ResolutionAction>] {
         lock.lock(); defer { lock.unlock() }
         return resolutionCache
+    }
+
+    // MARK: clock notice dismissals
+
+    private func loadClockDismissals() {
+        query("SELECT session_id, body, offset FROM clock_dismissals") { s in
+            guard let sid = sqlite3_column_text(s, 0), let b = sqlite3_column_text(s, 1) else { return }
+            clockDismissalCache[String(cString: sid), default: [:]][String(cString: b)] = sqlite3_column_double(s, 2)
+        }
+    }
+
+    /// Offsets at which each body's clock notice was dismissed in any of `sessionIDs`, by body.
+    public func clockDismissals(sessionIDs: [String]) -> [String: Double] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: Double] = [:]
+        for id in sessionIDs { out.merge(clockDismissalCache[id] ?? [:]) { _, new in new } }
+        return out
+    }
+
+    /// Hides `body`'s clock notice in each of `sessionIDs` while its offset stays near `offset`.
+    public func dismissClockNotice(body: String, offset: Double, sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let t = now().timeIntervalSince1970
+        for id in sessionIDs {
+            run("INSERT OR REPLACE INTO clock_dismissals VALUES(?,?,?,?)", [.text(id), .text(body), .real(offset), .real(t)])
+            clockDismissalCache[id, default: [:]][body] = offset
+        }
+    }
+
+    /// Shows every dismissed clock notice in `sessionIDs` again.
+    public func restoreClockNotices(sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in sessionIDs {
+            run("DELETE FROM clock_dismissals WHERE session_id=?", [.text(id)])
+            clockDismissalCache[id] = nil
+        }
     }
 
     // MARK: backup checksums
@@ -698,35 +737,61 @@ public final class AuditLog: @unchecked Sendable {
         public var frameKey: String?
         public var xxh64: String?
         public var note: String?
+        /// Bytes written, where the operation copied data.
+        public var bytes: UInt64?
 
         public init(at: Date = Date(), action: String, cardID: String? = nil, source: String? = nil,
-                    destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil) {
+                    destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil,
+                    bytes: UInt64? = nil) {
             self.at = at; self.action = action; self.cardID = cardID; self.source = source
             self.destination = destination; self.frameKey = frameKey; self.xxh64 = xxh64; self.note = note
+            self.bytes = bytes
         }
     }
 
+    /// Machine-readable log, one JSON object per line.
     public let url: URL
-    private let lock = NSLock()
+    /// Daily human-readable logs (`TransferLog`) kept with the app's data.
+    public let logsDirectory: URL?
+    /// A second copy of the human-readable log, e.g. inside a backup drive's `_Parity` folder.
+    public let mirrorLogsDirectory: URL?
+    private let lock: NSLock
 
-    public init(directory: URL = IndexStore.defaultDirectory) {
+    public init(directory: URL = IndexStore.defaultDirectory, writesTransferLog: Bool = true) {
         url = directory.appendingPathComponent("audit.jsonl")
+        logsDirectory = writesTransferLog ? directory.appendingPathComponent(TransferLog.folderName, isDirectory: true) : nil
+        mirrorLogsDirectory = nil
+        lock = NSLock()
+    }
+
+    private init(url: URL, logsDirectory: URL?, mirror: URL?, lock: NSLock) {
+        self.url = url; self.logsDirectory = logsDirectory; self.mirrorLogsDirectory = mirror; self.lock = lock
+    }
+
+    /// The same log, also writing its human-readable lines under `directory` (nil: no mirror).
+    public func mirrored(to directory: URL?) -> AuditLog {
+        AuditLog(url: url, logsDirectory: logsDirectory, mirror: directory, lock: lock)
     }
 
     public func append(_ e: Entry) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard var line = try? enc.encode(e) else { return }
-        line.append(0x0A)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        if var line = try? enc.encode(e) {
+            line.append(0x0A)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: line)
+                try? h.synchronize()
+                try? h.close()
+            }
         }
-        guard let h = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? h.close() }
-        _ = try? h.seekToEnd()
-        try? h.write(contentsOf: line)
-        try? h.synchronize()
+        lock.unlock()
+        if let logsDirectory { TransferLog.write(e, to: logsDirectory) }
+        if let mirrorLogsDirectory { TransferLog.write(e, to: mirrorLogsDirectory) }
     }
 }

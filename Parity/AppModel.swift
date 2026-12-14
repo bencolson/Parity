@@ -146,7 +146,7 @@ final class AppModel {
 
     /// Where the index database and audit log live. Debug builds can point elsewhere with
     /// PARITY_SUPPORT_DIR so test runs never touch the real ones.
-    static var supportDirectory: URL {
+    nonisolated static var supportDirectory: URL {
         #if DEBUG
         if let dir = ProcessInfo.processInfo.environment["PARITY_SUPPORT_DIR"] {
             return URL(fileURLWithPath: dir, isDirectory: true)
@@ -191,6 +191,8 @@ final class AppModel {
             let s = try IndexStore(directory: Self.supportDirectory)
             store = s
             op = Operator(store: s, audit: AuditLog(directory: Self.supportDirectory))
+            let logs = Self.transferLogsDirectory
+            Task.detached(priority: .background) { TransferLog.prune(root: logs, keepingDays: Self.transferLogRetentionDays) }
         } catch {
             store = nil
             op = nil
@@ -306,9 +308,38 @@ final class AppModel {
         return settings.backupDestinations.filter { ids.contains($0.primarySessionID) }.uniquedByID()
     }
 
-    /// Bodies whose clocks Parity is compensating for.
-    var clockNotes: [BodyClock] {
+    /// Bumped when clock notices are dismissed or restored, so views re-read the stored dismissals.
+    private var clockDismissalVersion = 0
+
+    private var clockDismissals: [String: Double] {
+        _ = clockDismissalVersion
+        return store?.clockDismissals(sessionIDs: sessions.map(\.id)) ?? [:]
+    }
+
+    /// Bodies whose clocks Parity is compensating for (all of them, dismissed or not).
+    var significantClocks: [BodyClock] {
         (project?.clock.bodies.values.filter(\.isSignificant) ?? []).sorted { $0.label < $1.label }
+    }
+
+    /// Clock notices to show: those not dismissed for this session at about their current offset.
+    var clockNotes: [BodyClock] {
+        let dismissed = clockDismissals
+        return significantClocks.filter { !$0.staysDismissed(dismissedOffset: dismissed[$0.body]) }
+    }
+
+    /// Clock notices currently hidden for this session.
+    var hiddenClockNoteCount: Int { significantClocks.count - clockNotes.count }
+
+    /// Hides a camera's clock notice for the current session. Correction still applies.
+    func dismissClockNote(_ clock: BodyClock) {
+        store?.dismissClockNotice(body: clock.body, offset: clock.offset, sessionIDs: sessions.map(\.id))
+        clockDismissalVersion += 1
+    }
+
+    /// Shows dismissed clock notices for the current session again.
+    func restoreClockNotes() {
+        store?.restoreClockNotices(sessionIDs: sessions.map(\.id))
+        clockDismissalVersion += 1
     }
 
     enum StatusIcon: Equatable {
@@ -776,10 +807,83 @@ final class AppModel {
     // MARK: Automatic backup sync & checksums
 
     var backupSyncPolicy: BackupSyncPolicy {
-        BackupSyncPolicy(
+        var policy = BackupSyncPolicy(
             archiveRemovedFiles: settings.archiveRemovedBackupFiles,
             archiveReplacedFiles: settings.archiveReplacedBackupFiles
         )
+        policy.writesLogsToBackup = settings.keepTransferLogsOnBackups
+        return policy
+    }
+
+    // MARK: Transfer logs
+
+    /// Daily human-readable logs kept on this Mac. Copies on backup drives are never pruned.
+    nonisolated static let transferLogRetentionDays = 90
+
+    nonisolated static var transferLogsDirectory: URL {
+        supportDirectory.appendingPathComponent(TransferLog.folderName, isDirectory: true)
+    }
+
+    /// Opens today's log in the default text viewer (or the logs folder if nothing was logged yet).
+    func showTodaysLog() {
+        let today = TransferLog.fileURL(in: Self.transferLogsDirectory, for: Date())
+        if FileManager.default.fileExists(atPath: today.path) {
+            NSWorkspace.shared.open(today)
+        } else {
+            revealTransferLogs()
+        }
+    }
+
+    func revealTransferLogs() {
+        let dir = Self.transferLogsDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    /// Header line for a sync run on one destination.
+    nonisolated static func runStartEntry(_ plan: BackupSyncPlan, auto: Bool, approved: Bool) -> AuditLog.Entry {
+        var parts = ["\(auto ? "automatic" : "started by you")\(approved ? ", approved in Trial Sync" : "")"]
+        var work: [String] = []
+        let copies = plan.copies.count
+        if copies > 0 {
+            work.append("\(copies) to copy (\(ByteCountFormatter.string(fromByteCount: Int64(clamping: plan.totalBytesToCopy), countStyle: .file)))")
+        }
+        if !plan.moves.isEmpty { work.append("\(plan.moves.count) to move") }
+        if !plan.archives.isEmpty { work.append("\(plan.archives.count) to \(plan.policy.archiveRemovedFiles ? "archive" : "delete")") }
+        parts.append(work.isEmpty ? "nothing to copy" : work.joined(separator: ", "))
+        return AuditLog.Entry(action: "backup-run-start", source: plan.primaryRoot.path, destination: plan.backupRoot.path,
+                              note: "dest=\(plan.destination.volumeName): " + parts.joined(separator: "; "))
+    }
+
+    /// Footer line summarising a sync run on one destination.
+    nonisolated static func runEndEntry(_ r: BackupSyncResult, plan: BackupSyncPlan?, started: Date) -> AuditLog.Entry {
+        let seconds = Date().timeIntervalSince(started)
+        var counts: [String] = []
+        func add(_ n: Int, _ what: String) { if n > 0 { counts.append("\(n) \(what)") } }
+        add(r.copiedCount - r.repairedCount, "copied")
+        add(r.repairedCount, "damaged copies replaced")
+        add(r.movedCount, "moved")
+        add(r.archivedCount, "archived")
+        add(r.deletedCount, "deleted")
+        add(r.datesCorrectedCount, "dates corrected")
+        add(r.changedDuringCopy.count, "changed during copy")
+        add(r.errors.count, "errors")
+        let outcome: String
+        if r.disconnected { outcome = "stopped: drive disconnected" }
+        else if r.interrupted { outcome = "paused, will resume" }
+        else if r.confirmationBlocked { outcome = "held for confirmation" }
+        else if let issue = r.preflightIssue { outcome = "not started: \(issue.message)" }
+        else if !r.errors.isEmpty { outcome = "finished with errors" }
+        else { outcome = "complete" }
+        var note = "dest=\(r.destination.volumeName): \(outcome)"
+        if !counts.isEmpty { note += "; " + counts.joined(separator: ", ") }
+        let mb = Double(r.bytesCopied) / 1_000_000
+        if seconds >= 1 {
+            note += String(format: "; %.0f s", seconds)
+            if mb >= 1 { note += String(format: ", %.0f MB/s", mb / seconds) }
+        }
+        return AuditLog.Entry(action: "backup-run-end", destination: (plan?.backupRoot ?? r.destination.backupURL).path,
+                              note: note, bytes: r.bytesCopied > 0 ? r.bytesCopied : nil)
     }
 
     /// Configured active destinations opted into Sync mode.
@@ -944,6 +1048,9 @@ final class AppModel {
 
     /// Runs the single destination reviewed in the Trial Sync window with its exact approval set.
     func syncReviewedPlan(_ plan: BackupSyncPlan, approval: BackupSyncApproval) {
+        BackupSyncer.logAudit(AuditLog(directory: Self.supportDirectory), for: plan)?.append(.init(
+            action: "backup-approved", source: plan.primaryRoot.path, destination: plan.backupRoot.path,
+            note: "dest=\(plan.destination.volumeName): \(plan.copies.count) copies, \(plan.copies.filter(\.isOverwrite).count) overwrites, \(plan.moves.count) moves, \(plan.archives.count) removals reviewed"))
         syncBackupsNow(approvals: [plan.destination.id: approval], onlyDestinationID: plan.destination.id)
     }
 
@@ -1022,6 +1129,15 @@ final class AppModel {
                 return p.hasWork
             }
 
+            // Each drive's run is logged with its own start and finish, written only when it actually runs.
+            func logStart(_ p: BackupSyncPlan) {
+                BackupSyncer.logAudit(audit, for: p)?.append(
+                    Self.runStartEntry(p, auto: auto, approved: validated[p.destination.id] != nil))
+            }
+            func logEnd(_ r: BackupSyncResult, _ p: BackupSyncPlan, started: Date) {
+                BackupSyncer.logAudit(audit, for: p)?.append(Self.runEndEntry(r, plan: p, started: started))
+            }
+
             var out: [BackupSyncResult] = []
             for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
                 var r = BackupSyncResult(destination: p.destination)
@@ -1036,6 +1152,9 @@ final class AppModel {
             }
 
             if simultaneous && runnable.count > 1 {
+                // Drives run concurrently here, so they genuinely share one start time.
+                let started = Date()
+                runnable.forEach(logStart)
                 let fanoutResults = BackupSyncer.executeFanout(
                     plans: runnable,
                     store: store,
@@ -1045,10 +1164,15 @@ final class AppModel {
                     throttleProgress: true,
                     progress: onProgress
                 )
+                for r in fanoutResults {
+                    if let p = runnable.first(where: { $0.destination.id == r.destination.id }) { logEnd(r, p, started: started) }
+                }
                 out.append(contentsOf: fanoutResults)
             } else {
                 for p in runnable {
                     if gate.isCancelled { break }
+                    let started = Date()
+                    logStart(p)
                     let r = BackupSyncer.execute(
                         plan: p,
                         store: store,
@@ -1060,6 +1184,7 @@ final class AppModel {
                     )
                     let finishedID = p.destination.id
                     Task { @MainActor in self.backupSyncProgressByDestination.removeValue(forKey: finishedID) }
+                    logEnd(r, p, started: started)
                     out.append(r)
                 }
             }
@@ -1079,6 +1204,10 @@ final class AppModel {
             } else {
                 newPlans[p.destination.id] = nil
             }
+        }
+        for (id, p) in newPlans where p.requiresConfirmation && pendingBackupPlans[id] == nil {
+            audit.append(.init(action: "backup-held", source: p.primaryRoot.path, destination: p.backupRoot.path,
+                               note: "dest=\(p.destination.volumeName): \(p.copies.filter(\.isOverwrite).count) overwrites, \(p.archives.count) removals, \(p.moves.count) moves waiting for review in Trial Sync"))
         }
         pendingBackupPlans = newPlans
         backupPermissionDenied = permDenied
@@ -1223,6 +1352,7 @@ final class AppModel {
         notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
+            Self.logChecksumRun(connected, audit: AuditLog(directory: Self.supportDirectory))
             backupVerifyResult = Self.verifyResult(connected)
             backupVerifyResultAt = Date()
             backupVerifyPaused = connected.contains(where: \.hashInterrupted)
@@ -1239,6 +1369,25 @@ final class AppModel {
         let drives = statuses.filter { $0.checksumMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
         Notifier.post("Backup Checksum Mismatch",
                       "\(mismatches.formatted()) backed-up \(mismatches == 1 ? "file differs" : "files differ") from the session on \(drives). Syncing replaces them.")
+    }
+
+    /// Records each checksum run per destination, with a line per file that differs.
+    static func logChecksumRun(_ statuses: [BackupStatus], audit: AuditLog) {
+        for s in statuses where s.checksumCheckedCount > 0 || s.hashReadErrorCount > 0 || s.hashInterrupted {
+            var parts = ["\(s.checksumCheckedCount) compared", "\(s.checksumMismatchCount) differ"]
+            if s.hashReadErrorCount > 0 { parts.append("\(s.hashReadErrorCount) unreadable, will retry") }
+            if s.hashInterrupted { parts.append("paused while shooting, \(s.checksumPendingCount) left") }
+            audit.append(.init(action: "checksum-run", destination: s.destination.backupURL.path,
+                               note: "dest=\(s.destination.volumeName): " + parts.joined(separator: ", ")))
+            for rel in s.fileMismatchPaths {
+                audit.append(.init(action: "checksum-mismatch", destination: s.destination.backupURL.appendingPathComponent(rel).path,
+                                   note: "backup copy differs from the session; the next sync replaces it"))
+            }
+            if s.hashMismatchCount > 0 {
+                audit.append(.init(action: "checksum-mismatch", destination: s.destination.backupURL.path,
+                                   note: "\(s.hashMismatchCount) CR3 \(s.hashMismatchCount == 1 ? "frame differs" : "frames differ") from the session; the next sync replaces them"))
+            }
+        }
     }
 
     /// One-line outcome of a checksum run, shown until the next one.
@@ -1656,15 +1805,22 @@ final class AppModel {
             store?.addPendingPurges(urls.map(\.path))
             pendingPurges = store?.pendingPurges() ?? []
         } else {
-            PreviewCache.purge(for: urls)
+            Self.logPreviewPurge(PreviewCache.purge(for: urls), files: urls.count)
         }
+    }
+
+    private static func logPreviewPurge(_ cleared: Int, files: Int) {
+        guard cleared > 0 else { return }
+        AuditLog(directory: supportDirectory).append(.init(
+            action: "preview-cache-clear",
+            note: "\(cleared) cached \(cleared == 1 ? "preview" : "previews") moved to the Trash for \(files) repaired \(files == 1 ? "file" : "files"), so Capture One redraws them"))
     }
 
     func flushPendingPurges() {
         guard let store, !captureOne.isRunning else { return }
         let paths = store.pendingPurges()
         guard !paths.isEmpty else { pendingPurges = []; return }
-        PreviewCache.purge(for: paths.map { URL(fileURLWithPath: $0) })
+        Self.logPreviewPurge(PreviewCache.purge(for: paths.map { URL(fileURLWithPath: $0) }), files: paths.count)
         store.clearPendingPurges(paths)
         pendingPurges = []
     }
@@ -1695,9 +1851,6 @@ final class AppModel {
         Task { await rescanProject() }
     }
 
-    func revealAuditLog() {
-        NSWorkspace.shared.activateFileViewerSelecting([AuditLog(directory: Self.supportDirectory).url])
-    }
 }
 
 /// Thread-safe "please stop" signal for long background work.

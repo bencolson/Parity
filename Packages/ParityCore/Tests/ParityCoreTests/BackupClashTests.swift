@@ -76,7 +76,12 @@ struct BackupClashTests {
         func archivedFiles() -> [String] {
             let root = backup.appendingPathComponent(BackupExclusions.archiveFolderName)
             guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
-            return e.compactMap { ($0 as? URL).flatMap { (try? $0.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true ? $0.lastPathComponent : nil } }.sorted()
+            // Transfer logs live in `_Parity/Logs`; only archived session files count here.
+            let logs = root.appendingPathComponent(TransferLog.folderName).standardizedFileURL.path
+            return e.compactMap { ($0 as? URL).flatMap { url in
+                guard !url.standardizedFileURL.path.hasPrefix(logs + "/") else { return nil }
+                return (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true ? url.lastPathComponent : nil
+            } }.sorted()
         }
     }
 

@@ -293,6 +293,18 @@ public struct BodyClock: Sendable, Codable, Hashable {
     public var isReliable: Bool { samples >= 3 && spread < 180 }
     /// Worth telling the user about (beyond normal transfer latency).
     public var isSignificant: Bool { isReliable && abs(offset) >= 120 }
+
+    /// How far the offset may move from the one a notice was dismissed at before it shows again.
+    /// Wide enough to absorb transfer-latency wobble in the estimate, narrow enough that a reset or
+    /// re-set camera clock is noticed.
+    public static let dismissalTolerance: Double = 300
+
+    /// True when a notice dismissed at `dismissedOffset` should stay hidden for this clock: same
+    /// direction (ahead/behind) and within `dismissalTolerance` of it.
+    public func staysDismissed(dismissedOffset: Double?) -> Bool {
+        guard let dismissedOffset else { return false }
+        return (offset < 0) == (dismissedOffset < 0) && abs(offset - dismissedOffset) < Self.dismissalTolerance
+    }
 }
 
 /// Wireless tethering lands each file on the Mac seconds after exposure, so the file's creation time

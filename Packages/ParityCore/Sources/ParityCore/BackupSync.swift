@@ -129,6 +129,9 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Previous versions of each backed-up `.cosessiondb` kept in `_Parity/Session Database History`
     /// when `archiveReplacedFiles` is on (0 disables). Bounded because the database changes on every edit.
     public var sessionDatabaseHistoryCount: Int
+    /// Also write the human-readable transfer log into `<BackupSession>/_Parity/Logs/yyyy-MM-dd/`, so the
+    /// record of what was copied travels with the drive.
+    public var writesLogsToBackup: Bool = true
 
     public init(
         archiveRemovedFiles: Bool = true,
@@ -1511,6 +1514,7 @@ public enum BackupSyncer {
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
+        let audit = logAudit(audit, for: inputPlan)
         var result = BackupSyncResult(destination: inputPlan.destination)
 
         func stopped() -> Bool {
@@ -1582,8 +1586,8 @@ public enum BackupSyncer {
         }
 
         // Clean up stale temp/partial files left by earlier abandoned runs.
-        for stale in plan.staleTempFiles {
-            try? fm.removeItem(at: stale)
+        for stale in plan.staleTempFiles where (try? fm.removeItem(at: stale)) != nil {
+            audit?.append(.init(action: "backup-temp-cleanup", destination: stale.path, note: "left by an earlier interrupted run"))
         }
 
         let totalFiles = plan.moves.count + plan.copies.count + plan.archives.count
@@ -1649,7 +1653,6 @@ public enum BackupSyncer {
             .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
             .appendingPathComponent(runStamp, isDirectory: true)
         let archiveLock = NSLock()
-        let destVolumeName = plan.destination.volumeName
 
         let archiveFile: @Sendable (URL, String) throws -> Void = { fileURL, relativePath in
             archiveLock.lock()
@@ -1658,8 +1661,7 @@ public enum BackupSyncer {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: fileURL, to: target)
             shared.lock.lock(); shared.archiveFolderUsed = runArchiveRoot; shared.lock.unlock()
-            audit?.append(.init(action: "backup-archive", source: fileURL.path, destination: target.path,
-                                note: "dest=\(destVolumeName)"))
+            audit?.append(.init(action: "backup-archive", source: fileURL.path, destination: target.path))
         }
 
         // MARK: Phase 1 — Cycle-safe moves & renames
@@ -1795,12 +1797,13 @@ public enum BackupSyncer {
             noteTouchedParent(c.item.relativePath, c.item.destinationURL)
             if countProgress { addProgressFiles(1) }
             audit?.append(.init(
-                action: wasCloned ? "backup-clone" : "backup-copy",
+                action: c.item.isRepair ? "backup-repair" : (wasCloned ? "backup-clone" : "backup-copy"),
                 source: c.item.sourceURL.path,
                 destination: c.item.destinationURL.path,
                 frameKey: c.item.frameKey,
                 xxh64: c.hash.hex16,
-                note: "dest=\(plan.destination.volumeName)"
+                note: c.item.isRepair ? "previous copy failed its checksum" : nil,
+                bytes: c.copiedBytes
             ))
             if shouldFlush { flushStoreBatches() }
         }
@@ -2354,7 +2357,7 @@ public enum BackupSyncer {
         var datesCorrectedByID: [String: Int] = [:]
         for idx in runnable.indices {
             let resolved = resolveIdenticalOverwrites(
-                runnable[idx], store: store, audit: audit,
+                runnable[idx], store: store, audit: logAudit(audit, for: runnable[idx]),
                 shouldStop: { (gate.map { !$0.waitIfPaused() } ?? false) || shouldStop?() == true }, progress: progress)
             runnable[idx] = resolved.plan
             datesCorrectedByID[runnable[idx].destination.id] = resolved.corrected
@@ -2697,10 +2700,12 @@ public enum BackupSyncer {
                                     store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
                                 }
                             }
-                            audit?.append(.init(
-                                action: "backup-fanout-copy", source: srcURL.path,
+                            logAudit(audit, for: lane.plan)?.append(.init(
+                                action: lane.item.isRepair ? "backup-repair" : "backup-fanout-copy", source: srcURL.path,
                                 destination: lane.item.destinationURL.path, frameKey: lane.item.frameKey,
-                                xxh64: expectedHash.hex16, note: "dest=\(lane.plan.destination.volumeName)"
+                                xxh64: expectedHash.hex16,
+                                note: lane.item.isRepair ? "previous copy failed its checksum" : "read once for all drives",
+                                bytes: srcSize
                             ))
                         case .failure(let err):
                             var t = fanoutBox.tallies[id, default: FanoutTally()]
@@ -2778,6 +2783,19 @@ public enum BackupSyncer {
         return plans.compactMap { resultsByID[$0.destination.id] }
     }
 
+    /// `audit`, also writing the human-readable log into the destination's `_Parity/Logs` folder when the
+    /// plan's policy asks for it.
+    public static func logAudit(_ audit: AuditLog?, for plan: BackupSyncPlan) -> AuditLog? {
+        guard let audit, plan.policy.writesLogsToBackup, audit.mirrorLogsDirectory == nil else { return audit }
+        return audit.mirrored(to: backupLogsDirectory(for: plan.backupRoot))
+    }
+
+    /// `<BackupSession>/_Parity/Logs`.
+    public static func backupLogsDirectory(for backupRoot: URL) -> URL {
+        backupRoot.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+            .appendingPathComponent(TransferLog.folderName, isDirectory: true)
+    }
+
     /// Removes same-size overwrites whose backup copy is byte-identical to the session copy, correcting
     /// the backup's dates instead. Repairs (known checksum mismatches), the session database and any
     /// copy that can't be compared or re-dated are left to the normal verified copy.
@@ -2838,7 +2856,7 @@ public enum BackupSyncer {
             let record = BackupHashRecord(primary: before, backup: after, at: Date(), matched: true)
             if c.isCR3, let fk = c.frameKey { frameRecords[fk] = record } else { fileRecords[c.relativePath] = record }
             audit?.append(.init(action: "backup-date-fix", source: c.sourceURL.path, destination: c.destinationURL.path,
-                                frameKey: c.frameKey, note: "dest=\(plan.destination.volumeName) identical contents"))
+                                frameKey: c.frameKey, note: "contents identical, only the dates differed", bytes: nil))
         }
         guard !resolved.isEmpty else { return (plan, 0) }
         store?.recordBackupManifest(destinationID: plan.destination.id, manifest)

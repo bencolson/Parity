@@ -32,6 +32,7 @@ final class AppSettings {
     var archiveReplacedBackupFiles: Bool { didSet { d.set(archiveReplacedBackupFiles, forKey: "archiveReplacedBackupFiles") } }
     /// Sync multiple connected backup drives at the same time instead of one after another.
     var syncBackupsSimultaneously: Bool { didSet { d.set(syncBackupsSimultaneously, forKey: "syncBackupsSimultaneously") } }
+    var keepTransferLogsOnBackups: Bool { didSet { d.set(keepTransferLogsOnBackups, forKey: "keepTransferLogsOnBackups") } }
     /// Suggest creating matching session folders under the same parent directory on known backup drives.
     var suggestPatternBackups: Bool { didSet { d.set(suggestPatternBackups, forKey: "suggestPatternBackups") } }
     /// Offer to delete verified frames from the card.
@@ -70,6 +71,7 @@ final class AppSettings {
             "archiveRemovedBackupFiles": true,
             "archiveReplacedBackupFiles": true,
             "syncBackupsSimultaneously": false,
+            "keepTransferLogsOnBackups": true,
             "suggestPatternBackups": true,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
@@ -89,6 +91,7 @@ final class AppSettings {
         archiveRemovedBackupFiles = d.bool(forKey: "archiveRemovedBackupFiles")
         archiveReplacedBackupFiles = d.bool(forKey: "archiveReplacedBackupFiles")
         syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
+        keepTransferLogsOnBackups = d.bool(forKey: "keepTransferLogsOnBackups")
         suggestPatternBackups = d.bool(forKey: "suggestPatternBackups")
         allowCardDeletion = d.bool(forKey: "allowCardDeletion")
         hashBeforeDelete = d.bool(forKey: "hashBeforeDelete")

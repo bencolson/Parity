@@ -150,10 +150,11 @@ struct BackupSettingsView: View {
                     .onChange(of: settings.autoSyncBackups) { _, _ in model.invalidateBackupPreviews() }
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+                Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
             } header: {
                 Text("Continuing Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes.")
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive.")
             }
 
             Section {
@@ -231,10 +232,16 @@ struct VerificationSettingsView: View {
                     Button("Reset Skipped Cards") { model.restoreSkippedVerification() }
                         .disabled(!model.hasWaivedFrames)
                 }
+                LabeledContent("Camera clock notices") {
+                    Button(model.hiddenClockNoteCount > 0 ? "Show \(model.hiddenClockNoteCount) Hidden" : "Show Clock Notices") {
+                        model.restoreClockNotes()
+                    }
+                    .disabled(model.hiddenClockNoteCount == 0)
+                }
             } header: {
                 Text("Memory Cards")
             } footer: {
-                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again.")
+                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again. Dismissed camera clock notices stay hidden for the current session unless that camera's clock changes.")
             }
 
             Section {
@@ -242,13 +249,16 @@ struct VerificationSettingsView: View {
                     .onChange(of: settings.sendDiagnostics) { _, on in
                         if on { Diagnostics.start(enabled: true) } else { Diagnostics.stop() }
                     }
-                LabeledContent("Audit Log") {
-                    Button("Reveal in Finder") { model.revealAuditLog() }
+                LabeledContent("Transfer Logs") {
+                    HStack {
+                        Button("Show Today's Log") { model.showTodaysLog() }
+                        Button("Show All") { model.revealTransferLogs() }
+                    }
                 }
             } header: {
                 Text("Diagnostics")
             } footer: {
-                Text("File and folder names are removed before crash reports are sent.")
+                Text("File and folder names are removed before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
             }
         }
         .formStyle(.grouped)
