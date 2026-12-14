@@ -344,7 +344,12 @@ struct MenuPanel: View {
                 symbol: "clock.badge.exclamationmark",
                 tint: .orange,
                 text: "\(c.label) clock is \(Fmt.clockOffset(c.offset)). Adjusted automatically."
-            )
+            ) {
+                Button("Dismiss") { model.dismissClockNote(c) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Hide for this session. Shows again if this camera's clock changes.")
+            }
         }
         if let offline = model.project?.offline, !offline.isEmpty {
             NoticeRow(

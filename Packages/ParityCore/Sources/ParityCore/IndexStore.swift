@@ -153,6 +153,7 @@ public final class IndexStore: @unchecked Sendable {
     private var resolutionCache: [String: Set<ResolutionAction>] = [:]
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupFileCheckCache: [String: [String: BackupHashRecord]] = [:]
+    private var clockDismissalCache: [String: [String: Double]] = [:]
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
     private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
     private var backupStrideCache: [String: [String: [BackupStrideRecord]]] = [:]
@@ -182,6 +183,7 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS resolutions(frame_key TEXT, action TEXT, detail TEXT, at REAL, PRIMARY KEY(frame_key, action));
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
+            CREATE TABLE IF NOT EXISTS clock_dismissals(session_id TEXT, body TEXT, offset REAL, at REAL, PRIMARY KEY(session_id, body));
             CREATE TABLE IF NOT EXISTS backup_file_checks(dest_id TEXT, rel_path TEXT, primary_mtime REAL, backup_mtime REAL, primary_ctime REAL, backup_ctime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
@@ -194,6 +196,7 @@ public final class IndexStore: @unchecked Sendable {
         loadResolutions()
         loadBackupHashes()
         loadBackupFileChecks()
+        loadClockDismissals()
         loadBackupManifest()
         loadBackupPartials()
         loadBackupStrides()
@@ -375,6 +378,42 @@ public final class IndexStore: @unchecked Sendable {
     public func resolutions() -> [String: Set<ResolutionAction>] {
         lock.lock(); defer { lock.unlock() }
         return resolutionCache
+    }
+
+    // MARK: clock notice dismissals
+
+    private func loadClockDismissals() {
+        query("SELECT session_id, body, offset FROM clock_dismissals") { s in
+            guard let sid = sqlite3_column_text(s, 0), let b = sqlite3_column_text(s, 1) else { return }
+            clockDismissalCache[String(cString: sid), default: [:]][String(cString: b)] = sqlite3_column_double(s, 2)
+        }
+    }
+
+    /// Offsets at which each body's clock notice was dismissed in any of `sessionIDs`, by body.
+    public func clockDismissals(sessionIDs: [String]) -> [String: Double] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: Double] = [:]
+        for id in sessionIDs { out.merge(clockDismissalCache[id] ?? [:]) { _, new in new } }
+        return out
+    }
+
+    /// Hides `body`'s clock notice in each of `sessionIDs` while its offset stays near `offset`.
+    public func dismissClockNotice(body: String, offset: Double, sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let t = now().timeIntervalSince1970
+        for id in sessionIDs {
+            run("INSERT OR REPLACE INTO clock_dismissals VALUES(?,?,?,?)", [.text(id), .text(body), .real(offset), .real(t)])
+            clockDismissalCache[id, default: [:]][body] = offset
+        }
+    }
+
+    /// Shows every dismissed clock notice in `sessionIDs` again.
+    public func restoreClockNotices(sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        for id in sessionIDs {
+            run("DELETE FROM clock_dismissals WHERE session_id=?", [.text(id)])
+            clockDismissalCache[id] = nil
+        }
     }
 
     // MARK: backup checksums

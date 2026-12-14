@@ -231,10 +231,16 @@ struct VerificationSettingsView: View {
                     Button("Reset Skipped Cards") { model.restoreSkippedVerification() }
                         .disabled(!model.hasWaivedFrames)
                 }
+                LabeledContent("Camera clock notices") {
+                    Button(model.hiddenClockNoteCount > 0 ? "Show \(model.hiddenClockNoteCount) Hidden" : "Show Clock Notices") {
+                        model.restoreClockNotes()
+                    }
+                    .disabled(model.hiddenClockNoteCount == 0)
+                }
             } header: {
                 Text("Memory Cards")
             } footer: {
-                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again.")
+                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again. Dismissed camera clock notices stay hidden for the current session unless that camera's clock changes.")
             }
 
             Section {
