@@ -1,0 +1,445 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import ParityCore
+
+/// Regression tests for copy-engine failure modes: resuming onto a changed source, skipped primaries
+/// stripping their backups, truncated copies, staged renames, session-database corruption, and
+/// third-party folder handling.
+@Suite("Backup Safety")
+struct BackupSafetyTests {
+
+    private struct Fixture {
+        let tmp: URL
+        let primary: URL
+        let backup: URL
+        let store: IndexStore
+        let session: SessionRef
+        let dest: BackupDestination
+    }
+
+    private func makeFixture(_ name: String, volume: String = "DriveS") throws -> Fixture {
+        let tmp = try TempDir.make()
+        let primary = tmp.appendingPathComponent("Primary/\(name)", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/\(name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: volume, syncMode: .sync)
+        return Fixture(tmp: tmp, primary: primary, backup: backup, store: store, session: session, dest: dest)
+    }
+
+    private func pseudoRandom(_ count: Int, seed: UInt64) -> Data {
+        var bytes = Data(count: count)
+        bytes.withUnsafeMutableBytes { ptr in
+            let words = ptr.bindMemory(to: UInt64.self)
+            var rng = seed
+            for i in 0..<words.count {
+                rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                words[i] = rng
+            }
+        }
+        return bytes
+    }
+
+    private func setMtime(_ url: URL, _ date: Date) throws {
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    // MARK: 1. Crash recovery must not resume onto a changed source
+
+    @Test func strideRecoveryRefusesPartialFromAnEarlierVersionOfTheSource() throws {
+        let f = try makeFixture("ShootStride")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let rel = "Capture/EXPORT.TIF"
+        let src = f.primary.appendingPathComponent(rel)
+        let size = 6 << 20
+        try pseudoRandom(size, seed: 0xA1).write(to: src)
+        try setMtime(src, Date().addingTimeInterval(-600))
+
+        let policy = BackupSyncPolicy(settleWindow: 0, resumableThresholdBytes: 2 << 20, strideBytes: 2 << 20)
+        final class Seen: @unchecked Sendable { let lock = NSLock(); var bytes: UInt64 = 0 }
+        let seen = Seen()
+        let r1 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil,
+            shouldStop: { seen.lock.lock(); defer { seen.lock.unlock() }; return seen.bytes >= (4 << 20) },
+            progress: { p in seen.lock.lock(); seen.bytes = p.bytesDone; seen.lock.unlock() }
+        )
+        #expect(r1.interrupted)
+        #expect(!f.store.backupStrides(destinationID: f.dest.id, relativePath: rel).isEmpty)
+
+        // Simulate a power loss (unclean checkpoint), then the user re-exports the file under the same
+        // name and size. The old partial's strides still verify against the old bytes on disk.
+        var unclean = try #require(f.store.backupPartials(destinationID: f.dest.id)[rel])
+        unclean.cleanFlush = false
+        unclean.hashState = nil
+        f.store.recordBackupPartial(destinationID: f.dest.id, unclean)
+        let newContent = pseudoRandom(size, seed: 0xB2)
+        try newContent.write(to: src)
+        try setMtime(src, Date().addingTimeInterval(-120))
+
+        let p2 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(p2.copies.first?.bytesRemaining == UInt64(size))
+        let r2 = BackupSyncer.execute(plan: p2, store: f.store, audit: nil)
+        #expect(r2.succeeded)
+        #expect(r2.strideRecoveredCount == 0)
+        #expect(r2.resumedZeroRereadCount == 0)
+        let dst = f.backup.appendingPathComponent(rel)
+        #expect(try XXHash64.hashFile(dst, noCache: false) == XXHash64.hash(newContent))
+    }
+
+    @Test func executorRefusesToResumeWhenTheSourceChangesAfterPlanning() throws {
+        let f = try makeFixture("ShootStrideLate")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let rel = "Capture/EXPORT.TIF"
+        let src = f.primary.appendingPathComponent(rel)
+        let size = 6 << 20
+        try pseudoRandom(size, seed: 0xD4).write(to: src)
+        try setMtime(src, Date().addingTimeInterval(-600))
+
+        let policy = BackupSyncPolicy(settleWindow: 0, resumableThresholdBytes: 2 << 20, strideBytes: 2 << 20)
+        final class Seen: @unchecked Sendable { let lock = NSLock(); var bytes: UInt64 = 0 }
+        let seen = Seen()
+        let r1 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil,
+            shouldStop: { seen.lock.lock(); defer { seen.lock.unlock() }; return seen.bytes >= (4 << 20) },
+            progress: { p in seen.lock.lock(); seen.bytes = p.bytesDone; seen.lock.unlock() }
+        )
+        #expect(r1.interrupted)
+        var unclean = try #require(f.store.backupPartials(destinationID: f.dest.id)[rel])
+        unclean.cleanFlush = false
+        unclean.hashState = nil
+        f.store.recordBackupPartial(destinationID: f.dest.id, unclean)
+
+        // Planned while the partial still matches the source…
+        let p2 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(p2.copies.first.map { $0.bytesRemaining < UInt64(size) } == true)
+        // …then the file is re-exported (same name, same size) before the copy starts.
+        let newContent = pseudoRandom(size, seed: 0xE5)
+        try newContent.write(to: src)
+        try setMtime(src, Date().addingTimeInterval(-60))
+
+        let r2 = BackupSyncer.execute(plan: p2, store: f.store, audit: nil)
+        #expect(r2.strideRecoveredCount == 0)
+        let dst = f.backup.appendingPathComponent(rel)
+        #expect(try XXHash64.hashFile(dst, noCache: false) == XXHash64.hash(newContent))
+        // The backup carries the mtime of the bytes it holds, not the planner's stale one.
+        let dstMtime = try #require(FileManager.default.attributesOfItem(atPath: dst.path)[.modificationDate] as? Date)
+        let srcMtime = try #require(FileManager.default.attributesOfItem(atPath: src.path)[.modificationDate] as? Date)
+        #expect(abs(dstMtime.timeIntervalSince(srcMtime)) < 1)
+    }
+
+    @Test func freshResumableTransferClearsStridesFromEarlierAttempts() throws {
+        let f = try makeFixture("ShootFresh")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let rel = "Capture/CLIP.MOV"
+        let src = f.primary.appendingPathComponent(rel)
+        let content = pseudoRandom(5 << 20, seed: 0xC3)
+        try content.write(to: src)
+        try setMtime(src, Date().addingTimeInterval(-600))
+
+        // Leftover stride from some earlier, unrelated attempt with no partial file on disk.
+        f.store.recordBackupStride(destinationID: f.dest.id, BackupStrideRecord(
+            relativePath: rel, strideIndex: 7, strideOffset: 14 << 20, strideLength: 2 << 20, xxh64: "deadbeefdeadbeef"
+        ))
+        let policy = BackupSyncPolicy(settleWindow: 0, resumableThresholdBytes: 2 << 20, strideBytes: 2 << 20)
+        let r = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil
+        )
+        #expect(r.succeeded)
+        #expect(f.store.backupStrides(destinationID: f.dest.id, relativePath: rel).isEmpty)
+        #expect(try XXHash64.hashFile(f.backup.appendingPathComponent(rel), noCache: false) == XXHash64.hash(content))
+    }
+
+    // MARK: 2. Skipped primary files keep their backup copies
+
+    @Test func damagedSettlingAndFutureDatedPrimariesNeverStripTheBackup() throws {
+        let f = try makeFixture("ShootSkip")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+
+        let cr3 = SyntheticCR3.make(.init(dateTimeOriginal: "2026:04:01 09:00:00", fileNumber: 1000301, payloadSize: 64 << 10, seed: 301))
+        let cr3URL = f.primary.appendingPathComponent("Capture/IMG_0301.CR3")
+        try cr3.write(to: cr3URL)
+        try setMtime(cr3URL, old)
+        let cos = f.primary.appendingPathComponent("Capture/IMG_0301.CR3.cos")
+        try Data("rating=3".utf8).write(to: cos)
+        try setMtime(cos, old)
+
+        // Deletion mode: a wrongly-orphaned backup file would be destroyed, not archived.
+        let policy = BackupSyncPolicy(archiveRemovedFiles: false, settleWindow: 20)
+        let r1 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil
+        )
+        #expect(r1.succeeded && r1.copiedCount == 2)
+
+        // Primary CR3 gets truncated (damaged); sidecar is being rewritten right now (settling).
+        try cr3.prefix(cr3.count / 2).write(to: cr3URL)
+        try setMtime(cr3URL, old)
+        try Data("rating=4".utf8).write(to: cos)
+
+        let p2 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(Set(p2.skipped.map(\.reason)) == [.damagedCR3, .settling])
+        #expect(p2.archives.isEmpty)
+        let r2 = BackupSyncer.execute(plan: p2, store: f.store, audit: nil)
+        #expect(r2.succeeded && r2.deletedCount == 0)
+        #expect(try Data(contentsOf: f.backup.appendingPathComponent("Capture/IMG_0301.CR3")) == cr3)
+        #expect(fm.fileExists(atPath: f.backup.appendingPathComponent("Capture/IMG_0301.CR3.cos").path))
+
+        // A file dated a day in the future (wrong camera clock) is not "being written": back it up.
+        let future = f.primary.appendingPathComponent("Capture/FUTURE.txt")
+        try Data("from the future".utf8).write(to: future)
+        try setMtime(future, Date().addingTimeInterval(86_400))
+        let p3 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(p3.copies.contains { $0.relativePath == "Capture/FUTURE.txt" })
+        #expect(!p3.skipped.contains { $0.relativePath == "Capture/FUTURE.txt" })
+    }
+
+    // MARK: 4. Source-side I/O errors are not disconnects
+
+    @Test func sourceReadErrorsAreNeverClassifiedAsBackupDisconnects() {
+        #expect(BackupIOErrors.isVolumeDisconnect(ParityError.io("Write x", EIO)))
+        #expect(!BackupIOErrors.isVolumeDisconnect(ParityError.sourceIO("Read x", EIO)))
+        #expect(BackupIOErrors.isTransient(ParityError.sourceIO("Read x", ETIMEDOUT)))
+        #expect(BackupSyncer.asSourceError(ParityError.io("Read x", EIO)) as? ParityError == .sourceIO("Read x", EIO))
+    }
+
+    @Test func unreadablePrimaryFileFailsAloneWhileTheRestBackUp() throws {
+        let f = try makeFixture("ShootUnreadable")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let old = Date().addingTimeInterval(-600)
+        for i in 0..<5 {
+            let u = f.primary.appendingPathComponent("Capture/note\(i).txt")
+            try Data("note \(i)".utf8).write(to: u)
+            try setMtime(u, old)
+        }
+        let locked = f.primary.appendingPathComponent("Capture/note2.txt")
+        chmod(locked.path, 0)
+        defer { chmod(locked.path, 0o644) }
+
+        let r = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: BackupSyncPolicy(settleWindow: 0)),
+            store: f.store, audit: nil
+        )
+        #expect(!r.disconnected)
+        #expect(r.copiedCount == 4)
+        #expect(r.errors.count == 1)
+    }
+
+    // MARK: 5. Read-back verification evicts the staged file first
+
+    @Test func evictFromCacheSucceedsOnAFreshlyWrittenFile() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appendingPathComponent("blob")
+        try pseudoRandom(1 << 20, seed: 9).write(to: url)
+        let fd = open(url.path, O_RDONLY)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        try PosixIOHints.flushDescriptor(fd, strict: false)
+        #expect(PosixIOHints.evictFromCache(fd: fd, size: 1 << 20))
+        #expect(PosixIOHints.evictFromCache(fd: fd, size: 0))
+    }
+
+    // MARK: 6. Staged renames are recovered, never deleted
+
+    @Test func leftoverStagedRenameIsMovedBackOrArchivedNotDeleted() throws {
+        let f = try makeFixture("ShootStaged")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+
+        #expect(BackupExclusions.stagedMoveOriginalName(".A_0001.CR3.1a2b3c4d.parity-stage") == "A_0001.CR3")
+        #expect(BackupExclusions.stagedMoveOriginalName(".notes.txt.1a2b3c4d.parity-stage") == "notes.txt")
+        #expect(BackupExclusions.stagedMoveOriginalName("notes.txt") == nil)
+
+        // Primary has B.txt; the backup only holds it staged aside from an interrupted rename pass.
+        let content = Data(repeating: 0x5A, count: 200_000)
+        let srcB = f.primary.appendingPathComponent("Capture/B.txt")
+        try content.write(to: srcB)
+        try setMtime(srcB, old)
+        let stagedB = f.backup.appendingPathComponent("Capture/.B.txt.0badf00d.parity-stage")
+        try fm.createDirectory(at: stagedB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try content.write(to: stagedB)
+        // A staged file the primary no longer has at all.
+        let stagedGone = f.backup.appendingPathComponent("Capture/.GONE.txt.0badf00d.parity-stage")
+        try Data("only copy".utf8).write(to: stagedGone)
+
+        let policy = BackupSyncPolicy(archiveRemovedFiles: true, settleWindow: 0)
+        let plan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(plan.staleTempFiles.isEmpty)
+        #expect(plan.copies.isEmpty)
+        #expect(plan.moves.count == 1 && plan.moves.first?.toRelativePath == "Capture/B.txt")
+        #expect(plan.archives.map(\.archiveRelativePath) == ["Capture/GONE.txt"])
+
+        let r = BackupSyncer.execute(plan: plan, store: f.store, audit: nil)
+        #expect(r.succeeded)
+        #expect(try Data(contentsOf: f.backup.appendingPathComponent("Capture/B.txt")) == content)
+        let archive = try #require(r.archiveFolderURL)
+        #expect(try String(contentsOf: archive.appendingPathComponent("Capture/GONE.txt"), encoding: .utf8) == "only copy")
+        #expect(!fm.fileExists(atPath: stagedB.path) && !fm.fileExists(atPath: stagedGone.path))
+    }
+
+    // MARK: 7. Session database: integrity check + bounded history
+
+    private func makeDB(_ url: URL, rows: Int, label: String) throws {
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS images(name TEXT);", nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "BEGIN;", nil, nil, nil) == SQLITE_OK)
+        for i in 0..<rows {
+            #expect(sqlite3_exec(db, "INSERT INTO images VALUES('\(label)-\(i)-\(String(repeating: "x", count: 200))');", nil, nil, nil) == SQLITE_OK)
+        }
+        #expect(sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK)
+    }
+
+    private func rowCount(_ url: URL) -> Int {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return -1 }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT count(*) FROM images;", -1, &stmt, nil) == SQLITE_OK else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : -1
+    }
+
+    @Test func corruptPrimarySessionDatabaseNeverReplacesTheBackup() throws {
+        let f = try makeFixture("ShootDB")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let db = f.primary.appendingPathComponent("ShootDB.cosessiondb")
+        try makeDB(db, rows: 400, label: "good")
+        try setMtime(db, Date().addingTimeInterval(-600))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        let r1 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil
+        )
+        #expect(r1.succeeded)
+        let backupDB = f.backup.appendingPathComponent("ShootDB.cosessiondb")
+        #expect(rowCount(backupDB) == 400)
+
+        // Smash the b-tree header of page 2 (a table page) on the primary.
+        let fh = try FileHandle(forUpdating: db)
+        try fh.seek(toOffset: 4096)
+        try fh.write(contentsOf: Data(repeating: 0xEE, count: 64))
+        try fh.close()
+        try setMtime(db, Date().addingTimeInterval(-60))
+
+        let r2 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil
+        )
+        #expect(!r2.succeeded)
+        #expect(r2.errors.contains { $0.contains("integrity") })
+        #expect(rowCount(backupDB) == 400)
+    }
+
+    @Test func replacedSessionDatabasesAreKeptInABoundedHistory() throws {
+        let f = try makeFixture("ShootHist")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        let db = f.primary.appendingPathComponent("ShootHist.cosessiondb")
+        let policy = BackupSyncPolicy(archiveReplacedFiles: true, settleWindow: 0, sessionDatabaseHistoryCount: 2)
+
+        for round in 0..<4 {
+            try makeDB(db, rows: 1, label: "r\(round)")
+            try setMtime(db, Date().addingTimeInterval(Double(-600 + round * 60)))
+            let r = BackupSyncer.execute(
+                plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+                store: f.store, audit: nil
+            )
+            #expect(r.succeeded)
+        }
+        let historyDir = f.backup
+            .appendingPathComponent(BackupExclusions.archiveFolderName)
+            .appendingPathComponent(BackupExclusions.sessionDatabaseHistoryFolderName)
+        let kept = try fm.contentsOfDirectory(atPath: historyDir.path).filter { $0.hasSuffix(".cosessiondb") }.sorted()
+        #expect(kept.count == 2)
+        // The two newest replaced versions hold 2 and 3 rows (rounds 1 and 2); the live backup holds 4.
+        #expect(kept.map { rowCount(historyDir.appendingPathComponent($0)) }.sorted() == [2, 3])
+        #expect(rowCount(f.backup.appendingPathComponent("ShootHist.cosessiondb")) == 4)
+    }
+
+    // MARK: 8. Truncation, changed files, third-party folder names
+
+    @Test func fileThatGrowsAfterPlanningIsReportedNotTruncated() throws {
+        let f = try makeFixture("ShootGrow")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let small = f.primary.appendingPathComponent("Capture/notes.txt")
+        try Data("short".utf8).write(to: small)
+        try setMtime(small, Date().addingTimeInterval(-600))
+
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        let plan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        try Data("short, then a lot longer".utf8).write(to: small)
+
+        let r = BackupSyncer.execute(plan: plan, store: f.store, audit: nil)
+        #expect(r.changedDuringCopy == ["Capture/notes.txt"])
+        #expect(r.copiedCount == 0)
+        #expect(!FileManager.default.fileExists(atPath: f.backup.appendingPathComponent("Capture/notes.txt").path))
+    }
+
+    @Test func fanoutNeverCommitsACopyTruncatedToThePlannedSize() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let primary = tmp.appendingPathComponent("Primary/ShootFan", isDirectory: true)
+        let backups = ["A", "B"].map { tmp.appendingPathComponent("Backup\($0)/ShootFan", isDirectory: true) }
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        for b in backups { try fm.createDirectory(at: b, withIntermediateDirectories: true) }
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let session = SessionRef(url: primary)
+
+        let clip = primary.appendingPathComponent("Capture/CLIP.MOV")
+        try pseudoRandom(3 << 20, seed: 0xF1).write(to: clip)
+        try setMtime(clip, Date().addingTimeInterval(-600))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        let plans = backups.enumerated().map { i, b in
+            BackupPlanner.plan(
+                primarySession: session,
+                destination: BackupDestination(primarySessionID: session.id, backupURL: b, volumeName: "Fan\(i)", syncMode: .sync),
+                store: store, policy: policy
+            )
+        }
+        // The clip grows between planning and copying.
+        try pseudoRandom(4 << 20, seed: 0xF1).write(to: clip)
+
+        let results = BackupSyncer.executeFanout(plans: plans, store: store, audit: nil)
+        for (r, b) in zip(results, backups) {
+            #expect(r.changedDuringCopy == ["Capture/CLIP.MOV"])
+            #expect(r.copiedCount == 0)
+            #expect(!fm.fileExists(atPath: b.appendingPathComponent("Capture/CLIP.MOV").path))
+        }
+    }
+
+    @Test func primaryFolderNamedLikeAThirdPartyArchiveSyncsOnceNotEveryRun() throws {
+        let f = try makeFixture("ShootOwnArchive")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let mine = f.primary.appendingPathComponent("_Archive/selects.txt")
+        try FileManager.default.createDirectory(at: mine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("photographer's own archive".utf8).write(to: mine)
+        try setMtime(mine, Date().addingTimeInterval(-600))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        let r1 = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy),
+            store: f.store, audit: nil
+        )
+        #expect(r1.succeeded && r1.copiedCount == 1)
+        let p2 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(p2.isEmpty)
+
+        // Deleting the file (folder still on the primary) makes it an ordinary orphan, archived like any other.
+        try FileManager.default.removeItem(at: mine)
+        let p3 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(p3.archives.map(\.relativePath) == ["_Archive/selects.txt"])
+    }
+}

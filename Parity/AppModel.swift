@@ -555,7 +555,7 @@ final class AppModel {
         if settings.autoSyncBackups, !readySyncDests.isEmpty {
             let syncDue = lastAutoSync.map { Date().timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
             if syncDue {
-                Task { await runBackupSync(auto: true, allowBulkRemovalFor: []) }
+                Task { await runBackupSync(auto: true, approvedRemovals: [:]) }
                 return
             }
         }
@@ -654,11 +654,14 @@ final class AppModel {
         backupPermissionDenied = permDenied
     }
 
-    func syncBackupsNow(allowBulkRemovalFor: Set<String> = []) {
-        Task { await runBackupSync(auto: false, allowBulkRemovalFor: allowBulkRemovalFor) }
+    /// `approvedRemovals` maps a destination ID to the archive/delete paths the user confirmed (the
+    /// held plan they were shown). A fresh plan only proceeds if it removes nothing beyond that set,
+    /// so a confirmation can never authorise removals that appeared after it was given.
+    func syncBackupsNow(approvedRemovals: [String: Set<String>] = [:]) {
+        Task { await runBackupSync(auto: false, approvedRemovals: approvedRemovals) }
     }
 
-    private func runBackupSync(auto: Bool, allowBulkRemovalFor: Set<String>) async {
+    private func runBackupSync(auto: Bool, approvedRemovals: [String: Set<String>]) async {
         guard let project, !isSyncingBackups, !isVerifyingBackups else { return }
         let dests = activeSyncDestinations
         guard !dests.isEmpty else { return }
@@ -691,8 +694,8 @@ final class AppModel {
             Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
         }
 
-        let (plans, results) = await Task.detached(priority: auto ? .utility : .userInitiated) {
-            () -> ([BackupSyncPlan], [BackupSyncResult]) in
+        let (plans, results, allowBulkRemovalFor) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+            () -> ([BackupSyncPlan], [BackupSyncResult], Set<String>) in
             // Plan all destinations first.
             let planned: [BackupSyncPlan] = dests.compactMap { dest in
                 guard let session = sessionsByID[dest.primarySessionID] else { return nil }
@@ -704,6 +707,11 @@ final class AppModel {
                     openCaptureOneSessionURL: openC1
                 )
             }
+
+            let allowBulkRemovalFor = Set(planned.compactMap { p -> String? in
+                guard p.requiresBulkRemovalConfirmation, let approved = approvedRemovals[p.destination.id] else { return nil }
+                return p.archives.allSatisfy { approved.contains($0.relativePath) } ? p.destination.id : nil
+            })
 
             let runnable = planned.filter { p in
                 if p.preflightIssue != nil { return false }
@@ -747,7 +755,7 @@ final class AppModel {
                     out.append(r)
                 }
             }
-            return (planned, out)
+            return (planned, out, allowBulkRemovalFor)
         }.value
 
         var newPlans: [String: BackupSyncPlan] = [:]
@@ -778,6 +786,7 @@ final class AppModel {
         let archived = results.reduce(0) { $0 + $1.archivedCount }
         let deleted = results.reduce(0) { $0 + $1.deletedCount }
         let errors = results.flatMap(\.errors)
+        let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let disconnected = results.contains(where: \.disconnected)
         let bulkHeld = results.contains(where: \.bulkRemovalBlocked)
         let hadChanges = (copied + moved + archived + deleted) > 0
@@ -799,12 +808,14 @@ final class AppModel {
             backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
-        } else if hadChanges {
+        } else if hadChanges || changedDuringCopy > 0 {
             var parts: [String] = []
             if copied > 0 { parts.append("\(copied.formatted()) copied") }
             if moved > 0 { parts.append("\(moved.formatted()) moved") }
             if archived > 0 { parts.append("\(archived.formatted()) archived") }
             if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
+            // Files that changed on the primary mid-copy were skipped, not backed up: say so.
+            if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
             backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
             backupSyncNoticeIsWarning = false
             backupSyncNoticeAt = Date()
@@ -943,7 +954,7 @@ final class AppModel {
         Task {
             await refreshBackups(verifyHash: false)
             if suggestion.isNewFolderSuggestion {
-                await runBackupSync(auto: false, allowBulkRemovalFor: [])
+                await runBackupSync(auto: false, approvedRemovals: [:])
             }
         }
     }

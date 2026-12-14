@@ -9,6 +9,8 @@ import SQLite3
 /// are never synced or flagged as missing/extra.
 public enum BackupExclusions {
     public static let archiveFolderName = "_Parity"
+    /// Subfolder of `_Parity` holding the last few replaced versions of each session database.
+    public static let sessionDatabaseHistoryFolderName = "Session Database History"
 
     static let alwaysExcludedDirectories: Set<String> = [
         archiveFolderName,
@@ -45,6 +47,7 @@ public enum BackupExclusions {
         if alwaysExcludedFiles.contains(name) { return true }
         if name.hasPrefix("._") { return true }
         if isParityTempFile(name: name) { return true }
+        if isParityStagedMove(name: name) { return true }
         let lower = name.lowercased()
         if lower.hasSuffix(".cosessiondb-wal") || lower.hasSuffix(".cosessiondb-shm") || lower.hasSuffix(".cosessiondb-journal") {
             return true
@@ -59,11 +62,32 @@ public enum BackupExclusions {
             || name.contains(".parity-tmp-")
     }
 
+    static let stagedMoveSuffix = ".parity-stage"
+
+    /// True for a destination file Parity moved aside mid-rename (`.<name>.<id>.parity-stage`).
+    /// Unlike `.parity-tmp` scratch files these hold the only copy of a backed-up file, so they are
+    /// never deleted as stale: the planner treats them as orphans (rename-matched or archived).
+    public static func isParityStagedMove(name: String) -> Bool {
+        name.hasSuffix(stagedMoveSuffix)
+    }
+
+    /// Original file name of a staged move (`.A_0001.CR3.1a2b3c4d.parity-stage` → `A_0001.CR3`).
+    public static func stagedMoveOriginalName(_ name: String) -> String? {
+        guard isParityStagedMove(name: name), name.hasPrefix(".") else { return nil }
+        var core = String(name.dropFirst().dropLast(stagedMoveSuffix.count))
+        guard let dot = core.lastIndex(of: "."), core.distance(from: dot, to: core.endIndex) == 9 else { return nil }
+        core = String(core[..<dot])
+        return core.isEmpty ? nil : core
+    }
+
     /// True for destination-only third-party backup tool metadata (archives, MHL manifests) that
     /// shouldn't be archived into `_Parity` when continuing a backup started elsewhere.
-    public static func isThirdPartyBackupArtifact(relativeComponents: [String]) -> Bool {
+    /// `primaryTopLevelNames` (lowercased) lists the primary session's own top-level items: a folder
+    /// that exists on the primary (e.g. a photographer's own `_Archive`) is user data, not a
+    /// third-party artifact, and must be synced like any other folder.
+    public static func isThirdPartyBackupArtifact(relativeComponents: [String], primaryTopLevelNames: Set<String> = []) -> Bool {
         guard let first = relativeComponents.first, let last = relativeComponents.last else { return false }
-        if thirdPartyTopLevelDirectories.contains(first) { return true }
+        if thirdPartyTopLevelDirectories.contains(first) && !primaryTopLevelNames.contains(first.lowercased()) { return true }
         if last.lowercased().hasSuffix(".mhl") { return true }
         return false
     }
@@ -95,6 +119,9 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Allow same-volume APFS copy-on-write cloning (`clonefile`). Disabled by default for
     /// verified physical backups; opt-in for fast same-volume staging/tests.
     public var allowSameVolumeClone: Bool
+    /// Previous versions of each backed-up `.cosessiondb` kept in `_Parity/Session Database History`
+    /// when `archiveReplacedFiles` is on (0 disables). Bounded because the database changes on every edit.
+    public var sessionDatabaseHistoryCount: Int
 
     public init(
         archiveRemovedFiles: Bool = true,
@@ -108,7 +135,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
         spaceHeadroomBytes: UInt64 = 256 << 20,
         spaceHeadroomRatio: Double = 0.01,
         maxTransientRetries: Int = 3,
-        allowSameVolumeClone: Bool = false
+        allowSameVolumeClone: Bool = false,
+        sessionDatabaseHistoryCount: Int = 10
     ) {
         self.archiveRemovedFiles = archiveRemovedFiles
         self.archiveReplacedFiles = archiveReplacedFiles
@@ -122,6 +150,7 @@ public struct BackupSyncPolicy: Sendable, Hashable {
         self.spaceHeadroomRatio = spaceHeadroomRatio
         self.maxTransientRetries = max(maxTransientRetries, 0)
         self.allowSameVolumeClone = allowSameVolumeClone
+        self.sessionDatabaseHistoryCount = max(sessionDatabaseHistoryCount, 0)
     }
 }
 
@@ -198,6 +227,9 @@ public struct BackupSyncPlan: Sendable, Hashable {
         public var relativePath: String
         public var destinationURL: URL
         public var size: UInt64
+        /// Path used inside `_Parity/<timestamp>/` (differs from `relativePath` for staged moves,
+        /// which are archived under their original file name).
+        public var archiveRelativePath: String
     }
 
     public enum SkipReason: String, Sendable, Hashable {
@@ -312,6 +344,9 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var bulkRemovalBlocked: Bool = false
     public var archiveFolderURL: URL?
     public var errors: [String] = []
+    /// Files skipped because they changed on the primary while being copied. Not errors (the next
+    /// pass picks them up), but reported so a run is never silently "up to date" while files lag.
+    public var changedDuringCopy: [String] = []
     public var finishedAt: Date = Date()
 
     public init(destination: BackupDestination) {
@@ -387,6 +422,8 @@ public enum BackupPlanner {
         var isCR3: Bool
         var isSQLiteSessionDB: Bool
         var frameKey: String?
+        /// Set for staged moves: the original relative path, used when archiving.
+        var archivePath: String? = nil
     }
 
     /// Deterministic hidden partial-transfer filename beside `destinationURL`.
@@ -427,6 +464,10 @@ public enum BackupPlanner {
         guard fm.fileExists(atPath: primaryRoot.path, isDirectory: &isDir), isDir.boolValue else {
             return fail(.sourceMissing)
         }
+
+        // Top-level names on the primary (lowercased). A destination folder that also exists here is
+        // user data, never a third-party backup artifact.
+        let primaryTopLevelNames = Set(((try? fm.contentsOfDirectory(atPath: primaryRoot.path)) ?? []).map { $0.lowercased() })
 
         // 2. Check mount without triggering network auto-mount.
         guard let volumeURL = BackupVolumeCheck.mountedVolume(for: rawBackupRoot) else {
@@ -501,7 +542,7 @@ public enum BackupPlanner {
         var staleTemps: [URL] = []
         if dstExists {
             scanDestination(
-                root: backupRoot, store: store,
+                root: backupRoot, store: store, primaryTopLevelNames: primaryTopLevelNames,
                 canonicalKey: canonicalKey, entries: &dstEntries, tempFiles: &staleTemps
             )
         }
@@ -516,6 +557,15 @@ public enum BackupPlanner {
         let partials = store?.backupPartials(destinationID: destination.id) ?? [:]
         let manifest = store?.backupManifest(destinationID: destination.id) ?? [:]
         var activePartialPaths = Set<String>()
+
+        // Primary files skipped this pass (settling, damaged/stub CR3, offline placeholder, symlink) still
+        // exist on the primary. Their backup copies must stay put: archiving them would strip the backup
+        // of exactly the files most at risk (a CR3 damaged on the primary, an evicted cloud file).
+        // Their resumable partials are kept too, so a settling file doesn't lose transfer progress.
+        let skippedKeys = Set(skipped.map { canonicalKey($0.relativePath) })
+        for s in skipped {
+            activePartialPaths.insert(partialURL(for: backupRoot.appendingPathComponent(s.relativePath)).standardizedFileURL.path)
+        }
 
         for (key, src) in primaryEntries {
             if let dst = dstEntries[key] {
@@ -570,8 +620,9 @@ public enum BackupPlanner {
         }
 
         for (key, dst) in dstEntries where primaryEntries[key] == nil {
+            if skippedKeys.contains(key) { continue }
             let comps = dst.relativePath.split(separator: "/").map(String.init)
-            if BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: comps) {
+            if BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: comps, primaryTopLevelNames: primaryTopLevelNames) {
                 continue
             }
             orphanedDestinations.append(dst)
@@ -716,7 +767,8 @@ public enum BackupPlanner {
             archives.append(BackupSyncPlan.ArchiveItem(
                 relativePath: orphan.relativePath,
                 destinationURL: orphan.url,
-                size: orphan.size
+                size: orphan.size,
+                archiveRelativePath: orphan.archivePath ?? orphan.relativePath
             ))
         }
 
@@ -848,7 +900,10 @@ public enum BackupPlanner {
             let isDB = url.pathExtension.lowercased() == "cosessiondb"
 
             // Skip files currently being written (within settleWindow), except `.cosessiondb` which uses SQLite backup.
-            if !isDB, policy.settleWindow > 0, now.timeIntervalSince1970 - mtime < policy.settleWindow {
+            // Only a window around "now" counts: a file stamped far in the future (wrong camera/NAS clock)
+            // is not being written, and treating it as settling would keep it out of the backup forever.
+            let age = now.timeIntervalSince1970 - mtime
+            if !isDB, policy.settleWindow > 0, age < policy.settleWindow, age > -policy.settleWindow {
                 skipped.append(.init(relativePath: relPath, reason: .settling))
                 continue
             }
@@ -1037,6 +1092,7 @@ public enum BackupPlanner {
     private static func scanDestination(
         root: URL,
         store: IndexStore?,
+        primaryTopLevelNames: Set<String>,
         canonicalKey: (String) -> String,
         entries: inout [String: FileEntry],
         tempFiles: inout [URL]
@@ -1064,7 +1120,7 @@ public enum BackupPlanner {
             }
             if rv?.isDirectory == true {
                 if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts)
-                    || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts) {
+                    || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts, primaryTopLevelNames: primaryTopLevelNames) {
                     e.skipDescendants()
                 }
                 continue
@@ -1074,18 +1130,31 @@ public enum BackupPlanner {
                 tempFiles.append(url)
                 continue
             }
-            if BackupExclusions.shouldSkipFile(name: name) { continue }
+
+            // A move interrupted mid-stage: keep it as an orphan under its real (hidden) path so rename
+            // matching can put it back where it belongs, or archive it under its original name.
+            var archivePath: String?
+            var logicalName = name
+            if BackupExclusions.isParityStagedMove(name: name) {
+                guard let original = BackupExclusions.stagedMoveOriginalName(name) else { continue }
+                logicalName = original
+                archivePath = (Array(relParts.dropLast()) + [original]).joined(separator: "/")
+            } else if BackupExclusions.shouldSkipFile(name: name) {
+                continue
+            }
 
             let size = UInt64(max(0, rv?.fileSize ?? 0))
             let mtime = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
-            let isCR3 = url.pathExtension.lowercased() == "cr3"
-            let isDB = url.pathExtension.lowercased() == "cosessiondb"
+            let ext = (logicalName as NSString).pathExtension.lowercased()
+            let isCR3 = ext == "cr3"
+            let isDB = archivePath == nil && ext == "cosessiondb"
 
             let ck = canonicalKey(relPath)
             entries[ck] = FileEntry(
                 relativePath: relPath, canonicalKey: ck, url: url,
                 size: size, mtime: mtime, inode: fileInode(url),
-                isCR3: isCR3, isSQLiteSessionDB: isDB, frameKey: nil
+                isCR3: isCR3, isSQLiteSessionDB: isDB, frameKey: nil,
+                archivePath: archivePath
             )
         }
     }
@@ -1130,8 +1199,12 @@ public enum BackupPlanner {
             return entry.size - rec.bytesWritten
         }
 
-        // Case 2: Unclean crash with persisted stride digests on disk.
-        if let strides = store?.backupStrides(destinationID: destinationID, relativePath: entry.relativePath),
+        // Case 2: Unclean crash with persisted stride digests on disk. Strides describe the bytes of the
+        // source as it was when they were written, so they only count while the source is unchanged.
+        if let rec = partials[entry.relativePath],
+           rec.sourceSize == entry.size,
+           abs(rec.sourceMtime - entry.mtime) <= 1.0,
+           let strides = store?.backupStrides(destinationID: destinationID, relativePath: entry.relativePath),
            !strides.isEmpty {
             let maxValidEnd = strides
                 .filter {
@@ -1319,12 +1392,26 @@ public enum BackupSyncer {
             let fromKeys = Set(plan.moves.map { key($0.fromRelativePath) })
             var stagedPaths: [Int: URL] = [:]
 
+            // Put every staged file back at its original path (used when the run stops mid-stage).
+            // Anything that can't be restored keeps its `.parity-stage` name, which the next plan
+            // rename-matches or archives: staged files are never deleted as stale temp files.
+            func rollbackStaged(from start: Int) {
+                for j in start..<plan.moves.count {
+                    if let staged = stagedPaths[j], fm.fileExists(atPath: staged.path) {
+                        try? fm.moveItem(at: staged, to: plan.moves[j].fromDestinationURL)
+                    }
+                }
+            }
+
             for (i, m) in plan.moves.enumerated() {
-                if stopped() { result.interrupted = true; result.finishedAt = Date(); return result }
+                if stopped() {
+                    rollbackStaged(from: 0)
+                    result.interrupted = true; result.finishedAt = Date(); return result
+                }
                 let needsStage = m.isCaseOnlyRename || fromKeys.contains(key(m.toRelativePath))
                 if needsStage && fm.fileExists(atPath: m.fromDestinationURL.path) {
                     let stageURL = m.fromDestinationURL.deletingLastPathComponent()
-                        .appendingPathComponent(".\(m.fromDestinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
+                        .appendingPathComponent(".\(m.fromDestinationURL.lastPathComponent).\(UUID().uuidString.prefix(8))\(BackupExclusions.stagedMoveSuffix)")
                     do {
                         try fm.moveItem(at: m.fromDestinationURL, to: stageURL)
                         stagedPaths[i] = stageURL
@@ -1339,12 +1426,8 @@ public enum BackupSyncer {
             var manifestRemoves: [String] = []
             for (i, m) in plan.moves.enumerated() {
                 if stopped() {
-                    // Roll back any uncompleted staged temp files back to their original paths.
-                    for j in i..<plan.moves.count {
-                        if let staged = stagedPaths[j], fm.fileExists(atPath: staged.path) {
-                            try? fm.moveItem(at: staged, to: plan.moves[j].fromDestinationURL)
-                        }
-                    }
+                    // Roll back any uncompleted staged files to their original paths.
+                    rollbackStaged(from: i)
                     result.interrupted = true
                     break
                 }
@@ -1451,11 +1534,18 @@ public enum BackupSyncer {
             do {
                 try fm.createDirectory(at: item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let effectiveMtime = max(item.sourceMtime, effectiveWalMtime(for: item.sourceURL))
+                let historyKeep = plan.policy.archiveReplacedFiles ? plan.policy.sessionDatabaseHistoryCount : 0
+                let historyDir = backupRoot
+                    .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+                    .appendingPathComponent(BackupExclusions.sessionDatabaseHistoryFolderName, isDirectory: true)
+                    .appendingPathComponent((item.relativePath as NSString).deletingLastPathComponent, isDirectory: true)
                 let ok = try copySQLiteSessionDB(
                     from: item.sourceURL,
                     to: item.destinationURL,
                     profile: plan.volumeProfile,
                     overrideMtime: effectiveMtime,
+                    historyDirectory: historyKeep > 0 ? historyDir : nil,
+                    historyKeep: historyKeep,
                     gate: gate,
                     shouldStop: shouldStop
                 )
@@ -1496,10 +1586,9 @@ public enum BackupSyncer {
 
             let workerCount = min(tuning.smallFileWorkers, smallCopies.count)
             let batchSize = tuning.smallFileFlushBatch
-            // On APFS, a single F_BARRIERFSYNC orders the entire volume's copy-on-write transaction log,
-            // avoiding per-file SCSI/NVMe barrier stalls on external SSDs and RAIDs. On non-APFS volumes
-            // (ExFAT, FAT32, HFS+, SMB), flush each staged file individually before closing.
-            let isAPFS = plan.volumeProfile.filesystemType.lowercased() == "apfs"
+            // Each staged file is flushed and evicted from the buffer cache by `verifyAndCommit` before its
+            // read-back, so verification reads the drive rather than RAM. (A barrier on one file does not
+            // push any other file's dirty pages, so there is no safe batch-wide shortcut.)
             let chunks: [[BackupSyncPlan.CopyItem]] = stride(from: 0, to: smallCopies.count, by: batchSize).map {
                 Array(smallCopies[$0..<min($0 + batchSize, smallCopies.count)])
             }
@@ -1510,10 +1599,11 @@ public enum BackupSyncer {
                 final class StagedSmallBox: @unchecked Sendable {
                     let lock = NSLock()
                     var nextIndex = 0
-                    var staged: [(item: BackupSyncPlan.CopyItem, tmpURL: URL, hash: UInt64, wasCloned: Bool)] = []
+                    var staged: [(item: BackupSyncPlan.CopyItem, tmpURL: URL, hash: UInt64, sourceMtime: Double?, wasCloned: Bool)] = []
                     var disconnected = false
                     var interrupted = false
                     var errors: [String] = []
+                    var changed: [String] = []
                 }
                 let box = StagedSmallBox()
                 let batchSnapshot = batch
@@ -1541,18 +1631,25 @@ public enum BackupSyncer {
                         box.lock.unlock()
 
                         do {
-                            if let staged = try copySmallFileToStaging(
+                            switch try copySmallFileToStaging(
                                 item: item,
                                 allowClone: canSameVolumeClone,
-                                perFileFlush: !isAPFS,
                                 policy: plan.policy,
                                 gate: gate,
                                 shouldStop: shouldStop
                             ) {
+                            case .staged(let staged):
                                 addProgressBytes(item.sourceSize, "Copying small files", item.relativePath)
                                 box.lock.lock()
-                                box.staged.append((item, staged.tmpURL, staged.hash, staged.wasCloned))
+                                box.staged.append((item, staged.tmpURL, staged.hash, staged.sourceMtime, staged.wasCloned))
                                 box.lock.unlock()
+                            case .changed:
+                                audit?.append(.init(action: "backup-skip-changed", source: item.sourceURL.path,
+                                                    destination: item.destinationURL.path,
+                                                    note: "File changed on primary since planning or during copy; skipped for this pass"))
+                                box.lock.lock(); box.changed.append(item.relativePath); box.lock.unlock()
+                            case .interrupted:
+                                box.lock.lock(); box.interrupted = true; box.lock.unlock()
                             }
                         } catch {
                             let disc = checkDisconnected(error)
@@ -1564,15 +1661,7 @@ public enum BackupSyncer {
                     }
                 }
 
-                // On APFS, issue a single volume transaction barrier for the 64-file batch before verifying & committing.
-                if isAPFS && !box.disconnected && !box.interrupted,
-                   let lastNonCloned = box.staged.last(where: { !$0.wasCloned }) {
-                    let flushFD = open(lastNonCloned.tmpURL.path, O_RDONLY | O_NOFOLLOW)
-                    if flushFD >= 0 {
-                        try? PosixIOHints.flushDescriptor(flushFD, strict: false)
-                        close(flushFD)
-                    }
-                }
+                if !box.changed.isEmpty { result.changedDuringCopy.append(contentsOf: box.changed) }
 
                 // Verify, apply metadata, and atomically commit staged files in parallel across the batch workers.
                 if box.disconnected || box.interrupted {
@@ -1607,6 +1696,7 @@ public enum BackupSyncer {
                                 copiedBytes: entry.item.sourceSize,
                                 resumeModeWasZeroReread: false,
                                 resumeModeWasStride: false,
+                                sourceMtime: entry.sourceMtime,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         try archiveFile(existingURL, entry.item.relativePath)
@@ -1678,15 +1768,24 @@ public enum BackupSyncer {
                         try fm.createDirectory(at: item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
                         // Optional Path A: same-volume APFS CoW clone for large files when opted in.
-                        if canSameVolumeClone {
+                        var cloneStat = stat()
+                        if canSameVolumeClone, lstat(item.sourceURL.path, &cloneStat) == 0,
+                           statMatchesPlan(cloneStat, size: item.sourceSize) {
                             let tmpURL = item.destinationURL.deletingLastPathComponent()
                                 .appendingPathComponent(".\(item.destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
                             if PosixIOHints.tryClone(from: item.sourceURL.path, to: tmpURL.path) {
-                                let hash = try XXHash64.hashFile(item.sourceURL, noCache: false, readAhead: true, chunkSize: activeSlabBytes)
+                                let hash: UInt64
+                                do {
+                                    hash = try XXHash64.hashFile(item.sourceURL, noCache: false, readAhead: true, chunkSize: activeSlabBytes)
+                                } catch {
+                                    unlink(tmpURL.path)
+                                    throw asSourceError(error)
+                                }
                                 addProgressBytes(item.bytesRemaining, "Cloning files", item.relativePath)
                                 let job = PipelinedVerifier.PendingCommit(
                                     item: item, tmpURL: tmpURL, expectedHash: hash, copiedBytes: item.sourceSize,
                                     resumeModeWasZeroReread: false, resumeModeWasStride: false,
+                                    sourceMtime: mtimeSeconds(cloneStat),
                                     archiveExisting: { existingURL in
                                         if plan.policy.archiveReplacedFiles { try archiveFile(existingURL, item.relativePath) }
                                     }
@@ -1730,7 +1829,8 @@ public enum BackupSyncer {
                             audit?.append(.init(action: "backup-skip-changed", source: item.sourceURL.path,
                                                 destination: item.destinationURL.path,
                                                 note: "File still changing on primary; skipped for this pass"))
-                        case .staged(let tmpURL, let expectedHash, let copiedBytes, let resumeMode):
+                            result.changedDuringCopy.append(item.relativePath)
+                        case .staged(let tmpURL, let expectedHash, let copiedBytes, let resumeMode, let sourceMtime):
                             let job = PipelinedVerifier.PendingCommit(
                                 item: item,
                                 tmpURL: tmpURL,
@@ -1738,6 +1838,7 @@ public enum BackupSyncer {
                                 copiedBytes: copiedBytes,
                                 resumeModeWasZeroReread: resumeMode == .cleanZeroReread,
                                 resumeModeWasStride: resumeMode == .strideRecovered,
+                                sourceMtime: sourceMtime,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         try archiveFile(existingURL, item.relativePath)
@@ -1812,7 +1913,7 @@ public enum BackupSyncer {
             emit(plan.policy.archiveRemovedFiles ? "Archiving removed files" : "Removing files", item.relativePath)
             do {
                 if plan.policy.archiveRemovedFiles {
-                    try archiveFile(item.destinationURL, item.relativePath)
+                    try archiveFile(item.destinationURL, item.archiveRelativePath)
                     result.archivedCount += 1
                 } else {
                     try fm.removeItem(at: item.destinationURL)
@@ -2026,6 +2127,10 @@ public enum BackupSyncer {
                 }
                 var preStat = stat()
                 guard fstat(srcFD, &preStat) == 0 else { continue }
+                // Grown or shrunk since planning: leave it to the per-destination pass, which reports it as
+                // changed instead of committing a copy truncated to the planned size.
+                guard statMatchesPlan(preStat, size: srcSize) else { continue }
+                let readMtime = mtimeSeconds(preStat)
 
                 for t in liveTargets {
                     if let est = estimatorsSnapshot[t.plan.destination.id] {
@@ -2208,6 +2313,7 @@ public enum BackupSyncer {
                             copiedBytes: srcSize,
                             resumeModeWasZeroReread: false,
                             resumeModeWasStride: false,
+                            sourceMtime: readMtime,
                             archiveExisting: { existingURL in
                                 if lane.plan.policy.archiveReplacedFiles {
                                     let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
@@ -2328,24 +2434,62 @@ public enum BackupSyncer {
     private struct StagedSmallFile {
         var tmpURL: URL
         var hash: UInt64
+        /// mtime of the source as of the read (nil for clones, whose metadata comes from the source).
+        var sourceMtime: Double?
         var wasCloned: Bool
+    }
+
+    private enum SmallStageOutcome {
+        case staged(StagedSmallFile)
+        /// The source no longer matches the plan, or kept changing while being read.
+        case changed
+        case interrupted
+    }
+
+    static func mtimeSeconds(_ st: stat) -> Double {
+        Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+    }
+
+    /// True when `st` still has the planned size and, if `mtime` is given, the planned modification
+    /// time (1 s tolerance, matching the partial-checkpoint checks). A fresh copy only needs the size
+    /// to match (it stamps the read-time mtime on the backup); resuming onto old bytes needs both.
+    static func statMatchesPlan(_ st: stat, size: UInt64, mtime: Double? = nil) -> Bool {
+        guard UInt64(max(0, st.st_size)) == size else { return false }
+        if let mtime { return abs(mtimeSeconds(st) - mtime) <= 1.0 }
+        return true
+    }
+
+    /// Re-tags a ParityError raised while reading the primary so it is never classed as a backup disconnect.
+    static func asSourceError(_ error: Error) -> Error {
+        if let pe = error as? ParityError, case .io(let what, let code) = pe { return ParityError.sourceIO(what, code) }
+        return error
     }
 
     private static func copySmallFileToStaging(
         item: BackupSyncPlan.CopyItem,
         allowClone: Bool,
-        perFileFlush: Bool,
         policy: BackupSyncPolicy,
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?
-    ) throws -> StagedSmallFile? {
+    ) throws -> SmallStageOutcome {
         let tmpURL = item.destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".\(item.destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
 
         // Optional Path A: same-volume APFS CoW clone for small files.
-        if allowClone && PosixIOHints.tryClone(from: item.sourceURL.path, to: tmpURL.path) {
-            let hash = try XXHash64.hashFile(item.sourceURL, noCache: false)
-            return StagedSmallFile(tmpURL: tmpURL, hash: hash, wasCloned: true)
+        if allowClone {
+            var before = stat()
+            guard lstat(item.sourceURL.path, &before) == 0 else {
+                throw ParityError.sourceIO("Stat \(item.sourceURL.lastPathComponent)", errno)
+            }
+            guard statMatchesPlan(before, size: item.sourceSize) else { return .changed }
+            if PosixIOHints.tryClone(from: item.sourceURL.path, to: tmpURL.path) {
+                let hash: UInt64
+                do { hash = try XXHash64.hashFile(item.sourceURL, noCache: false) } catch {
+                    unlink(tmpURL.path)
+                    throw asSourceError(error)
+                }
+                return .staged(StagedSmallFile(tmpURL: tmpURL, hash: hash, sourceMtime: mtimeSeconds(before), wasCloned: true))
+            }
         }
 
         let maxAttempts = 1 + policy.maxTransientRetries
@@ -2355,13 +2499,16 @@ public enum BackupSyncer {
             do {
                 // Small files stay cached (no F_NOCACHE) to avoid synchronous unaligned writes.
                 let srcFD = open(item.sourceURL.path, O_RDONLY | O_NOFOLLOW)
-                guard srcFD >= 0 else { throw ParityError.io("Open \(item.sourceURL.lastPathComponent)", errno) }
+                guard srcFD >= 0 else { throw ParityError.sourceIO("Open \(item.sourceURL.lastPathComponent)", errno) }
                 defer { close(srcFD) }
 
                 var preStat = stat()
                 guard fstat(srcFD, &preStat) == 0 else {
-                    throw ParityError.io("Stat \(item.sourceURL.lastPathComponent)", errno)
+                    throw ParityError.sourceIO("Stat \(item.sourceURL.lastPathComponent)", errno)
                 }
+                // The file must still be the one that was planned: reading `sourceSize` bytes of a file
+                // that has since grown would commit a silently truncated copy.
+                guard statMatchesPlan(preStat, size: item.sourceSize) else { return .changed }
 
                 let size = Int(item.sourceSize)
                 var data = Data(count: size)
@@ -2373,7 +2520,7 @@ public enum BackupSyncer {
                             let r = pread(srcFD, base + got, size - got, off_t(got))
                             if r < 0 {
                                 if errno == EINTR { continue }
-                                throw ParityError.io("Read \(item.sourceURL.lastPathComponent)", errno)
+                                throw ParityError.sourceIO("Read \(item.sourceURL.lastPathComponent)", errno)
                             }
                             if r == 0 { break }
                             got += r
@@ -2383,7 +2530,7 @@ public enum BackupSyncer {
 
                 var postStat = stat()
                 guard fstat(srcFD, &postStat) == 0 else {
-                    throw ParityError.io("Stat \(item.sourceURL.lastPathComponent)", errno)
+                    throw ParityError.sourceIO("Stat \(item.sourceURL.lastPathComponent)", errno)
                 }
                 let mutated = postStat.st_size != preStat.st_size
                     || postStat.st_mtimespec.tv_sec != preStat.st_mtimespec.tv_sec
@@ -2393,7 +2540,7 @@ public enum BackupSyncer {
                     || got != size
                 if mutated {
                     if attempt < maxAttempts { continue }
-                    return nil
+                    return .changed
                 }
 
                 let hash = XXHash64.hash(data)
@@ -2415,16 +2562,13 @@ public enum BackupSyncer {
                             }
                         }
                     }
-                    if perFileFlush {
-                        try PosixIOHints.flushDescriptor(outFD, strict: false)
-                    }
                 } catch {
                     close(outFD)
                     unlink(tmpURL.path)
                     throw error
                 }
                 close(outFD)
-                return StagedSmallFile(tmpURL: tmpURL, hash: hash, wasCloned: false)
+                return .staged(StagedSmallFile(tmpURL: tmpURL, hash: hash, sourceMtime: mtimeSeconds(preStat), wasCloned: false))
             } catch {
                 unlink(tmpURL.path)
                 if BackupIOErrors.isTransient(error) && attempt < maxAttempts {
@@ -2433,13 +2577,13 @@ public enum BackupSyncer {
                         Thread.sleep(forTimeInterval: delay)
                         return shouldStop?() != true
                     }()
-                    if !keepGoing { return nil }
+                    if !keepGoing { return .interrupted }
                     continue
                 }
                 throw error
             }
         }
-        return nil
+        return .changed
     }
 
     // MARK: Path C — Large-File AlignedSlabPool Two-Mode Resumable Staging
@@ -2451,7 +2595,7 @@ public enum BackupSyncer {
     }
 
     private enum StageOutcome {
-        case staged(tmpURL: URL, expectedHash: UInt64, copiedBytes: UInt64, resumeMode: ResumeMode)
+        case staged(tmpURL: URL, expectedHash: UInt64, copiedBytes: UInt64, resumeMode: ResumeMode, sourceMtime: Double)
         case interrupted(bytesCopied: UInt64)
         case sourceChangedMidCopy
     }
@@ -2491,17 +2635,64 @@ public enum BackupSyncer {
         var resumeMode: ResumeMode = .fresh
         let strideSize = policy.strideBytes
 
+        // Open source file (`O_NOFOLLOW`) with adaptive F_NOCACHE + F_RDAHEAD.
+        func openSource() throws -> Int32 {
+            let fd = open(item.sourceURL.path, O_RDONLY | O_NOFOLLOW)
+            guard fd >= 0 else { throw ParityError.sourceIO("Open \(item.sourceURL.lastPathComponent)", errno) }
+            if tuning.largeFileUncached { _ = fcntl(fd, F_NOCACHE, 1) }
+            if tuning.useReadAhead { _ = fcntl(fd, F_RDAHEAD, 1) }
+            return fd
+        }
+
+        func openStaging(existing: Bool) throws -> Int32 {
+            let flags: Int32 = existing ? (O_RDWR | O_NOFOLLOW) : (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
+            let fd = open(tmpURL.path, flags, 0o600)
+            guard fd >= 0 else { throw ParityError.io("Create temp file for \(item.sourceURL.lastPathComponent)", errno) }
+            // Set F_NOCACHE on local large writes so multi-GB backups don't evict Capture One from RAM cache;
+            // keep SMB/NFS cached so macOS smbfs coalesces writes cleanly.
+            if tuning.largeFileUncached { _ = fcntl(fd, F_NOCACHE, 1) }
+            return fd
+        }
+
+        // Stat the source through the descriptor we will read, BEFORE negotiating any resume: old bytes
+        // on disk may only be resumed onto when the source is still the file they were copied from.
+        var srcFD = try openSource()
+        defer { if srcFD >= 0 { close(srcFD) } }
+
+        var preStat = stat()
+        guard fstat(srcFD, &preStat) == 0 else {
+            throw ParityError.sourceIO("Stat \(item.sourceURL.lastPathComponent)", errno)
+        }
+        let readMtime = mtimeSeconds(preStat)
+        guard statMatchesPlan(preStat, size: item.sourceSize) else {
+            // Size changed since planning: copying `sourceSize` bytes would truncate or fail. Retry next pass.
+            if useResumable {
+                try? fm.removeItem(at: tmpURL)
+                store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+            }
+            return .sourceChangedMidCopy
+        }
+
         // Two-mode crash-safe resume negotiation:
         // Mode 1 (clean_flush == true): validate final 64 KiB boundary + restore serialized XXHash64 state (zero re-read).
         // Mode 2 (unclean crash / power loss): stream-verify 64 MiB strides from offset 0 and truncate to last valid stride.
+        // Every mode requires the saved checkpoint's source size/mtime to match the current source: stride digests
+        // only prove the partial still holds what was written, not that it came from today's version of the file.
         if useResumable, fm.fileExists(atPath: tmpURL.path) {
             let diskSize = (try? fm.attributesOfItem(atPath: tmpURL.path)[.size] as? UInt64) ?? 0
             let saved = store?.backupPartials(destinationID: destinationID)[item.relativePath]
-            let strides = store?.backupStrides(destinationID: destinationID, relativePath: item.relativePath) ?? []
+            // Checkpoints record the mtime read from the source descriptor, so compare against this
+            // descriptor's stat (not the planner's 1 s-tolerance value) to catch quick same-size rewrites.
+            let savedMatchesSource = saved.map {
+                $0.sourceSize == item.sourceSize && abs($0.sourceMtime - readMtime) <= 0.001
+            } == true
+            let strides = savedMatchesSource
+                ? (store?.backupStrides(destinationID: destinationID, relativePath: item.relativePath) ?? [])
+                : []
 
             var resumed = false
             // Mode 1: Clean pause zero-reread resume
-            if let saved,
+            if savedMatchesSource, let saved,
                saved.cleanFlush,
                saved.sourceSize == item.sourceSize,
                abs(saved.sourceMtime - item.sourceMtime) <= 1.0,
@@ -2559,7 +2750,7 @@ public enum BackupSyncer {
             }
 
             // Mode 3: Legacy unclean checkpoint without strides (full prefix verification)
-            if !resumed, let saved,
+            if !resumed, savedMatchesSource, let saved,
                saved.sourceSize == item.sourceSize,
                abs(saved.sourceMtime - item.sourceMtime) <= 1.0,
                saved.bytesWritten > 0, saved.bytesWritten < item.sourceSize,
@@ -2582,31 +2773,20 @@ public enum BackupSyncer {
             }
         }
 
-        // Open source file (`O_NOFOLLOW`) with adaptive F_NOCACHE + F_RDAHEAD.
-        func openSource() throws -> Int32 {
-            let fd = open(item.sourceURL.path, O_RDONLY | O_NOFOLLOW)
-            guard fd >= 0 else { throw ParityError.io("Open \(item.sourceURL.lastPathComponent)", errno) }
-            if tuning.largeFileUncached { _ = fcntl(fd, F_NOCACHE, 1) }
-            if tuning.useReadAhead { _ = fcntl(fd, F_RDAHEAD, 1) }
-            return fd
-        }
-
-        func openStaging(existing: Bool) throws -> Int32 {
-            let flags: Int32 = existing ? (O_RDWR | O_NOFOLLOW) : (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
-            let fd = open(tmpURL.path, flags, 0o600)
-            guard fd >= 0 else { throw ParityError.io("Create temp file for \(item.sourceURL.lastPathComponent)", errno) }
-            // Set F_NOCACHE on local large writes so multi-GB backups don't evict Capture One from RAM cache;
-            // keep SMB/NFS cached so macOS smbfs coalesces writes cleanly.
-            if tuning.largeFileUncached { _ = fcntl(fd, F_NOCACHE, 1) }
-            return fd
-        }
-
-        var srcFD = try openSource()
-        defer { if srcFD >= 0 { close(srcFD) } }
-
-        var preStat = stat()
-        guard fstat(srcFD, &preStat) == 0 else {
-            throw ParityError.io("Stat \(item.sourceURL.lastPathComponent)", errno)
+        if useResumable && resumeOffset == 0 {
+            // Fresh resumable transfer: drop strides from any earlier attempt and record which version of
+            // the source the new strides will describe, so crash recovery can refuse a changed source.
+            store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+            store?.recordBackupPartial(destinationID: destinationID, BackupPartialRecord(
+                relativePath: item.relativePath,
+                sourceSize: item.sourceSize,
+                sourceMtime: readMtime,
+                bytesWritten: 0,
+                prefixXXH64: "",
+                cleanFlush: false,
+                hashState: nil,
+                tailXXH64: nil
+            ))
         }
 
         var outFD = try openStaging(existing: resumeOffset > 0)
@@ -2682,7 +2862,7 @@ public enum BackupSyncer {
                     let r = pread(srcFD, buf + got, toRead - got, off_t(offset) + off_t(got))
                     if r < 0 {
                         if errno == EINTR { continue }
-                        throw ParityError.io("Read \(item.sourceURL.lastPathComponent)", errno)
+                        throw ParityError.sourceIO("Read \(item.sourceURL.lastPathComponent)", errno)
                     }
                     if r == 0 { break }
                     got += r
@@ -2757,15 +2937,16 @@ public enum BackupSyncer {
                 store?.recordBackupPartial(destinationID: destinationID, BackupPartialRecord(
                     relativePath: item.relativePath,
                     sourceSize: item.sourceSize,
-                    sourceMtime: item.sourceMtime,
+                    sourceMtime: readMtime,
                     bytesWritten: offset,
                     prefixXXH64: hasher.digest().hex16,
                     cleanFlush: false,
                     hashState: nil,
                     tailXXH64: nil
                 ))
-            } else if !useResumable {
+            } else {
                 unlink(tmpURL.path)
+                if useResumable { store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath) }
             }
             throw error
         }
@@ -2781,7 +2962,7 @@ public enum BackupSyncer {
                 store?.recordBackupPartial(destinationID: destinationID, BackupPartialRecord(
                     relativePath: item.relativePath,
                     sourceSize: item.sourceSize,
-                    sourceMtime: item.sourceMtime,
+                    sourceMtime: readMtime,
                     bytesWritten: offset,
                     prefixXXH64: hasher.digest().hex16,
                     cleanFlush: true,
@@ -2790,6 +2971,7 @@ public enum BackupSyncer {
                 ))
             } else {
                 unlink(tmpURL.path)
+                if useResumable { store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath) }
             }
             return .interrupted(bytesCopied: copiedThisPass)
         }
@@ -2798,7 +2980,7 @@ public enum BackupSyncer {
         var postStat = stat()
         guard srcFD >= 0 && fstat(srcFD, &postStat) == 0 else {
             unlink(tmpURL.path)
-            throw ParityError.io("Stat \(item.sourceURL.lastPathComponent)", errno)
+            throw ParityError.sourceIO("Stat \(item.sourceURL.lastPathComponent)", errno)
         }
         let mutated = postStat.st_size != preStat.st_size
             || postStat.st_mtimespec.tv_sec != preStat.st_mtimespec.tv_sec
@@ -2817,7 +2999,8 @@ public enum BackupSyncer {
             tmpURL: tmpURL,
             expectedHash: hasher.digest(),
             copiedBytes: copiedThisPass,
-            resumeMode: resumeMode
+            resumeMode: resumeMode,
+            sourceMtime: readMtime
         )
     }
 
@@ -2834,6 +3017,8 @@ public enum BackupSyncer {
         to destinationURL: URL,
         profile: BackupVolumeProfile,
         overrideMtime: Double,
+        historyDirectory: URL? = nil,
+        historyKeep: Int = 0,
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?
     ) throws -> SQLiteBackupOutcome {
@@ -2850,7 +3035,7 @@ public enum BackupSyncer {
         let srcRC = sqlite3_open_v2(sourceURL.path, &srcDB, SQLITE_OPEN_READONLY, nil)
         guard srcRC == SQLITE_OK, let src = srcDB else {
             if let s = srcDB { sqlite3_close(s) }
-            throw ParityError.io("Open Capture One session database", EIO)
+            throw ParityError.sourceIO("Open Capture One session database", EIO)
         }
         defer { sqlite3_close(src) }
         sqlite3_busy_timeout(src, 5000)
@@ -2898,8 +3083,24 @@ public enum BackupSyncer {
 
         // Ensure WAL is not left on the temp DB before closing and applying metadata.
         sqlite3_exec(dst, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+
+        // Never replace the backup with a database SQLite itself reports as damaged: a corrupted primary
+        // session must not overwrite the last good copy. (`backup_step` copies pages without checking them.)
+        var problems: [String] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(dst, "PRAGMA quick_check(5);", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let t = sqlite3_column_text(stmt, 0) { problems.append(String(cString: t)) }
+            }
+        } else {
+            problems.append(sqlite3_errmsg(dst).map { String(cString: $0) } ?? "quick_check could not run")
+        }
+        sqlite3_finalize(stmt)
         sqlite3_close(dst)
         dstDB = nil
+        guard problems == ["ok"] else {
+            throw ParityError.verification("Session database failed SQLite integrity check; previous backup kept (\(problems.prefix(2).joined(separator: "; ")))")
+        }
 
         let deferredMeta = AttributePreserver.applyBeforeCommit(
             from: sourceURL,
@@ -2907,6 +3108,21 @@ public enum BackupSyncer {
             profile: profile,
             overrideMtime: overrideMtime
         )
+
+        // Keep the version being replaced (with any sidecars) in a bounded history so a bad edit or a
+        // corruption quick_check can't see still leaves an earlier database to go back to.
+        let fm = FileManager.default
+        if let historyDirectory, historyKeep > 0, fm.fileExists(atPath: destinationURL.path) {
+            try fm.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+            let stem = destinationURL.deletingPathExtension().lastPathComponent
+            let ext = destinationURL.pathExtension
+            let target = uniqueArchiveURL(base: historyDirectory.appendingPathComponent("\(stem) \(archiveTimestamp(Date())).\(ext)"))
+            try fm.moveItem(at: destinationURL, to: target)
+            for suffix in ["-wal", "-shm", "-journal"] where fm.fileExists(atPath: destinationURL.path + suffix) {
+                try? fm.moveItem(atPath: destinationURL.path + suffix, toPath: target.path + suffix)
+            }
+            pruneSessionDatabaseHistory(in: historyDirectory, stem: stem, ext: ext, keep: historyKeep)
+        }
 
         guard rename(tmpURL.path, destinationURL.path) == 0 else {
             throw ParityError.io("Commit session database", errno)
@@ -2921,6 +3137,29 @@ public enum BackupSyncer {
             datesPreserved: deferredMeta.datesPreserved,
             metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded
         )
+    }
+
+    /// Keeps the newest `keep` history copies of one database (timestamps sort chronologically by name).
+    private static func pruneSessionDatabaseHistory(in dir: URL, stem: String, ext: String, keep: Int) {
+        let fm = FileManager.default
+        let prefix = stem + " "
+        let suffix = "." + ext
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        // Only this database's own copies: "<stem> yyyy-MM-dd_HHmmss[-n].<ext>" (not "<stem> 2 …").
+        // Newest first by (timestamp, collision counter) — plain string order would put "-1" before "".
+        let versions: [(name: String, stamp: String, n: Int)] = names.compactMap { name in
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix), name.count > prefix.count + suffix.count else { return nil }
+            let middle = String(name.dropFirst(prefix.count).dropLast(suffix.count))
+            guard middle.range(of: #"^\d{4}-\d{2}-\d{2}_\d{6}(-\d+)?$"#, options: .regularExpression) != nil else { return nil }
+            let stamp = String(middle.prefix(17))
+            let n = middle.count > 17 ? Int(middle.dropFirst(18)) ?? 0 : 0
+            return (name, stamp, n)
+        }
+        .sorted { ($0.stamp, $0.n) > ($1.stamp, $1.n) }
+        for old in versions.dropFirst(keep).map(\.name) {
+            let path = dir.appendingPathComponent(old).path
+            for p in [path, path + "-wal", path + "-shm", path + "-journal"] { unlink(p) }
+        }
     }
 
     private static func effectiveWalMtime(for dbURL: URL) -> Double {
@@ -2960,6 +3199,7 @@ public enum BackupSyncer {
     private static func pruneEmptyDirectories(under backupRoot: URL, primaryRoot: URL) {
         let fm = FileManager.default
         let rootParts = backupRoot.pathComponents
+        let primaryTopLevelNames = Set(((try? fm.contentsOfDirectory(atPath: primaryRoot.path)) ?? []).map { $0.lowercased() })
         guard let e = fm.enumerator(
             at: backupRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -2975,7 +3215,7 @@ public enum BackupSyncer {
             guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
             let relParts = Array(parts.dropFirst(rootParts.count))
             if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts)
-                || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts) {
+                || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts, primaryTopLevelNames: primaryTopLevelNames) {
                 e.skipDescendants()
                 continue
             }
