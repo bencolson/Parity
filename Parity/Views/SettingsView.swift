@@ -227,10 +227,14 @@ struct VerificationSettingsView: View {
                 Toggle("Allow clearing verified frames from cards", isOn: $settings.allowCardDeletion)
                 Toggle("Verify checksums before deleting", isOn: $settings.hashBeforeDelete)
                     .disabled(!settings.allowCardDeletion)
+                LabeledContent("Skipped cards") {
+                    Button("Reset Skipped Cards") { model.restoreSkippedVerification() }
+                        .disabled(!model.hasWaivedFrames)
+                }
             } header: {
                 Text("Memory Cards")
             } footer: {
-                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only.")
+                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again.")
             }
 
             Section {

@@ -1210,6 +1210,9 @@ final class AppModel {
     }
 
     var waivedFrameCount: Int { days.reduce(0) { $0 + $1.waived } }
+    var hasWaivedFrames: Bool {
+        waivedFrameCount > 0 || resolutions.values.contains { $0.contains(.waived) }
+    }
 
     func restoreSkippedVerification() {
         guard let store else { return }
