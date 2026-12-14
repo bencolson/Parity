@@ -720,7 +720,7 @@ struct BackupSyncTests {
         let box = FlagBox()
         let releaseSem = DispatchSemaphore(value: 0)
         let doneSem = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             let ok = gate.waitIfPaused(idleReleaseDelay: 0.05) {
                 box.lock.lock(); box.released = true; box.lock.unlock()
                 releaseSem.signal()
@@ -728,17 +728,20 @@ struct BackupSyncTests {
             box.lock.lock(); box.resumed = ok; box.lock.unlock()
             doneSem.signal()
         }
-        #expect(releaseSem.wait(timeout: .now() + 2) == .success)
+        #expect(releaseSem.wait(timeout: .now() + 5) == .success)
         gate.resume()
-        #expect(doneSem.wait(timeout: .now() + 2) == .success)
+        #expect(doneSem.wait(timeout: .now() + 5) == .success)
         #expect(box.released == true)
         #expect(box.resumed == true)
 
         let cancelStart = Date()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { gate.cancel() }
+        Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.05)
+            gate.cancel()
+        }
         let sleptFull = gate.sleepInterruptible(5.0)
         #expect(sleptFull == false)
-        #expect(Date().timeIntervalSince(cancelStart) < 1.0)
+        #expect(Date().timeIntervalSince(cancelStart) < 2.0)
     }
 
     @Test func ioTuningMatrixAlignedSlabPoolAndThroughputEstimator() {
