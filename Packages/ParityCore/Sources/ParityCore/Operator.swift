@@ -11,6 +11,26 @@ public struct OperationRecord: Sendable, Hashable {
     }
 }
 
+/// Outcome of copying backup-only camera captures back into the master session.
+public struct BackupRecoveryResult: Sendable, Hashable {
+    public var recovered: [URL] = []
+    public var alreadyPresent: [URL] = []
+    public var sidecarsCopied: Int = 0
+    public var errors: [String] = []
+
+    public init(
+        recovered: [URL] = [],
+        alreadyPresent: [URL] = [],
+        sidecarsCopied: Int = 0,
+        errors: [String] = []
+    ) {
+        self.recovered = recovered
+        self.alreadyPresent = alreadyPresent
+        self.sidecarsCopied = sidecarsCopied
+        self.errors = errors
+    }
+}
+
 /// Every write Parity makes goes through here. Rules:
 /// - Never overwrite a file that isn't a crxp stub.
 /// - Copy to a hidden temp file in the destination folder, fsync, verify xxHash64, then atomic rename.
@@ -96,6 +116,164 @@ public final class Operator: Sendable {
         log("recover", cardID: cardID, src: item.file.url, dst: dst, key: key, hash: hash)
         store.setResolution(Resolution(frameKey: key.description, action: .recovered, detail: dst.path, at: Date()))
         return OperationRecord(action: .recovered, source: item.file.url, destination: dst, xxh64: hash)
+    }
+
+    // MARK: Recover backup-only captures back into the master session
+
+    /// Copies intact CR3 captures found only on a backup drive back into the matching relative folder
+    /// inside `primaryRoot`, along with any Capture One sidecars (`.cos` / `.comask`).
+    /// Never overwrites existing master files and never modifies or removes the backup copy.
+    public func recoverBackupOnlyCaptures(
+        _ items: [BackupOnlyCapture],
+        into primaryRoot: URL
+    ) -> BackupRecoveryResult {
+        var result = BackupRecoveryResult()
+        let fm = FileManager.default
+        let resolvedRoot = primaryRoot.standardizedFileURL.resolvingSymlinksInPath()
+
+        for item in items {
+            do {
+                let src = try CR3Inspector.inspect(url: item.url, noCache: true)
+                guard src.health == .intact, let key = src.key, key.description == item.frameKey else {
+                    throw ParityError.preflight("Backup file \(item.cameraName) is not an intact matching CR3")
+                }
+
+                // Preserve relative folder under primaryRoot (e.g. Capture/Look 1/), rejecting traversal.
+                let safeParts = item.relativePath
+                    .split(separator: "/")
+                    .map(String.init)
+                    .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+                let folderParts = safeParts.count > 1 ? Array(safeParts.dropLast()) : ["Capture"]
+                let targetDir = folderParts.reduce(resolvedRoot) { $0.appendingPathComponent($1, isDirectory: true) }
+                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+                let filename = item.url.lastPathComponent
+                let base = item.url.deletingPathExtension().lastPathComponent
+                let ext = item.url.pathExtension
+                var dst = targetDir.appendingPathComponent(filename)
+                var n = 1
+                var matchedExisting = false
+                while fm.fileExists(atPath: dst.path) {
+                    if let existing = try? CR3Inspector.inspect(url: dst, noCache: true),
+                       existing.health == .intact, existing.key == key,
+                       let dstHash = try? XXHash64.hashFile(dst),
+                       let srcHash = try? XXHash64.hashFile(item.url),
+                       dstHash == srcHash {
+                        matchedExisting = true
+                        break
+                    }
+                    dst = targetDir.appendingPathComponent("\(base)-\(n).\(ext)")
+                    n += 1
+                }
+
+                if matchedExisting {
+                    result.alreadyPresent.append(dst)
+                    result.sidecarsCopied += copySidecarsIfMissing(forSourceCR3: item.url, recoveredCR3: dst)
+                    continue
+                }
+
+                let tmp = tempURL(beside: dst)
+                defer { unlink(tmp.path) }
+                let hash = try copyVerified(from: item.url, to: tmp, expectedKey: key)
+                let srcAttrs = try? fm.attributesOfItem(atPath: item.url.path)
+                var attrsToSet: [FileAttributeKey: Any] = [:]
+                if let created = srcAttrs?[.creationDate] { attrsToSet[.creationDate] = created }
+                if let modified = srcAttrs?[.modificationDate] { attrsToSet[.modificationDate] = modified }
+                if !attrsToSet.isEmpty { try? fm.setAttributes(attrsToSet, ofItemAtPath: tmp.path) }
+
+                guard renamex_np(tmp.path, dst.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw ParityError.io("Move into \(targetDir.lastPathComponent)", errno)
+                }
+                guard try XXHash64.hashFile(dst) == hash else {
+                    throw ParityError.verification("\(dst.lastPathComponent) hash mismatch after copy")
+                }
+
+                log("recover-from-backup", cardID: "backup", src: item.url, dst: dst, key: key, hash: hash)
+                result.recovered.append(dst)
+                result.sidecarsCopied += copySidecarsIfMissing(forSourceCR3: item.url, recoveredCR3: dst)
+            } catch {
+                result.errors.append("\(item.cameraName): \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    /// Copies matching Capture One sidecars (`.cos` / `.comask`) from `<srcDir>/CaptureOne/Settings*/`
+    /// into `<dstDir>/CaptureOne/Settings*/` without overwriting existing files.
+    private func copySidecarsIfMissing(forSourceCR3 srcCR3: URL, recoveredCR3 dstCR3: URL) -> Int {
+        let fm = FileManager.default
+        let srcC1 = srcCR3.deletingLastPathComponent().appendingPathComponent("CaptureOne", isDirectory: true)
+        guard let subdirs = try? fm.contentsOfDirectory(
+            at: srcC1,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        let srcName = srcCR3.lastPathComponent
+        let dstName = dstCR3.lastPathComponent
+        let sidecarExts = ["cos", "comask"]
+        var copied = 0
+
+        for settingsDir in subdirs where settingsDir.lastPathComponent.hasPrefix("Settings") {
+            guard (try? settingsDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+            for ext in sidecarExts {
+                let srcSidecar = settingsDir.appendingPathComponent("\(srcName).\(ext)")
+                guard fm.fileExists(atPath: srcSidecar.path) else { continue }
+                let dstSettingsDir = dstCR3.deletingLastPathComponent()
+                    .appendingPathComponent("CaptureOne", isDirectory: true)
+                    .appendingPathComponent(settingsDir.lastPathComponent, isDirectory: true)
+                let dstSidecar = dstSettingsDir.appendingPathComponent("\(dstName).\(ext)")
+                guard !fm.fileExists(atPath: dstSidecar.path) else { continue }
+                do {
+                    try fm.createDirectory(at: dstSettingsDir, withIntermediateDirectories: true)
+                    let tmp = tempURL(beside: dstSidecar)
+                    defer { unlink(tmp.path) }
+                    let hash = try copyRawVerified(from: srcSidecar, to: tmp)
+                    if let attrs = try? fm.attributesOfItem(atPath: srcSidecar.path) {
+                        var copyAttrs: [FileAttributeKey: Any] = [:]
+                        if let created = attrs[.creationDate] { copyAttrs[.creationDate] = created }
+                        if let modified = attrs[.modificationDate] { copyAttrs[.modificationDate] = modified }
+                        if !copyAttrs.isEmpty { try? fm.setAttributes(copyAttrs, ofItemAtPath: tmp.path) }
+                    }
+                    guard renamex_np(tmp.path, dstSidecar.path, UInt32(RENAME_EXCL)) == 0 else { continue }
+                    guard (try? XXHash64.hashFile(dstSidecar)) == hash else { continue }
+                    copied += 1
+                } catch {
+                    continue
+                }
+            }
+        }
+        return copied
+    }
+
+    private func copyRawVerified(from src: URL, to tmp: URL) throws -> UInt64 {
+        let data = try Data(contentsOf: src)
+        let srcHash = XXHash64.hash(data)
+        let out = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard out >= 0 else { throw ParityError.io("Create temp sidecar", errno) }
+        do {
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let w = write(out, base + written, raw.count - written)
+                    if w < 0 {
+                        if errno == EINTR { continue }
+                        throw ParityError.io("Write \(tmp.lastPathComponent)", errno)
+                    }
+                    written += w
+                }
+            }
+            guard fcntl(out, F_FULLFSYNC) == 0 || fsync(out) == 0 else { throw ParityError.io("Flush sidecar", errno) }
+            close(out)
+        } catch {
+            close(out)
+            throw error
+        }
+        guard try XXHash64.hashFile(tmp) == srcHash else {
+            throw ParityError.verification("Sidecar \(src.lastPathComponent) hash mismatch")
+        }
+        return srcHash
     }
 
     // MARK: Verification

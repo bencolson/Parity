@@ -480,4 +480,195 @@ struct BackupSafetyTests {
         let p3 = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
         #expect(p3.archives.map(\.relativePath) == ["_Archive/selects.txt"])
     }
+
+    // MARK: 9. Wrong-session guard & backup-only capture protection (#14)
+
+    @Test func wrongSessionGuardClassifiesConfiguredAndExternalBackupCopiesOnly() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let localMasterURL = tmp.appendingPathComponent("Local/ClientShoot", isDirectory: true)
+        let configuredBackupURL = tmp.appendingPathComponent("ExternalA/ClientShoot", isDirectory: true)
+        let unconfiguredCopyURL = tmp.appendingPathComponent("ExternalB/ClientShoot", isDirectory: true)
+        let standaloneExternalURL = tmp.appendingPathComponent("ExternalB/SoloExternalShoot", isDirectory: true)
+        for dir in [localMasterURL, configuredBackupURL, unconfiguredCopyURL, standaloneExternalURL] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let db = dir.appendingPathComponent("\(dir.lastPathComponent).cosessiondb")
+            try Data("sqlite".utf8).write(to: db)
+        }
+
+        let localMaster = SessionRef(url: localMasterURL)
+        let configuredBackup = SessionRef(url: configuredBackupURL)
+        let unconfiguredCopy = SessionRef(url: unconfiguredCopyURL)
+        let standaloneExternal = SessionRef(url: standaloneExternalURL)
+
+        let dest = BackupDestination(primarySessionID: localMaster.id, backupURL: configuredBackupURL, volumeName: "ShuttleA", syncMode: .sync)
+        let externalCheck: (URL) -> Bool = { $0.path.contains("/External") }
+
+        // 1. Opening a configured backup destination is flagged and points to the expected master.
+        let m1 = BackupSessionGuard.classify(
+            openedSession: configuredBackup,
+            configuredBackups: [dest],
+            knownMasterSessions: [localMaster],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m1?.reason == .configuredBackup)
+        #expect(m1?.expectedMaster == localMaster)
+        #expect(m1?.matchedDestination == dest)
+        #expect(m1?.volumeName == "ShuttleA")
+
+        // 2. Opening an unconfigured external copy of a known local master is flagged.
+        let m2 = BackupSessionGuard.classify(
+            openedSession: unconfiguredCopy,
+            configuredBackups: [],
+            knownMasterSessions: [localMaster],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m2?.reason == .externalCopyOfMaster)
+        #expect(m2?.expectedMaster == localMaster)
+
+        // 3. Opening the real local master is never flagged.
+        let m3 = BackupSessionGuard.classify(
+            openedSession: localMaster,
+            configuredBackups: [dest],
+            knownMasterSessions: [localMaster],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m3 == nil)
+
+        // 4. Opening a standalone external master (with no matching local master) is not falsely flagged.
+        let m4 = BackupSessionGuard.classify(
+            openedSession: standaloneExternal,
+            configuredBackups: [dest],
+            knownMasterSessions: [localMaster],
+            externalVolumeCheck: externalCheck
+        )
+        #expect(m4 == nil)
+
+        // 5. sessionDatabaseURL locates the .cosessiondb file.
+        #expect(BackupSessionGuard.sessionDatabaseURL(in: localMasterURL)?.lastPathComponent == "ClientShoot.cosessiondb")
+    }
+
+    @Test func backupOnlyCapturesDetectedAndHeldAcrossExecuteAndFanout() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primary = tmp.appendingPathComponent("Primary/ShootGuard", isDirectory: true)
+        let backupA = tmp.appendingPathComponent("BackupA/ShootGuard", isDirectory: true)
+        let backupB = tmp.appendingPathComponent("BackupB/ShootGuard", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupA.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupB.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let session = SessionRef(url: primary)
+        let destA = BackupDestination(primarySessionID: session.id, backupURL: backupA, volumeName: "DriveA", syncMode: .sync)
+        let destB = BackupDestination(primarySessionID: session.id, backupURL: backupB, volumeName: "DriveB", syncMode: .sync)
+
+        // One shared master frame + one frame shot ONLY onto DriveA.
+        let masterCR3 = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:01 10:00:01", fileNumber: 1000501, payloadSize: 64 << 10, seed: 501))
+        let backupOnlyCR3 = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:01 10:00:05", fileNumber: 1000502, payloadSize: 64 << 10, seed: 502))
+        let masterURL = primary.appendingPathComponent("Capture/IMG_0501.CR3")
+        let strayURL = backupA.appendingPathComponent("Capture/IMG_0502.CR3")
+        let strayTxt = backupA.appendingPathComponent("Capture/notes.txt")
+        try masterCR3.write(to: masterURL)
+        try backupOnlyCR3.write(to: strayURL)
+        try Data("plain note".utf8).write(to: strayTxt)
+        try setMtime(masterURL, Date().addingTimeInterval(-300))
+
+        // BackupVerifier flags the backup-only CR3 (and ignores plain text files).
+        let snap = ProjectScanner.scan(sessions: [session], store: store)
+        let statusA = BackupVerifier.check(primary: snap, destination: destA, store: store)
+        #expect(statusA.backupOnlyCount == 1)
+        #expect(statusA.backupOnlyCaptures.first?.relativePath == "Capture/IMG_0502.CR3")
+
+        // Planner flags requiresBackupOnlyConfirmation for DriveA, while DriveB is unaffected.
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        let planA = BackupPlanner.plan(primarySession: session, destination: destA, store: store, policy: policy)
+        let planB = BackupPlanner.plan(primarySession: session, destination: destB, store: store, policy: policy)
+        #expect(planA.requiresBackupOnlyConfirmation)
+        #expect(planA.backupOnlyCaptureArchives.map(\.relativePath) == ["Capture/IMG_0502.CR3"])
+        #expect(!planB.requiresBackupOnlyConfirmation)
+
+        // Single-destination execute holds the entire sync for DriveA (neither archives stray nor copies master).
+        let blocked = BackupSyncer.execute(plan: planA, store: store, audit: nil)
+        #expect(blocked.backupOnlyBlocked && !blocked.succeeded)
+        #expect(fm.fileExists(atPath: strayURL.path))
+        #expect(!fm.fileExists(atPath: backupA.appendingPathComponent("Capture/IMG_0501.CR3").path))
+
+        // Fanout holds DriveA while letting DriveB sync normally.
+        let fanout = BackupSyncer.executeFanout(plans: [planA, planB], store: store, audit: nil)
+        let resA = try #require(fanout.first { $0.destination.id == destA.id })
+        let resB = try #require(fanout.first { $0.destination.id == destB.id })
+        #expect(resA.backupOnlyBlocked && !resA.succeeded)
+        #expect(resB.succeeded && resB.copiedCount == 1)
+        #expect(fm.fileExists(atPath: strayURL.path))
+        #expect(fm.fileExists(atPath: backupB.appendingPathComponent("Capture/IMG_0501.CR3").path))
+    }
+
+    @Test func primaryTrashedCR3IsNotFlaggedAsBackupOnly() throws {
+        let f = try makeFixture("ShootTrashCheck")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+
+        let cr3 = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:02 11:00:00", fileNumber: 1000601, payloadSize: 64 << 10, seed: 601))
+        try fm.createDirectory(at: f.primary.appendingPathComponent("Trash"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: f.backup.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try cr3.write(to: f.primary.appendingPathComponent("Trash/IMG_0601.CR3"))
+        try cr3.write(to: f.backup.appendingPathComponent("Capture/IMG_0601.CR3"))
+        try setMtime(f.primary.appendingPathComponent("Trash/IMG_0601.CR3"), Date().addingTimeInterval(-300))
+
+        let snap = ProjectScanner.scan(sessions: [f.session], store: f.store)
+        let status = BackupVerifier.check(primary: snap, destination: f.dest, store: f.store)
+        #expect(status.backupOnlyCaptures.isEmpty)
+
+        // Sync planner matches it as a move into Trash rather than a backup-only capture.
+        let plan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(!plan.requiresBackupOnlyConfirmation)
+        #expect(plan.moves.count == 1)
+        #expect(plan.moves.first?.toRelativePath == "Trash/IMG_0601.CR3")
+    }
+
+    @Test func recoverBackupOnlyCapturesCopiesCR3AndSidecarsVerifiedAndIdempotently() throws {
+        let f = try makeFixture("ShootRecover")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+
+        let backupLook = f.backup.appendingPathComponent("Capture/Look2", isDirectory: true)
+        let backupSettings = backupLook.appendingPathComponent("CaptureOne/Settings160", isDirectory: true)
+        try fm.createDirectory(at: backupSettings, withIntermediateDirectories: true)
+
+        let raw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:03 12:00:00", fileNumber: 1000701, payloadSize: 64 << 10, seed: 701))
+        let backupCR3 = backupLook.appendingPathComponent("IMG_0701.CR3")
+        let backupCos = backupSettings.appendingPathComponent("IMG_0701.CR3.cos")
+        try raw.write(to: backupCR3)
+        try Data("<cos>rating=5</cos>".utf8).write(to: backupCos)
+
+        let snap = ProjectScanner.scan(sessions: [f.session], store: f.store)
+        let status = BackupVerifier.check(primary: snap, destination: f.dest, store: f.store)
+        #expect(status.backupOnlyCount == 1)
+
+        let op = Operator(store: f.store, audit: AuditLog(directory: f.tmp.appendingPathComponent("Audit", isDirectory: true)))
+        let r1 = op.recoverBackupOnlyCaptures(status.backupOnlyCaptures, into: f.primary)
+        #expect(r1.errors.isEmpty)
+        #expect(r1.recovered.count == 1)
+        #expect(r1.sidecarsCopied == 1)
+
+        let masterCR3 = f.primary.appendingPathComponent("Capture/Look2/IMG_0701.CR3")
+        let masterCos = f.primary.appendingPathComponent("Capture/Look2/CaptureOne/Settings160/IMG_0701.CR3.cos")
+        #expect(try XXHash64.hashFile(masterCR3, noCache: false) == XXHash64.hash(raw))
+        #expect(try String(contentsOf: masterCos, encoding: .utf8) == "<cos>rating=5</cos>")
+        // Backup copy remains untouched.
+        #expect(fm.fileExists(atPath: backupCR3.path))
+
+        // Re-running is idempotent and does not duplicate the file.
+        let r2 = op.recoverBackupOnlyCaptures(status.backupOnlyCaptures, into: f.primary)
+        #expect(r2.errors.isEmpty && r2.recovered.isEmpty && r2.alreadyPresent.count == 1)
+
+        // Verification and sync planning now see zero backup-only captures.
+        let snapAfter = ProjectScanner.scan(sessions: [f.session], store: f.store)
+        let statusAfter = BackupVerifier.check(primary: snapAfter, destination: f.dest, store: f.store)
+        #expect(statusAfter.backupOnlyCaptures.isEmpty)
+    }
 }

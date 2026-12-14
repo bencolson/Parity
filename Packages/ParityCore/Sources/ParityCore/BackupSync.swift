@@ -230,6 +230,29 @@ public struct BackupSyncPlan: Sendable, Hashable {
         /// Path used inside `_Parity/<timestamp>/` (differs from `relativePath` for staged moves,
         /// which are archived under their original file name).
         public var archiveRelativePath: String
+        public var isCR3: Bool
+        public var frameKey: String?
+        /// True when this is an intact, non-trash camera capture (`CR3`) whose `FrameKey` has no
+        /// matching copy anywhere in the master session.
+        public var isBackupOnlyCapture: Bool
+
+        public init(
+            relativePath: String,
+            destinationURL: URL,
+            size: UInt64,
+            archiveRelativePath: String,
+            isCR3: Bool = false,
+            frameKey: String? = nil,
+            isBackupOnlyCapture: Bool = false
+        ) {
+            self.relativePath = relativePath
+            self.destinationURL = destinationURL
+            self.size = size
+            self.archiveRelativePath = archiveRelativePath
+            self.isCR3 = isCR3
+            self.frameKey = frameKey
+            self.isBackupOnlyCapture = isBackupOnlyCapture
+        }
     }
 
     public enum SkipReason: String, Sendable, Hashable {
@@ -265,6 +288,16 @@ public struct BackupSyncPlan: Sendable, Hashable {
     public var availableDestinationBytes: UInt64?
     public var requiresBulkRemovalConfirmation: Bool
     public var plannedAt: Date
+
+    /// Orphaned intact, non-trash CR3 captures present on the backup with no copy in the master session.
+    public var backupOnlyCaptureArchives: [ArchiveItem] {
+        archives.filter(\.isBackupOnlyCapture)
+    }
+
+    /// True when syncing would archive/delete camera captures that exist only on backup storage.
+    public var requiresBackupOnlyConfirmation: Bool {
+        !backupOnlyCaptureArchives.isEmpty
+    }
 
     public var isEmpty: Bool { copies.isEmpty && moves.isEmpty && archives.isEmpty }
     public var hasWork: Bool { !isEmpty || !staleTempFiles.isEmpty }
@@ -342,6 +375,7 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var strideRecoveredCount: Int = 0
     public var preflightIssue: BackupPreflightIssue?
     public var bulkRemovalBlocked: Bool = false
+    public var backupOnlyBlocked: Bool = false
     public var archiveFolderURL: URL?
     public var errors: [String] = []
     /// Files skipped because they changed on the primary while being copied. Not errors (the next
@@ -354,7 +388,7 @@ public struct BackupSyncResult: Sendable, Hashable {
     }
 
     public var succeeded: Bool {
-        preflightIssue == nil && !bulkRemovalBlocked && !interrupted && !disconnected && errors.isEmpty
+        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !interrupted && !disconnected && errors.isEmpty
     }
 }
 
@@ -632,17 +666,23 @@ public enum BackupPlanner {
         var matchedPrimaryKeys = Set<String>()
         var matchedOrphanKeys = Set<String>()
 
-        // Pass A: CR3 matching by FrameKey (camera serial + shutter time + exact size).
-        // Lazily inspect orphaned destination CR3s in parallel ONLY when there are both unmatched primary CR3s
-        // and orphaned destination CR3s — avoiding all destination CR3 reads on normal incremental syncs.
+        // Pass A: CR3 matching by FrameKey (camera serial + shutter time + exact size), and
+        // backup-only capture detection for any orphaned destination CR3s.
+        // Inspect orphaned destination CR3s in parallel (cached in `file_cache`) whenever any
+        // orphaned CR3s exist on the destination — still zero destination CR3 reads on normal
+        // incremental syncs where nothing is orphaned.
         let orphanCR3Candidates = orphanedDestinations.filter(\.isCR3)
         let hasUnmatchedPrimaryCR3 = unmatchedPrimaries.contains(where: { $0.isCR3 && $0.frameKey != nil })
         var orphanCR3ByFrameKey: [String: [FileEntry]] = [:]
-        if hasUnmatchedPrimaryCR3 && !orphanCR3Candidates.isEmpty {
+        var orphanCR3FrameKeyByCanonical: [String: String] = [:]
+        if !orphanCR3Candidates.isEmpty {
             let resolvedOrphans = inspectDestinationCR3s(orphanCR3Candidates, store: store)
             for o in resolvedOrphans {
                 if let fk = o.frameKey {
-                    orphanCR3ByFrameKey[fk, default: []].append(o)
+                    orphanCR3FrameKeyByCanonical[o.canonicalKey] = fk
+                    if hasUnmatchedPrimaryCR3 {
+                        orphanCR3ByFrameKey[fk, default: []].append(o)
+                    }
                 }
             }
         }
@@ -763,12 +803,23 @@ public enum BackupPlanner {
             ))
         }
 
+        let primaryFrameKeys = Set(primaryEntries.values.compactMap(\.frameKey))
         for orphan in orphanedDestinations where !matchedOrphanKeys.contains(orphan.canonicalKey) {
+            let archivePath = orphan.archivePath ?? orphan.relativePath
+            let frameKey = orphan.isCR3 ? orphanCR3FrameKeyByCanonical[orphan.canonicalKey] : nil
+            let relFolder = (archivePath as NSString).deletingLastPathComponent
+            let isBackupOnly = orphan.isCR3
+                && frameKey != nil
+                && !primaryFrameKeys.contains(frameKey!)
+                && ProjectScanner.bucket(forRelativeFolder: relFolder) != .trash
             archives.append(BackupSyncPlan.ArchiveItem(
                 relativePath: orphan.relativePath,
                 destinationURL: orphan.url,
                 size: orphan.size,
-                archiveRelativePath: orphan.archivePath ?? orphan.relativePath
+                archiveRelativePath: archivePath,
+                isCR3: orphan.isCR3,
+                frameKey: frameKey,
+                isBackupOnlyCapture: isBackupOnly
             ))
         }
 
@@ -1258,6 +1309,7 @@ public enum BackupSyncer {
         store: IndexStore?,
         audit: AuditLog?,
         allowBulkRemoval: Bool = false,
+        allowBackupOnlyArchive: Bool = false,
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         throttleProgress: Bool = false,
@@ -1274,6 +1326,11 @@ public enum BackupSyncer {
 
         if let issue = plan.preflightIssue {
             result.preflightIssue = issue
+            result.finishedAt = Date()
+            return result
+        }
+        if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
+            result.backupOnlyBlocked = true
             result.finishedAt = Date()
             return result
         }
@@ -1986,6 +2043,7 @@ public enum BackupSyncer {
         store: IndexStore?,
         audit: AuditLog?,
         allowBulkRemovalFor: Set<String> = [],
+        allowBackupOnlyArchiveFor: Set<String> = [],
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         throttleProgress: Bool = false,
@@ -1996,6 +2054,7 @@ public enum BackupSyncer {
                 execute(
                     plan: p, store: store, audit: audit,
                     allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
+                    allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(p.destination.id),
                     gate: gate, shouldStop: shouldStop,
                     throttleProgress: throttleProgress, progress: progress
                 )
@@ -2009,6 +2068,10 @@ public enum BackupSyncer {
             if let issue = p.preflightIssue {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = issue
+                resultsByID[p.destination.id] = r
+            } else if p.requiresBackupOnlyConfirmation && !allowBackupOnlyArchiveFor.contains(p.destination.id) {
+                var r = BackupSyncResult(destination: p.destination)
+                r.backupOnlyBlocked = true
                 resultsByID[p.destination.id] = r
             } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
@@ -2025,6 +2088,7 @@ public enum BackupSyncer {
                 resultsByID[p.destination.id] = execute(
                     plan: p, store: store, audit: audit,
                     allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
+                    allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(p.destination.id),
                     gate: gate, shouldStop: shouldStop,
                     throttleProgress: throttleProgress, progress: progress
                 )
@@ -2415,6 +2479,7 @@ public enum BackupSyncer {
                     ? execute(
                         plan: p, store: store, audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(id),
+                        allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(id),
                         gate: gate, shouldStop: shouldStop,
                         throttleProgress: throttleProgress, progress: progress
                     )

@@ -23,6 +23,7 @@ struct MenuPanel: View {
     }
     @State private var contentHeight: CGFloat = 0
     @State private var skipRequest: CardRequest?
+    @State private var archiveBackupOnlyWarning: AppModel.BackupOnlyWarning?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -188,6 +189,88 @@ struct MenuPanel: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if let wrong = model.wrongSessionAlert {
+            NoticeRow(
+                symbol: "exclamationmark.octagon.fill",
+                tint: .red,
+                text: wrongSessionText(wrong)
+            ) {
+                HStack(spacing: 6) {
+                    if let master = wrong.expectedMaster {
+                        Button("Open Master") {
+                            model.openMasterSession(master)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Reveal Master") {
+                            let target = BackupSessionGuard.sessionDatabaseURL(in: master.url) ?? master.url
+                            NSWorkspace.shared.activateFileViewerSelecting([target])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("Reveal Opened") {
+                            NSWorkspace.shared.activateFileViewerSelecting([wrong.openedSession.url])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        ForEach(model.backupOnlyWarnings) { warning in
+            let count = warning.captures.count
+            NoticeRow(
+                symbol: "exclamationmark.triangle.fill",
+                tint: .red,
+                text: "\(Fmt.plural(count, "frame")) \(count == 1 ? "exists" : "exist") only on \(warning.destination.volumeName) and not in the master session.\(warning.heldPlan != nil ? " Sync is paused until recovered or acknowledged." : "")"
+            ) {
+                HStack(spacing: 6) {
+                    Button(model.isRecoveringBackupCaptures ? "Copying…" : "Copy to Master") {
+                        model.recoverBackupOnlyCaptures(for: warning.id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isRecoveringBackupCaptures || model.isSyncingBackups)
+                    Button("Reveal Files") {
+                        model.revealBackupOnlyCaptures(for: warning.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    if warning.heldPlan != nil {
+                        Button("Allow Archive…") {
+                            archiveBackupOnlyWarning = warning
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isRecoveringBackupCaptures || model.isSyncingBackups)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Archive Backup-Only Captures?",
+            isPresented: Binding(get: { archiveBackupOnlyWarning != nil }, set: { if !$0 { archiveBackupOnlyWarning = nil } }),
+            presenting: archiveBackupOnlyWarning
+        ) { warning in
+            if let plan = warning.heldPlan {
+                let verb = plan.policy.archiveRemovedFiles ? "Archive to _Parity" : "Delete from Backup"
+                Button(verb, role: .destructive) {
+                    let approvedBackupOnly = Set(plan.backupOnlyCaptureArchives.map(\.relativePath))
+                    let approvedRemovals = plan.requiresBulkRemovalConfirmation
+                        ? [plan.destination.id: Set(plan.archives.map(\.relativePath))]
+                        : [:]
+                    model.syncBackupsNow(
+                        approvedRemovals: approvedRemovals,
+                        approvedBackupOnly: [plan.destination.id: approvedBackupOnly]
+                    )
+                }
+            }
+        } message: { warning in
+            let count = warning.captures.count
+            let archiveMode = warning.heldPlan?.policy.archiveRemovedFiles ?? true
+            Text("\(Fmt.plural(count, "camera capture")) on \(warning.destination.volumeName) \(count == 1 ? "has" : "have") no copy in the master session. \(archiveMode ? "Proceeding will move \(count == 1 ? "it" : "them") into _Parity on \(warning.destination.volumeName)." : "Proceeding will permanently delete \(count == 1 ? "it" : "them") from \(warning.destination.volumeName).")")
+        }
         if model.settings.followCaptureOne && model.captureOne.automationDenied {
             NoticeRow(
                 symbol: "lock.shield",
@@ -596,9 +679,19 @@ struct MenuPanel: View {
         .padding(.vertical, 8)
     }
 
+    private func wrongSessionText(_ match: BackupSessionGuard.WrongSessionMatch) -> String {
+        if let master = match.expectedMaster {
+            return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) instead of master session \"\(master.name)\". Sync is paused until closed."
+        }
+        return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName). Switch back to the master session on internal storage."
+    }
+
     private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {
         if isWorking { return "arrow.triangle.2.circlepath" }
         if !s.isConnected { return "externaldrive.badge.xmark" }
+        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+            return "externaldrive.badge.exclamationmark"
+        }
         if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
             return "externaldrive.badge.exclamationmark"
         }
@@ -609,6 +702,9 @@ struct MenuPanel: View {
     private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> Color {
         if isWorking { return .accentColor }
         if !s.isConnected { return .secondary }
+        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+            return .red
+        }
         if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
             return .orange
         }
@@ -619,11 +715,12 @@ struct MenuPanel: View {
     private func backupDetail(_ s: BackupStatus) -> String {
         guard s.isConnected else { return "Not connected" }
         var issues: [String] = []
+        if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
         if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
-        if s.isHashVerified {
+        if s.isHashVerified && !s.hasBackupOnlyCaptures {
             var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
             if let at = s.lastHashVerifiedAt { line += " · \(Fmt.relative(at))" }
             return line

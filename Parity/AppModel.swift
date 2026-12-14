@@ -88,6 +88,13 @@ final class AppModel {
     var isScanningProject = false
     var projectProgress: ProjectScanner.Progress?
     var c1Session: SessionRef?
+    /// Non-nil when Capture One currently has a backup session open instead of the master session.
+    var wrongSessionAlert: BackupSessionGuard.WrongSessionMatch?
+    /// Raw session Capture One currently reports as open (including a blocked backup session).
+    @ObservationIgnored private var rawCaptureOneSessionURL: URL?
+    @ObservationIgnored private var lastNotifiedWrongSessionPath: String?
+    @ObservationIgnored private var notifiedBackupOnlyKeys: [String: Set<String>] = [:]
+    var isRecoveringBackupCaptures = false
     var pendingPurges: [String] = []
     var reviewCardID: String?
 
@@ -182,7 +189,13 @@ final class AppModel {
                 await self?.rescanProject()
             }
         }
-        captureOne.onTerminate = { [weak self] in self?.flushPendingPurges() }
+        captureOne.onTerminate = { [weak self] in
+            guard let self else { return }
+            self.rawCaptureOneSessionURL = nil
+            self.wrongSessionAlert = nil
+            self.lastNotifiedWrongSessionPath = nil
+            self.flushPendingPurges()
+        }
         volumes = VolumeMonitor(
             onMount: { [weak self] url in self?.volumeMounted(url) },
             onUnmount: { [weak self] url in self?.volumeUnmounted(url) })
@@ -280,11 +293,72 @@ final class AppModel {
     }
 
     var statusIcon: StatusIcon {
-        if !settledStubs.isEmpty { return .alert }
-        if cards.contains(where: \.isBusy) || isVerifyingBackups || isSyncingBackups { return .busy }
+        if !settledStubs.isEmpty || wrongSessionAlert != nil || hasBackupOnlyCaptures { return .alert }
+        if cards.contains(where: \.isBusy) || isVerifyingBackups || isSyncingBackups || isRecoveringBackupCaptures { return .busy }
         if settings.detectDroppedFrames && !gaps.isEmpty { return .warning }
         if sessions.isEmpty { return .idle }
         return .active
+    }
+
+    var hasBackupOnlyCaptures: Bool {
+        backupStatuses.contains { $0.isConnected && $0.hasBackupOnlyCaptures }
+            || pendingBackupPlans.values.contains(where: \.requiresBackupOnlyConfirmation)
+    }
+
+    /// Unified per-destination warning for backup-only captures detected during verification or sync planning.
+    struct BackupOnlyWarning: Identifiable, Hashable {
+        var id: String { destination.id }
+        var destination: BackupDestination
+        var primaryRoot: URL
+        var captures: [BackupOnlyCapture]
+        var heldPlan: BackupSyncPlan?
+    }
+
+    var backupOnlyWarnings: [BackupOnlyWarning] {
+        var byID: [String: BackupOnlyWarning] = [:]
+        let sessionsByID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+
+        for status in backupStatuses where status.isConnected && status.hasBackupOnlyCaptures {
+            let primaryRoot = sessionsByID[status.destination.primarySessionID]?.url
+                ?? URL(fileURLWithPath: status.destination.primarySessionID, isDirectory: true)
+            let held = pendingBackupPlans[status.destination.id]
+            byID[status.destination.id] = BackupOnlyWarning(
+                destination: status.destination,
+                primaryRoot: primaryRoot,
+                captures: status.backupOnlyCaptures,
+                heldPlan: (held?.requiresBackupOnlyConfirmation == true) ? held : nil
+            )
+        }
+
+        for plan in pendingBackupPlans.values where plan.requiresBackupOnlyConfirmation {
+            let destID = plan.destination.id
+            if var existing = byID[destID] {
+                existing.heldPlan = plan
+                byID[destID] = existing
+            } else {
+                let captures = plan.backupOnlyCaptureArchives.compactMap { item -> BackupOnlyCapture? in
+                    guard let fk = item.frameKey else { return nil }
+                    let mtime = (try? item.destinationURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                    return BackupOnlyCapture(
+                        relativePath: item.archiveRelativePath,
+                        url: item.destinationURL,
+                        frameKey: fk,
+                        size: item.size,
+                        modified: mtime,
+                        cameraName: URL(fileURLWithPath: item.archiveRelativePath).lastPathComponent
+                    )
+                }
+                guard !captures.isEmpty else { continue }
+                byID[destID] = BackupOnlyWarning(
+                    destination: plan.destination,
+                    primaryRoot: plan.primaryRoot,
+                    captures: captures,
+                    heldPlan: plan
+                )
+            }
+        }
+
+        return byID.values.sorted { $0.destination.volumeName < $1.destination.volumeName }
     }
 
     func gate(for card: CardModel) -> FormatGate? {
@@ -309,14 +383,160 @@ final class AppModel {
 
     // MARK: Project scanning
 
+    /// Queries Capture One's currently open session and classifies it against configured backups
+    /// and known local master sessions so Parity never follows a backup copy as the master session.
+    private func refreshCaptureOneSessionState() async {
+        guard captureOne.isRunning else {
+            rawCaptureOneSessionURL = nil
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            return
+        }
+        guard settings.followCaptureOne || !settings.backupDestinations.isEmpty else {
+            return
+        }
+
+        let opened = await captureOne.currentSession()
+        rawCaptureOneSessionURL = opened?.url
+
+        guard let opened else {
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            return
+        }
+
+        var knownMasters = sessions
+        if let currentMaster = c1Session, !knownMasters.contains(where: { $0.id == currentMaster.id }) {
+            knownMasters.append(currentMaster)
+        }
+        if knownMasters.isEmpty && !settings.projectRoots.isEmpty {
+            let configuredRoots = settings.projectRoots
+            let rootSessions = await Task.detached(priority: .utility) {
+                SessionLocator.sessions(under: configuredRoots)
+            }.value
+            knownMasters.append(contentsOf: rootSessions)
+        }
+
+        let backups = settings.backupDestinations
+        let match = await Task.detached(priority: .utility) {
+            BackupSessionGuard.classify(
+                openedSession: opened,
+                configuredBackups: backups,
+                knownMasterSessions: knownMasters
+            )
+        }.value
+
+        if let match {
+            wrongSessionAlert = match
+            // Never switch the followed master session to the backup copy; anchor on the expected master if available.
+            if c1Session == nil, let expected = match.expectedMaster {
+                c1Session = expected
+            }
+            if isAutoSyncing {
+                activeSyncGate?.cancel()
+            }
+            notifyWrongSession(match)
+        } else {
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            if settings.followCaptureOne {
+                c1Session = opened
+            }
+        }
+    }
+
+    private func notifyWrongSession(_ match: BackupSessionGuard.WrongSessionMatch) {
+        guard lastNotifiedWrongSessionPath != match.openedSession.id else { return }
+        lastNotifiedWrongSessionPath = match.openedSession.id
+        guard settings.notify else { return }
+        let body: String
+        if let master = match.expectedMaster {
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)) instead of master session at \(master.url.path)."
+        } else {
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)). Switch back to the master session on internal storage."
+        }
+        Notifier.post("Backup Session Open in Capture One", body, id: "parity.wrong-session.\(match.openedSession.id)")
+    }
+
+    private func notifyBackupOnlyCaptures(_ warnings: [BackupOnlyWarning]) {
+        let activeIDs = Set(warnings.map(\.id))
+        notifiedBackupOnlyKeys = notifiedBackupOnlyKeys.filter { activeIDs.contains($0.key) }
+
+        for w in warnings {
+            let keys = Set(w.captures.map(\.frameKey))
+            let previous = notifiedBackupOnlyKeys[w.id] ?? []
+            let fresh = keys.subtracting(previous)
+            notifiedBackupOnlyKeys[w.id] = keys
+            guard !fresh.isEmpty, settings.notify else { continue }
+            let count = w.captures.count
+            Notifier.post(
+                "Backup-Only Captures on \(w.destination.volumeName)",
+                "\(count.formatted()) \(count == 1 ? "frame exists" : "frames exist") only on \(w.destination.volumeName) and not in the master session. Copy to master before syncing.",
+                id: "parity.backup-only.\(w.id)"
+            )
+        }
+    }
+
+    func openMasterSession(_ session: SessionRef) {
+        if let dbURL = BackupSessionGuard.sessionDatabaseURL(in: session.url) {
+            NSWorkspace.shared.open(dbURL)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([session.url])
+        }
+    }
+
+    func revealBackupOnlyCaptures(for destinationID: String) {
+        guard let warning = backupOnlyWarnings.first(where: { $0.id == destinationID }) else { return }
+        let urls = warning.captures.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [warning.destination.backupURL] : urls)
+    }
+
+    func recoverBackupOnlyCaptures(for destinationID: String) {
+        guard !isRecoveringBackupCaptures, !isSyncingBackups,
+              let warning = backupOnlyWarnings.first(where: { $0.id == destinationID }),
+              let op = self.op else { return }
+        isRecoveringBackupCaptures = true
+        let captures = warning.captures
+        let primaryRoot = warning.primaryRoot
+        let volumeName = warning.destination.volumeName
+        Task {
+            defer { isRecoveringBackupCaptures = false }
+            let result = await Task.detached(priority: .userInitiated) {
+                op.recoverBackupOnlyCaptures(captures, into: primaryRoot)
+            }.value
+
+            pendingBackupPlans[destinationID] = nil
+            if !result.errors.isEmpty {
+                backupSyncNotice = "Recovered \(result.recovered.count.formatted()) from \(volumeName) with \(result.errors.count.formatted()) \(result.errors.count == 1 ? "error" : "errors")"
+                backupSyncNoticeIsWarning = true
+            } else {
+                let totalRecovered = result.recovered.count + result.alreadyPresent.count
+                var msg = "Copied \(totalRecovered.formatted()) \(totalRecovered == 1 ? "frame" : "frames") from \(volumeName) to master"
+                if result.sidecarsCopied > 0 {
+                    msg += " (+\(result.sidecarsCopied.formatted()) \(result.sidecarsCopied == 1 ? "sidecar" : "sidecars"))"
+                }
+                backupSyncNotice = msg
+                backupSyncNoticeIsWarning = false
+            }
+            backupSyncNoticeAt = Date()
+            await rescanProject()
+            await refreshBackups(verifyHash: false)
+        }
+    }
+
     private func currentRoots() async -> [URL] {
         var roots = settings.projectRoots
-        if settings.followCaptureOne, captureOne.isRunning, let s = await captureOne.currentSession() {
-            c1Session = s
-            roots.append(s.url)
-        } else if !captureOne.isRunning {
-            // Keep following the last open session after Capture One quits.
-            if let s = c1Session, settings.followCaptureOne { roots.append(s.url) }
+        await refreshCaptureOneSessionState()
+        if settings.followCaptureOne {
+            if captureOne.isRunning {
+                // Only follow `c1Session` when it is a genuine master session (or the expected master while a backup is open).
+                if let s = c1Session, wrongSessionAlert != nil || rawCaptureOneSessionURL != nil {
+                    roots.append(s.url)
+                }
+            } else if let s = c1Session {
+                // Keep following the last open master session after Capture One quits.
+                roots.append(s.url)
+            }
         }
         return roots
     }
@@ -524,10 +744,11 @@ final class AppModel {
         activeBackupDestinations.filter { $0.syncMode == .sync }
     }
 
-    /// Destinations currently held by the bulk-removal safety guard awaiting user confirmation.
+    /// Destinations currently held by the bulk-removal safety guard awaiting user confirmation
+    /// (excluding destinations already held by the higher-priority backup-only captures guard).
     var bulkRemovalHeldPlans: [BackupSyncPlan] {
         pendingBackupPlans.values
-            .filter(\.requiresBulkRemovalConfirmation)
+            .filter { $0.requiresBulkRemovalConfirmation && !$0.requiresBackupOnlyConfirmation }
             .sorted { $0.destination.volumeName < $1.destination.volumeName }
     }
 
@@ -621,6 +842,7 @@ final class AppModel {
 
     /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
     func previewBackupSync() async {
+        await refreshCaptureOneSessionState()
         guard let project, !activeSyncDestinations.isEmpty else {
             pendingBackupPlans = [:]
             return
@@ -629,7 +851,7 @@ final class AppModel {
         let dests = activeSyncDestinations
         let policy = backupSyncPolicy
         let store = self.store
-        let openC1 = c1Session?.url
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
 
         let plans = await Task.detached(priority: .userInitiated) { () -> [BackupSyncPlan] in
             dests.compactMap { dest in
@@ -652,17 +874,30 @@ final class AppModel {
         }
         pendingBackupPlans = map
         backupPermissionDenied = permDenied
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
     }
 
     /// `approvedRemovals` maps a destination ID to the archive/delete paths the user confirmed (the
-    /// held plan they were shown). A fresh plan only proceeds if it removes nothing beyond that set,
-    /// so a confirmation can never authorise removals that appeared after it was given.
-    func syncBackupsNow(approvedRemovals: [String: Set<String>] = [:]) {
-        Task { await runBackupSync(auto: false, approvedRemovals: approvedRemovals) }
+    /// held plan they were shown). `approvedBackupOnly` does the same for backup-only CR3 captures.
+    /// A fresh plan only proceeds if it removes nothing beyond those sets, so a confirmation can
+    /// never authorise removals or backup-only captures that appeared after it was given.
+    func syncBackupsNow(
+        approvedRemovals: [String: Set<String>] = [:],
+        approvedBackupOnly: [String: Set<String>] = [:]
+    ) {
+        Task { await runBackupSync(auto: false, approvedRemovals: approvedRemovals, approvedBackupOnly: approvedBackupOnly) }
     }
 
-    private func runBackupSync(auto: Bool, approvedRemovals: [String: Set<String>]) async {
-        guard let project, !isSyncingBackups, !isVerifyingBackups else { return }
+    private func runBackupSync(
+        auto: Bool,
+        approvedRemovals: [String: Set<String>],
+        approvedBackupOnly: [String: Set<String>] = [:]
+    ) async {
+        guard !isSyncingBackups, !isVerifyingBackups, !isRecoveringBackupCaptures else { return }
+        if !auto {
+            await refreshCaptureOneSessionState()
+        }
+        guard let project else { return }
         let dests = activeSyncDestinations
         guard !dests.isEmpty else { return }
 
@@ -670,7 +905,7 @@ final class AppModel {
         let policy = backupSyncPolicy
         let store = self.store
         let audit = AuditLog(directory: Self.supportDirectory)
-        let openC1 = c1Session?.url
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
         let simultaneous = settings.syncBackupsSimultaneously
 
         let gate = ExecutionGate()
@@ -694,8 +929,8 @@ final class AppModel {
             Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
         }
 
-        let (plans, results, allowBulkRemovalFor) = await Task.detached(priority: auto ? .utility : .userInitiated) {
-            () -> ([BackupSyncPlan], [BackupSyncResult], Set<String>) in
+        let (plans, results, allowBulkRemovalFor, allowBackupOnlyFor) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+            () -> ([BackupSyncPlan], [BackupSyncResult], Set<String>, Set<String>) in
             // Plan all destinations first.
             let planned: [BackupSyncPlan] = dests.compactMap { dest in
                 guard let session = sessionsByID[dest.primarySessionID] else { return nil }
@@ -713,8 +948,14 @@ final class AppModel {
                 return p.archives.allSatisfy { approved.contains($0.relativePath) } ? p.destination.id : nil
             })
 
+            let allowBackupOnlyFor = Set(planned.compactMap { p -> String? in
+                guard p.requiresBackupOnlyConfirmation, let approved = approvedBackupOnly[p.destination.id] else { return nil }
+                return p.backupOnlyCaptureArchives.allSatisfy { approved.contains($0.relativePath) } ? p.destination.id : nil
+            })
+
             let runnable = planned.filter { p in
                 if p.preflightIssue != nil { return false }
+                if p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id) { return false }
                 if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) { return false }
                 return p.hasWork
             }
@@ -723,6 +964,7 @@ final class AppModel {
             for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = p.preflightIssue
+                r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id)
                 r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id)
                 out.append(r)
             }
@@ -733,6 +975,7 @@ final class AppModel {
                     store: store,
                     audit: audit,
                     allowBulkRemovalFor: allowBulkRemovalFor,
+                    allowBackupOnlyArchiveFor: allowBackupOnlyFor,
                     gate: gate,
                     throttleProgress: true,
                     progress: onProgress
@@ -746,6 +989,7 @@ final class AppModel {
                         store: store,
                         audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
+                        allowBackupOnlyArchive: allowBackupOnlyFor.contains(p.destination.id),
                         gate: gate,
                         throttleProgress: true,
                         progress: onProgress
@@ -755,15 +999,17 @@ final class AppModel {
                     out.append(r)
                 }
             }
-            return (planned, out, allowBulkRemovalFor)
+            return (planned, out, allowBulkRemovalFor, allowBackupOnlyFor)
         }.value
 
         var newPlans: [String: BackupSyncPlan] = [:]
         var permDenied = false
         for p in plans {
             if case .permissionDenied = p.preflightIssue { permDenied = true }
-            // Retain plans that are held for bulk-removal confirmation or hit a preflight error.
-            if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
+            // Retain plans that are held for backup-only or bulk-removal confirmation, or hit a preflight error.
+            if p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id) {
+                newPlans[p.destination.id] = p
+            } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
                 newPlans[p.destination.id] = p
             } else if p.preflightIssue != nil {
                 newPlans[p.destination.id] = p
@@ -771,6 +1017,7 @@ final class AppModel {
         }
         pendingBackupPlans = newPlans
         backupPermissionDenied = permDenied
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
 
         for r in results {
             backupSyncResults[r.destination.id] = r
@@ -788,6 +1035,7 @@ final class AppModel {
         let errors = results.flatMap(\.errors)
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let disconnected = results.contains(where: \.disconnected)
+        let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let bulkHeld = results.contains(where: \.bulkRemovalBlocked)
         let hadChanges = (copied + moved + archived + deleted) > 0
 
@@ -798,6 +1046,10 @@ final class AppModel {
             backupSyncNoticeAt = Date()
         } else if disconnected {
             backupSyncNotice = "Backup stopped because a drive was disconnected"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if backupOnlyHeld {
+            backupSyncNotice = "Backup paused — captures exist only on backup storage"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if bulkHeld {
@@ -899,6 +1151,7 @@ final class AppModel {
 
         backupSuggestions = suggestions
         backupStatuses = statuses
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
             backupVerifyResult = Self.verifyResult(connected)
