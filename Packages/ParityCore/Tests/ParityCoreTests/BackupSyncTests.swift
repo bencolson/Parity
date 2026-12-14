@@ -301,9 +301,15 @@ struct BackupSyncTests {
 
         let p2 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
         #expect(p2.archives.count == 1)
+        #expect(p2.requiresBackupOnlyConfirmation)
         #expect(p2.copies.count == 1 && p2.copies.first?.isOverwrite == true)
 
-        let r2 = BackupSyncer.execute(plan: p2, store: store, audit: nil)
+        // Without explicit approval, the backup-only CR3 guard holds the sync and protects the frame.
+        let blocked = BackupSyncer.execute(plan: p2, store: store, audit: nil)
+        #expect(blocked.backupOnlyBlocked && !blocked.succeeded)
+        #expect(fm.fileExists(atPath: backupURL.appendingPathComponent("Capture/Look1/IMG_0020.CR3").path))
+
+        let r2 = BackupSyncer.execute(plan: p2, store: store, audit: nil, allowBackupOnlyArchive: true)
         #expect(r2.succeeded)
         #expect(r2.archivedCount == 1)
         #expect(r2.copiedCount == 1)

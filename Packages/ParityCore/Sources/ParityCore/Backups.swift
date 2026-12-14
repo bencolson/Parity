@@ -76,6 +76,241 @@ public struct BackupSuggestion: Sendable, Hashable, Identifiable {
     }
 }
 
+/// A camera capture (CR3) present on a backup destination with no matching copy in the master session.
+public struct BackupOnlyCapture: Sendable, Hashable, Identifiable {
+    public var id: String { "\(relativePath)|\(frameKey)" }
+    public var relativePath: String
+    public var url: URL
+    public var frameKey: String
+    public var size: UInt64
+    public var modified: Date
+    public var cameraName: String
+
+    public init(
+        relativePath: String,
+        url: URL,
+        frameKey: String,
+        size: UInt64,
+        modified: Date,
+        cameraName: String
+    ) {
+        self.relativePath = relativePath
+        self.url = url
+        self.frameKey = frameKey
+        self.size = size
+        self.modified = modified
+        self.cameraName = cameraName
+    }
+}
+
+/// Guards against accidentally opening a backup session in Capture One instead of the master session.
+public enum BackupSessionGuard {
+    public enum Reason: Sendable, Hashable {
+        /// The opened session matches a configured backup destination.
+        case configuredBackup
+        /// The opened session resides on an external volume and matches a known local master session.
+        case externalCopyOfMaster
+    }
+
+    public struct WrongSessionMatch: Sendable, Hashable {
+        public var openedSession: SessionRef
+        public var expectedMaster: SessionRef?
+        public var matchedDestination: BackupDestination?
+        public var volumeName: String
+        public var reason: Reason
+
+        public init(
+            openedSession: SessionRef,
+            expectedMaster: SessionRef? = nil,
+            matchedDestination: BackupDestination? = nil,
+            volumeName: String,
+            reason: Reason
+        ) {
+            self.openedSession = openedSession
+            self.expectedMaster = expectedMaster
+            self.matchedDestination = matchedDestination
+            self.volumeName = volumeName
+            self.reason = reason
+        }
+    }
+
+    /// Locates the `.cosessiondb` file inside a session folder, preferring `<SessionName>.cosessiondb`.
+    public static func sessionDatabaseURL(in sessionURL: URL) -> URL? {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: sessionURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let dbs = items.filter { $0.pathExtension.lowercased() == "cosessiondb" }
+        guard !dbs.isEmpty else { return nil }
+        let expected = sessionURL.lastPathComponent.lowercased()
+        return dbs.first { $0.deletingPathExtension().lastPathComponent.lowercased() == expected }
+            ?? dbs.sorted { $0.lastPathComponent < $1.lastPathComponent }.first
+    }
+
+    /// Returns true if `url` resides on a non-internal or network volume.
+    public static func isExternalVolume(_ url: URL) -> Bool {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        if let rv = try? resolved.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey]) {
+            if rv.volumeIsLocal == false { return true }
+            if let internalVol = rv.volumeIsInternal { return !internalVol }
+        }
+        return resolved.path.hasPrefix("/Volumes/")
+    }
+
+    /// Display name of the volume containing `url`.
+    public static func volumeName(for url: URL) -> String {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        if let name = try? resolved.resourceValues(forKeys: [.volumeNameKey]).volumeName, !name.isEmpty {
+            return name
+        }
+        let path = resolved.path
+        if path.hasPrefix("/Volumes/") {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+            if parts.count >= 2 { return String(parts[1]) }
+        }
+        return resolved.deletingLastPathComponent().lastPathComponent
+    }
+
+    /// Classifies whether `openedSession` (reported by Capture One) is actually a backup copy rather than
+    /// a master session.
+    public static func classify(
+        openedSession: SessionRef,
+        configuredBackups: [BackupDestination],
+        knownMasterSessions: [SessionRef],
+        externalVolumeCheck: ((URL) -> Bool)? = nil
+    ) -> WrongSessionMatch? {
+        let openedPath = canonicalPath(openedSession.url)
+        let isExternal = externalVolumeCheck ?? isExternalVolume
+        let fm = FileManager.default
+
+        // 1. Direct match against any configured backup destination.
+        if let matchedDest = configuredBackups.first(where: { canonicalPath($0.backupURL) == openedPath }) {
+            let expected: SessionRef? = {
+                if let known = knownMasterSessions.first(where: { canonicalPath($0.url) == canonicalPath(URL(fileURLWithPath: matchedDest.primarySessionID)) }) {
+                    return known
+                }
+                let candidate = URL(fileURLWithPath: matchedDest.primarySessionID, isDirectory: true)
+                return fm.fileExists(atPath: candidate.path) ? SessionRef(url: candidate) : nil
+            }()
+            let vol = matchedDest.volumeName.isEmpty ? volumeName(for: openedSession.url) : matchedDest.volumeName
+            return WrongSessionMatch(
+                openedSession: openedSession,
+                expectedMaster: expected,
+                matchedDestination: matchedDest,
+                volumeName: vol,
+                reason: .configuredBackup
+            )
+        }
+
+        // 2. Unconfigured external-volume copy matching a known local master session.
+        guard isExternal(openedSession.url) else { return nil }
+
+        // If this exact path is already a known master session, never flag it.
+        if knownMasterSessions.contains(where: { canonicalPath($0.url) == openedPath }) {
+            return nil
+        }
+
+        let configuredBackupPaths = Set(configuredBackups.map { canonicalPath($0.backupURL) })
+        let openedKeys = sessionMatchKeys(for: openedSession)
+
+        // Gather candidate local masters from known sessions and configured destination primaries.
+        var candidatesByPath: [String: SessionRef] = [:]
+        for session in knownMasterSessions {
+            let p = canonicalPath(session.url)
+            guard p != openedPath, !configuredBackupPaths.contains(p), !isExternal(session.url) else { continue }
+            guard fm.fileExists(atPath: session.url.path) else { continue }
+            candidatesByPath[p] = session
+        }
+        for dest in configuredBackups {
+            let primaryURL = URL(fileURLWithPath: dest.primarySessionID, isDirectory: true)
+            let p = canonicalPath(primaryURL)
+            guard p != openedPath, !configuredBackupPaths.contains(p), !isExternal(primaryURL) else { continue }
+            guard fm.fileExists(atPath: primaryURL.path) else { continue }
+            if candidatesByPath[p] == nil {
+                candidatesByPath[p] = SessionRef(url: primaryURL)
+            }
+        }
+
+        let nameMatches = candidatesByPath.values.filter { !sessionMatchKeys(for: $0).isDisjoint(with: openedKeys) }
+        guard !nameMatches.isEmpty else { return nil }
+
+        // Corroborate external copies when both sessions already hold captures: if both have CR3s
+        // under Capture/Selects with zero overlapping filenames, treat the external session as a
+        // separate namesake shoot rather than a backup copy of the local master. When multiple local
+        // masters share a name, prefer the one with the strongest capture overlap (then newest DB).
+        let openedCR3Names = shallowCR3Filenames(in: openedSession.url)
+        var scored: [(master: SessionRef, overlap: Int, dbMtime: TimeInterval)] = []
+        for candidate in nameMatches {
+            let masterCR3Names = shallowCR3Filenames(in: candidate.url)
+            let overlap = openedCR3Names.intersection(masterCR3Names).count
+            if !openedCR3Names.isEmpty && !masterCR3Names.isEmpty && overlap == 0 {
+                continue
+            }
+            let dbMtime: TimeInterval = {
+                guard let db = sessionDatabaseURL(in: candidate.url),
+                      let d = (try? db.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) else { return 0 }
+                return d.timeIntervalSince1970
+            }()
+            scored.append((candidate, overlap, dbMtime))
+        }
+
+        if let best = scored.max(by: { a, b in
+            if a.overlap != b.overlap { return a.overlap < b.overlap }
+            if a.dbMtime != b.dbMtime { return a.dbMtime < b.dbMtime }
+            return a.master.url.path > b.master.url.path
+        }) {
+            return WrongSessionMatch(
+                openedSession: openedSession,
+                expectedMaster: best.master,
+                matchedDestination: nil,
+                volumeName: volumeName(for: openedSession.url),
+                reason: .externalCopyOfMaster
+            )
+        }
+
+        return nil
+    }
+
+    /// Collects lowercased CR3 filenames in a session's Capture/Selects trees (bounded for speed).
+    private static func shallowCR3Filenames(in sessionURL: URL, limit: Int = 500) -> Set<String> {
+        let fm = FileManager.default
+        var names = Set<String>()
+        for folder in ["Capture", "Selects"] {
+            let root = sessionURL.appendingPathComponent(folder, isDirectory: true)
+            guard let e = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let url as URL in e {
+                if ProjectScanner.isExcludedFolder(url.lastPathComponent) {
+                    e.skipDescendants()
+                    continue
+                }
+                if url.pathExtension.lowercased() == "cr3" {
+                    names.insert(url.lastPathComponent.lowercased())
+                    if names.count >= limit { return names }
+                }
+            }
+        }
+        return names
+    }
+
+    private static func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private static func sessionMatchKeys(for session: SessionRef) -> Set<String> {
+        var keys: Set<String> = [session.name.lowercased()]
+        if let db = sessionDatabaseURL(in: session.url) {
+            let stem = db.deletingPathExtension().lastPathComponent.lowercased()
+            if !stem.isEmpty { keys.insert(stem) }
+        }
+        return keys
+    }
+}
+
 /// Result of a CR3 integrity check between a primary session and a backup destination.
 public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
@@ -90,6 +325,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checkedAt: Date
     /// State of each primary frame (by frame key) on this backup.
     public var frames: [String: BackupFrameState] = [:]
+    /// Camera captures (intact non-trash CR3s) present on the backup with no matching copy in the master session.
+    public var backupOnlyCaptures: [BackupOnlyCapture] = []
     /// When the most recent checksum match was recorded.
     public var lastHashVerifiedAt: Date?
     /// The checksum run was stopped before every pending frame was compared (results so far are kept).
@@ -98,6 +335,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var hashReadErrorCount = 0
     /// Matched frames whose checksums haven't been compared yet.
     public var hashPendingCount: Int { max(matchedCount - hashCheckedCount, 0) }
+    public var backupOnlyCount: Int { backupOnlyCaptures.count }
+    public var hasBackupOnlyCaptures: Bool { !backupOnlyCaptures.isEmpty }
 
     public var isComplete: Bool {
         isConnected && missingCount == 0 && damagedCount == 0 && hashMismatchCount == 0 && hashReadErrorCount == 0
@@ -278,11 +517,16 @@ public enum BackupVerifier {
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) -> BackupStatus {
         let now = Date()
-        // Collect unique intact CR3s belonging to this primary session (Capture/Selects, excluding Trash).
+        // Collect unique intact CR3s belonging to this primary session (Capture/Selects, excluding Trash)
+        // plus all intact keys including Trash so intentionally trashed frames aren't flagged as backup-only.
         var primaryByKey: [FrameKey: SessionFile] = [:]
-        for f in primary.files where f.session.id == destination.primarySessionID && f.health == .intact && f.bucket != .trash {
+        var primaryAllKeys = Set<FrameKey>()
+        for f in primary.files where f.session.id == destination.primarySessionID && f.health == .intact {
             guard let k = f.key else { continue }
-            if primaryByKey[k] == nil { primaryByKey[k] = f }
+            primaryAllKeys.insert(k)
+            if f.bucket != .trash && primaryByKey[k] == nil {
+                primaryByKey[k] = f
+            }
         }
 
         guard FileManager.default.fileExists(atPath: destination.backupURL.path) else {
@@ -302,6 +546,26 @@ public enum BackupVerifier {
 
         let backupSession = SessionRef(url: destination.backupURL)
         let backupSnapshot = ProjectScanner.scan(sessions: [backupSession], store: store)
+
+        // Flag intact, non-trash camera captures present on backup that have no copy anywhere in primary.
+        var backupOnlyCaptures: [BackupOnlyCapture] = []
+        var seenBackupOnlyPaths = Set<String>()
+        for f in backupSnapshot.files where f.health == .intact && f.bucket != .trash {
+            guard let key = f.key, !primaryAllKeys.contains(key) else { continue }
+            let relPath = f.relativeFolder.isEmpty
+                ? f.url.lastPathComponent
+                : "\(f.relativeFolder)/\(f.url.lastPathComponent)"
+            guard seenBackupOnlyPaths.insert(relPath).inserted else { continue }
+            backupOnlyCaptures.append(BackupOnlyCapture(
+                relativePath: relPath,
+                url: f.url,
+                frameKey: key.description,
+                size: f.size,
+                modified: f.modified,
+                cameraName: f.url.lastPathComponent
+            ))
+        }
+        backupOnlyCaptures.sort { $0.relativePath < $1.relativePath }
 
         var matchedPairs: [(key: String, primary: SessionFile, backup: SessionFile)] = []
         var frames: [String: BackupFrameState] = [:]
@@ -394,6 +658,7 @@ public enum BackupVerifier {
             hashMismatchCount: hashMismatches,
             checkedAt: now,
             frames: frames,
+            backupOnlyCaptures: backupOnlyCaptures,
             lastHashVerifiedAt: lastVerified,
             hashInterrupted: interrupted,
             hashReadErrorCount: readErrors
@@ -489,15 +754,16 @@ public enum WrapNotes {
             for b in backups {
                 if !b.isConnected {
                     lines.append("  • \(b.destination.volumeName): not connected")
-                } else if b.isHashVerified {
+                } else if b.isHashVerified && !b.hasBackupOnlyCaptures {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (xxHash64 verified)")
-                } else if b.isComplete {
+                } else if b.isComplete && !b.hasBackupOnlyCaptures {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact")
                 } else {
                     var details: [String] = []
                     if b.missingCount > 0 { details.append("\(b.missingCount.formatted()) missing") }
                     if b.damagedCount > 0 { details.append("\(b.damagedCount.formatted()) damaged") }
                     if b.hashMismatchCount > 0 { details.append("\(b.hashMismatchCount.formatted()) checksum mismatch") }
+                    if b.backupOnlyCount > 0 { details.append("\(b.backupOnlyCount.formatted()) backup-only") }
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (\(details.joined(separator: ", ")))")
                 }
             }

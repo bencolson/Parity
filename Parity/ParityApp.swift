@@ -161,7 +161,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("Parity — Dropped Frames")
         case .alert:
             statusDot?.color = .systemRed
-            button.setAccessibilityLabel("Parity — Incomplete Transfers")
+            if model.wrongSessionAlert != nil {
+                button.setAccessibilityLabel("Parity — Backup Session Open in Capture One")
+            } else if model.hasBackupOnlyCaptures {
+                button.setAccessibilityLabel("Parity — Backup-Only Captures Detected")
+            } else {
+                button.setAccessibilityLabel("Parity — Incomplete Transfers")
+            }
         }
     }
 
