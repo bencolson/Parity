@@ -201,8 +201,9 @@ struct TrialSyncView: View {
             HStack(spacing: 14) {
                 let newCopies = plan.copies.filter { !$0.isOverwrite }.count
                 let overwrites = plan.copies.filter(\.isOverwrite).count
+                let nonDBOverwrites = plan.nonDatabaseOverwrites.count
                 metricLabel("Copy", value: newCopies.formatted(), detail: plan.totalBytesToCopy > 0 ? Fmt.bytes(plan.totalBytesToCopy) : nil)
-                metricLabel("Overwrite", value: overwrites.formatted(), tint: overwrites >= plan.policy.substantialOverwriteMinCount && plan.policy.substantialOverwriteMinCount > 0 ? .orange : .primary)
+                metricLabel("Overwrite", value: overwrites.formatted(), tint: nonDBOverwrites >= plan.policy.substantialOverwriteMinCount && plan.policy.substantialOverwriteMinCount > 0 ? .orange : .primary)
                 metricLabel("Move", value: plan.moves.count.formatted(), tint: plan.moves.count >= plan.policy.substantialMoveMinCount && plan.policy.substantialMoveMinCount > 0 ? .orange : .primary)
                 metricLabel(
                     plan.policy.archiveRemovedFiles ? "Archive" : "Delete",
@@ -597,7 +598,8 @@ struct TrialSyncView: View {
     private func confirmDialogTitle(_ plan: BackupSyncPlan?) -> String {
         guard let plan else { return "Confirm Sync?" }
         if plan.requiresBackupOnlyConfirmation {
-            return "Archive Backup-Only Captures on \(plan.destination.volumeName)?"
+            let verb = plan.policy.archiveRemovedFiles ? "Archive" : "Delete"
+            return "\(verb) Backup-Only Captures on \(plan.destination.volumeName)?"
         }
         if plan.requiresBulkRemovalConfirmation {
             return "Confirm Bulk Removal on \(plan.destination.volumeName)?"
