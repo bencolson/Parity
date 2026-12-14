@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var popover: NSPopover = makePopover()
     private var settingsWindow: NSWindow?
     private var missingWindow: NSWindow?
+    private var trialSyncWindow: NSWindow?
 
     static func main() {
         let app = NSApplication.shared
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
         model.onOpenMissingReview = { [weak self] in self?.openMissingWindow() }
+        model.onOpenTrialSync = { [weak self] in self?.openTrialSyncWindow() }
         model.start()
 
         setupMainMenu()
@@ -241,6 +243,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         missingWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openTrialSyncWindow() {
+        if popover.isShown { popover.performClose(nil) }
+
+        if trialSyncWindow == nil {
+            let hosting = NSHostingController(
+                rootView: TrialSyncView(onClose: { [weak self] in
+                    self?.trialSyncWindow?.close()
+                })
+                .environment(model)
+            )
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "Trial Sync"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 920, height: 620))
+            window.minSize = NSSize(width: 680, height: 440)
+            window.isReleasedWhenClosed = false
+            window.center()
+            trialSyncWindow = window
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        trialSyncWindow?.makeKeyAndOrderFront(nil)
     }
 }
 

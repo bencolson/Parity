@@ -728,4 +728,207 @@ struct BackupSafetyTests {
         let statusAfter = BackupVerifier.check(primary: snapAfter, destination: f.dest, store: f.store)
         #expect(statusAfter.backupOnlyCaptures.isEmpty)
     }
+
+    // MARK: 10. Trial Sync substantial-change holds & exact-path approval (#12)
+
+    @Test func substantialChangeHoldsTriggerOnOverwritesArchivesAndMovesButNotNewCopies() throws {
+        let f = try makeFixture("ShootSubstantial")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+
+        let outDir = f.primary.appendingPathComponent("Output", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // 1. 15 brand-new files should NOT trigger any substantial-change hold (routine shooting/exports).
+        for i in 0..<15 {
+            let file = outDir.appendingPathComponent("item_\(i).txt")
+            try Data("v1-\(i)".utf8).write(to: file)
+            try setMtime(file, old)
+        }
+        let policy = BackupSyncPolicy(
+            settleWindow: 0,
+            bulkRemovalThresholdRatio: 0.5,
+            bulkRemovalMinCount: 10,
+            substantialOverwriteMinCount: 5,
+            substantialArchiveMinCount: 4,
+            substantialMoveMinCount: 6
+        )
+        let initialPlan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(initialPlan.copies.count == 15)
+        #expect(!initialPlan.requiresConfirmation)
+        #expect(initialPlan.holdReasons.isEmpty)
+        let r0 = BackupSyncer.execute(plan: initialPlan, store: f.store, audit: nil)
+        #expect(r0.succeeded && r0.copiedCount == 15)
+
+        // 2. Overwriting 5 existing non-DB files trips `.substantialOverwrites`.
+        let newer = Date().addingTimeInterval(-60)
+        for i in 0..<5 {
+            let file = outDir.appendingPathComponent("item_\(i).txt")
+            try Data("v2-updated-\(i)".utf8).write(to: file)
+            try setMtime(file, newer)
+        }
+        let overwritePlan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(overwritePlan.requiresSubstantialChangeConfirmation)
+        #expect(overwritePlan.holdReasons.contains(.substantialOverwrites(count: 5)))
+        let blockedOverwrite = BackupSyncer.execute(plan: overwritePlan, store: f.store, audit: nil)
+        #expect(blockedOverwrite.confirmationBlocked && !blockedOverwrite.succeeded)
+        let approvedOverwrite = BackupSyncer.execute(plan: overwritePlan, store: f.store, audit: nil, approval: BackupSyncApproval(plan: overwritePlan))
+        #expect(approvedOverwrite.succeeded && approvedOverwrite.copiedCount == 5)
+
+        // 3. Moving 6 files trips `.substantialRestructure`.
+        let movedDir = f.primary.appendingPathComponent("Output/Sub", isDirectory: true)
+        try fm.createDirectory(at: movedDir, withIntermediateDirectories: true)
+        for i in 0..<6 {
+            try fm.moveItem(
+                at: outDir.appendingPathComponent("item_\(i).txt"),
+                to: movedDir.appendingPathComponent("item_\(i).txt")
+            )
+        }
+        let movePlan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(movePlan.moves.count == 6)
+        #expect(movePlan.holdReasons.contains(.substantialRestructure(moveCount: 6)))
+        let blockedMove = BackupSyncer.execute(plan: movePlan, store: f.store, audit: nil)
+        #expect(blockedMove.confirmationBlocked && !blockedMove.succeeded)
+        let approvedMove = BackupSyncer.execute(plan: movePlan, store: f.store, audit: nil, approval: BackupSyncApproval(plan: movePlan))
+        #expect(approvedMove.succeeded && approvedMove.movedCount == 6)
+
+        // 4. Removing 4 out of 15 files (26.7% < 50% bulk ratio, but >= 4 substantialArchiveMinCount) trips `.substantialArchives`.
+        for i in 6..<10 {
+            try fm.removeItem(at: outDir.appendingPathComponent("item_\(i).txt"))
+        }
+        let archivePlan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(!archivePlan.requiresBulkRemovalConfirmation)
+        #expect(archivePlan.holdReasons.contains(.substantialArchives(count: 4)))
+        let blockedArchive = BackupSyncer.execute(plan: archivePlan, store: f.store, audit: nil)
+        #expect(blockedArchive.confirmationBlocked && !blockedArchive.succeeded)
+        let approvedArchive = BackupSyncer.execute(plan: archivePlan, store: f.store, audit: nil, approval: BackupSyncApproval(plan: archivePlan))
+        #expect(approvedArchive.succeeded && approvedArchive.archivedCount == 4)
+    }
+
+    @Test func backupSyncApprovalValidatesExactPathsAndReholdsOnNewChanges() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+        let newer = Date().addingTimeInterval(-60)
+
+        let primary = tmp.appendingPathComponent("Primary/ShootApproval", isDirectory: true)
+        let backupA = tmp.appendingPathComponent("BackupA/ShootApproval", isDirectory: true)
+        let backupB = tmp.appendingPathComponent("BackupB/ShootApproval", isDirectory: true)
+        let outDir = primary.appendingPathComponent("Output", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupB, withIntermediateDirectories: true)
+
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let session = SessionRef(url: primary)
+        let destA = BackupDestination(primarySessionID: session.id, backupURL: backupA, volumeName: "DriveA", syncMode: .sync)
+        let destB = BackupDestination(primarySessionID: session.id, backupURL: backupB, volumeName: "DriveB", syncMode: .sync)
+        let policy = BackupSyncPolicy(settleWindow: 0, substantialOverwriteMinCount: 3)
+
+        for i in 0..<5 {
+            let file = outDir.appendingPathComponent("doc_\(i).txt")
+            try Data("orig-\(i)".utf8).write(to: file)
+            try setMtime(file, old)
+        }
+        // Seed both backups.
+        for dest in [destA, destB] {
+            let seed = BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy), store: store, audit: nil)
+            #expect(seed.succeeded && seed.copiedCount == 5)
+        }
+
+        // Modify 3 files -> trips substantialOverwrites.
+        for i in 0..<3 {
+            let file = outDir.appendingPathComponent("doc_\(i).txt")
+            try Data("rev2-\(i)".utf8).write(to: file)
+            try setMtime(file, newer)
+        }
+        let reviewedA = BackupPlanner.plan(primarySession: session, destination: destA, store: store, policy: policy)
+        let reviewedB = BackupPlanner.plan(primarySession: session, destination: destB, store: store, policy: policy)
+        let approvalA = BackupSyncApproval(plan: reviewedA)
+        let approvalB = BackupSyncApproval(plan: reviewedB)
+        #expect(approvalA.approves(reviewedA))
+
+        // Before running, a 4th unreviewed file changes on primary!
+        let unreviewed = outDir.appendingPathComponent("doc_3.txt")
+        try Data("rev2-unreviewed".utf8).write(to: unreviewed)
+        try setMtime(unreviewed, newer)
+
+        let freshA = BackupPlanner.plan(primarySession: session, destination: destA, store: store, policy: policy)
+        let freshB = BackupPlanner.plan(primarySession: session, destination: destB, store: store, policy: policy)
+        #expect(!approvalA.approves(freshA))
+
+        // Both single execute and fanout must re-hold when the stale approval doesn't cover doc_3.txt.
+        let singleRes = BackupSyncer.execute(plan: freshA, store: store, audit: nil, approval: approvalA)
+        #expect(singleRes.confirmationBlocked && !singleRes.succeeded)
+
+        let fanoutRes = BackupSyncer.executeFanout(
+            plans: [freshA, freshB],
+            store: store,
+            audit: nil,
+            approvalsByDestination: [destA.id: approvalA, destB.id: approvalB]
+        )
+        #expect(fanoutRes.allSatisfy { $0.confirmationBlocked && !$0.succeeded })
+
+        // Re-approving the fresh plans allows fanout to complete cleanly.
+        let freshFanout = BackupSyncer.executeFanout(
+            plans: [freshA, freshB],
+            store: store,
+            audit: nil,
+            approvalsByDestination: [destA.id: BackupSyncApproval(plan: freshA), destB.id: BackupSyncApproval(plan: freshB)]
+        )
+        #expect(freshFanout.allSatisfy { $0.succeeded && $0.copiedCount == 4 })
+    }
+
+    @Test func approvalRejectsSubThresholdUnreviewedArchivesAndSourceChangedMoves() throws {
+        let f = try makeFixture("ShootStrictApproval")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+        let newer = Date().addingTimeInterval(-60)
+
+        let outDir = f.primary.appendingPathComponent("Output", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        for i in 0..<6 {
+            let file = outDir.appendingPathComponent("f_\(i).txt")
+            try Data("content-\(i)-\(String(repeating: "x", count: i * 5))".utf8).write(to: file)
+            try setMtime(file, old)
+        }
+        let policy = BackupSyncPolicy(
+            settleWindow: 0,
+            bulkRemovalThresholdRatio: 0.9,
+            bulkRemovalMinCount: 10,
+            substantialOverwriteMinCount: 3,
+            substantialArchiveMinCount: 10,
+            substantialMoveMinCount: 10
+        )
+        let seed = BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy), store: f.store, audit: nil)
+        #expect(seed.succeeded && seed.copiedCount == 6)
+
+        // 1. Approve 3 overwrites; then delete 1 file (sub-threshold archive = 1 < 10) after review.
+        for i in 0..<3 {
+            let file = outDir.appendingPathComponent("f_\(i).txt")
+            try Data("updated-\(i)".utf8).write(to: file)
+            try setMtime(file, newer)
+        }
+        let reviewed = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        let approval = BackupSyncApproval(plan: reviewed)
+        #expect(approval.approves(reviewed))
+
+        try fm.removeItem(at: outDir.appendingPathComponent("f_5.txt"))
+        let withExtraArchive = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(withExtraArchive.archives.count == 1)
+        #expect(!approval.approves(withExtraArchive))
+        let blocked = BackupSyncer.execute(plan: withExtraArchive, store: f.store, audit: nil, approval: approval)
+        #expect(blocked.confirmationBlocked && !blocked.succeeded)
+
+        // 2. Move approval must key on (from -> to), rejecting a different source moving to the same destination path.
+        let moveApproval = BackupSyncApproval(movePairs: [.init(from: "Output/f_3.txt", to: "Output/renamed.txt")])
+        try fm.moveItem(at: outDir.appendingPathComponent("f_4.txt"), to: outDir.appendingPathComponent("renamed.txt"))
+        let reshuffled = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        #expect(reshuffled.moves.contains { $0.fromRelativePath == "Output/f_4.txt" && $0.toRelativePath == "Output/renamed.txt" })
+        #expect(!moveApproval.approvesMoves(reshuffled))
+        #expect(!moveApproval.approves(reshuffled))
+    }
 }

@@ -109,6 +109,13 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// AND at least `bulkRemovalMinCount` files on the destination.
     public var bulkRemovalThresholdRatio: Double
     public var bulkRemovalMinCount: Int
+    /// Hold for explicit user confirmation when a sync would overwrite at least this many non-DB files (0 disables).
+    public var substantialOverwriteMinCount: Int
+    /// Hold for explicit user confirmation when a sync would archive/delete at least this many files
+    /// even if below `bulkRemovalThresholdRatio` (0 disables).
+    public var substantialArchiveMinCount: Int
+    /// Hold for explicit user confirmation when a sync would move/rename at least this many files (0 disables).
+    public var substantialMoveMinCount: Int
     /// Stride interval for crash-recovery digests written to SQLite while streaming large files.
     public var strideBytes: UInt64
     /// Minimum free-space headroom reserved on the destination volume.
@@ -131,6 +138,9 @@ public struct BackupSyncPolicy: Sendable, Hashable {
         resumableThresholdBytes: UInt64 = 4 << 20,
         bulkRemovalThresholdRatio: Double = 0.25,
         bulkRemovalMinCount: Int = 25,
+        substantialOverwriteMinCount: Int = 10,
+        substantialArchiveMinCount: Int = 25,
+        substantialMoveMinCount: Int = 50,
         strideBytes: UInt64 = 64 << 20,
         spaceHeadroomBytes: UInt64 = 256 << 20,
         spaceHeadroomRatio: Double = 0.01,
@@ -145,6 +155,9 @@ public struct BackupSyncPolicy: Sendable, Hashable {
         self.resumableThresholdBytes = resumableThresholdBytes
         self.bulkRemovalThresholdRatio = bulkRemovalThresholdRatio
         self.bulkRemovalMinCount = bulkRemovalMinCount
+        self.substantialOverwriteMinCount = max(substantialOverwriteMinCount, 0)
+        self.substantialArchiveMinCount = max(substantialArchiveMinCount, 0)
+        self.substantialMoveMinCount = max(substantialMoveMinCount, 0)
         self.strideBytes = max(strideBytes, 1 << 20)
         self.spaceHeadroomBytes = spaceHeadroomBytes
         self.spaceHeadroomRatio = spaceHeadroomRatio
@@ -286,6 +299,32 @@ public struct BackupSyncPlan: Sendable, Hashable {
     public var totalBytesToCopy: UInt64
     public var netAdditionalBytesNeeded: UInt64
     public var availableDestinationBytes: UInt64?
+    /// Reasons why a sync plan is held for operator review before modifying the backup destination.
+    public enum HoldReason: Sendable, Hashable {
+        case backupOnlyCaptures(count: Int)
+        case bulkRemoval(count: Int, ratio: Double)
+        case substantialOverwrites(count: Int)
+        case substantialArchives(count: Int)
+        case substantialRestructure(moveCount: Int)
+
+        public func description(archiveRemovedFiles: Bool) -> String {
+            let verb = archiveRemovedFiles ? "archive to _Parity" : "permanently delete"
+            switch self {
+            case .backupOnlyCaptures(let n):
+                return "\(n.formatted()) camera \(n == 1 ? "capture exists" : "captures exist") only on backup storage (missing from master)."
+            case .bulkRemoval(let n, let ratio):
+                let pct = Int((ratio * 100).rounded())
+                return "Would \(verb) \(n.formatted()) \(n == 1 ? "file" : "files") (\(pct)% of the backup)."
+            case .substantialOverwrites(let n):
+                return "Would overwrite \(n.formatted()) existing \(n == 1 ? "file" : "files") on backup."
+            case .substantialArchives(let n):
+                return "Would \(verb) \(n.formatted()) \(n == 1 ? "file" : "files")."
+            case .substantialRestructure(let n):
+                return "Would move or rename \(n.formatted()) \(n == 1 ? "file" : "files") on backup."
+            }
+        }
+    }
+
     public var requiresBulkRemovalConfirmation: Bool
     public var plannedAt: Date
 
@@ -297,6 +336,56 @@ public struct BackupSyncPlan: Sendable, Hashable {
     /// True when syncing would archive/delete camera captures that exist only on backup storage.
     public var requiresBackupOnlyConfirmation: Bool {
         !backupOnlyCaptureArchives.isEmpty
+    }
+
+    /// Overwritten files excluding Capture One `.cosessiondb` (which updates on every edit).
+    public var nonDatabaseOverwrites: [CopyItem] {
+        copies.filter { $0.isOverwrite && !$0.isSQLiteSessionDB }
+    }
+
+    /// All active safety hold reasons requiring explicit operator review before running this plan.
+    public var holdReasons: [HoldReason] {
+        var reasons: [HoldReason] = []
+        let backupOnlyCount = backupOnlyCaptureArchives.count
+        if backupOnlyCount > 0 {
+            reasons.append(.backupOnlyCaptures(count: backupOnlyCount))
+        }
+        if requiresBulkRemovalConfirmation {
+            let ratio = destinationFileCount > 0 ? Double(archives.count) / Double(destinationFileCount) : 1.0
+            reasons.append(.bulkRemoval(count: archives.count, ratio: ratio))
+        } else if policy.substantialArchiveMinCount > 0 && archives.count >= policy.substantialArchiveMinCount {
+            reasons.append(.substantialArchives(count: archives.count))
+        }
+        let overwriteCount = nonDatabaseOverwrites.count
+        if policy.substantialOverwriteMinCount > 0 && overwriteCount >= policy.substantialOverwriteMinCount {
+            reasons.append(.substantialOverwrites(count: overwriteCount))
+        }
+        if policy.substantialMoveMinCount > 0 && moves.count >= policy.substantialMoveMinCount {
+            reasons.append(.substantialRestructure(moveCount: moves.count))
+        }
+        return reasons
+    }
+
+    /// True when substantial-change thresholds (overwrites, archive count, or major restructure) are met.
+    public var requiresSubstantialChangeConfirmation: Bool {
+        holdReasons.contains {
+            switch $0 {
+            case .substantialOverwrites, .substantialArchives, .substantialRestructure:
+                return true
+            case .backupOnlyCaptures, .bulkRemoval:
+                return false
+            }
+        }
+    }
+
+    /// True when any safety guard holds this plan for operator review (Trial Sync).
+    public var requiresConfirmation: Bool {
+        !holdReasons.isEmpty
+    }
+
+    /// Total bytes across all files scheduled to be archived/deleted.
+    public var totalBytesToArchive: UInt64 {
+        archives.reduce(UInt64(0)) { $0 &+ $1.size }
     }
 
     public var isEmpty: Bool { copies.isEmpty && moves.isEmpty && archives.isEmpty }
@@ -318,6 +407,71 @@ public struct BackupSyncPlan: Sendable, Hashable {
             parts.append("\(archives.count.formatted()) to \(verb)")
         }
         return parts.isEmpty ? "Up to date" : parts.joined(separator: " · ")
+    }
+}
+
+/// Exact set of reviewed operations approved by the user from a `BackupSyncPlan`.
+/// Validated unconditionally against a fresh plan right before execution so newly appearing
+/// archives, overwrites, moves, or backup-only captures never slip through unreviewed.
+public struct BackupSyncApproval: Sendable, Hashable {
+    public struct MovePair: Sendable, Hashable {
+        public var from: String
+        public var to: String
+
+        public init(from: String, to: String) {
+            self.from = from
+            self.to = to
+        }
+    }
+
+    public var archivePaths: Set<String>
+    public var backupOnlyPaths: Set<String>
+    public var overwritePaths: Set<String>
+    public var movePairs: Set<MovePair>
+
+    public init(
+        archivePaths: Set<String> = [],
+        backupOnlyPaths: Set<String> = [],
+        overwritePaths: Set<String> = [],
+        movePairs: Set<MovePair> = []
+    ) {
+        self.archivePaths = archivePaths
+        self.backupOnlyPaths = backupOnlyPaths
+        self.overwritePaths = overwritePaths
+        self.movePairs = movePairs
+    }
+
+    /// Approves every reviewed archive, backup-only capture, overwrite, and move in `plan`.
+    public init(plan: BackupSyncPlan) {
+        self.archivePaths = Set(plan.archives.map(\.relativePath))
+        self.backupOnlyPaths = Set(plan.backupOnlyCaptureArchives.map(\.relativePath))
+        self.overwritePaths = Set(plan.nonDatabaseOverwrites.map(\.relativePath))
+        self.movePairs = Set(plan.moves.map { MovePair(from: $0.fromRelativePath, to: $0.toRelativePath) })
+    }
+
+    public func approvesBackupOnly(_ plan: BackupSyncPlan) -> Bool {
+        plan.backupOnlyCaptureArchives.allSatisfy { backupOnlyPaths.contains($0.relativePath) }
+    }
+
+    public func approvesArchives(_ plan: BackupSyncPlan) -> Bool {
+        plan.archives.allSatisfy { archivePaths.contains($0.relativePath) }
+    }
+
+    public func approvesOverwrites(_ plan: BackupSyncPlan) -> Bool {
+        plan.nonDatabaseOverwrites.allSatisfy { overwritePaths.contains($0.relativePath) }
+    }
+
+    public func approvesMoves(_ plan: BackupSyncPlan) -> Bool {
+        plan.moves.allSatisfy { movePairs.contains(MovePair(from: $0.fromRelativePath, to: $0.toRelativePath)) }
+    }
+
+    /// True if every archive, backup-only capture, non-DB overwrite, and move (`from -> to`) on `freshPlan`
+    /// is covered by this reviewed approval — regardless of whether each individual category crosses a hold threshold.
+    public func approves(_ freshPlan: BackupSyncPlan) -> Bool {
+        approvesBackupOnly(freshPlan)
+            && approvesArchives(freshPlan)
+            && approvesOverwrites(freshPlan)
+            && approvesMoves(freshPlan)
     }
 }
 
@@ -376,6 +530,7 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var preflightIssue: BackupPreflightIssue?
     public var bulkRemovalBlocked: Bool = false
     public var backupOnlyBlocked: Bool = false
+    public var confirmationBlocked: Bool = false
     public var archiveFolderURL: URL?
     public var errors: [String] = []
     /// Files skipped because they changed on the primary while being copied. Not errors (the next
@@ -388,7 +543,7 @@ public struct BackupSyncResult: Sendable, Hashable {
     }
 
     public var succeeded: Bool {
-        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !interrupted && !disconnected && errors.isEmpty
+        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked && !interrupted && !disconnected && errors.isEmpty
     }
 }
 
@@ -1327,6 +1482,8 @@ public enum BackupSyncer {
         audit: AuditLog?,
         allowBulkRemoval: Bool = false,
         allowBackupOnlyArchive: Bool = false,
+        allowSubstantialChanges: Bool = false,
+        approval: BackupSyncApproval? = nil,
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         throttleProgress: Bool = false,
@@ -1346,15 +1503,32 @@ public enum BackupSyncer {
             result.finishedAt = Date()
             return result
         }
-        if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
-            result.backupOnlyBlocked = true
-            result.finishedAt = Date()
-            return result
-        }
-        if plan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
-            result.bulkRemovalBlocked = true
-            result.finishedAt = Date()
-            return result
+        if let approval {
+            if !approval.approves(plan) {
+                result.confirmationBlocked = true
+                result.backupOnlyBlocked = plan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(plan)
+                result.bulkRemovalBlocked = plan.requiresBulkRemovalConfirmation && !approval.approvesArchives(plan)
+                result.finishedAt = Date()
+                return result
+            }
+        } else {
+            if plan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
+                result.backupOnlyBlocked = true
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
+            if plan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
+                result.bulkRemovalBlocked = true
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
+            if plan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges {
+                result.confirmationBlocked = true
+                result.finishedAt = Date()
+                return result
+            }
         }
 
         let fm = FileManager.default
@@ -2061,6 +2235,8 @@ public enum BackupSyncer {
         audit: AuditLog?,
         allowBulkRemovalFor: Set<String> = [],
         allowBackupOnlyArchiveFor: Set<String> = [],
+        allowSubstantialChangesFor: Set<String> = [],
+        approvalsByDestination: [String: BackupSyncApproval] = [:],
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         throttleProgress: Bool = false,
@@ -2072,6 +2248,8 @@ public enum BackupSyncer {
                     plan: p, store: store, audit: audit,
                     allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
                     allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(p.destination.id),
+                    allowSubstantialChanges: allowSubstantialChangesFor.contains(p.destination.id),
+                    approval: approvalsByDestination[p.destination.id],
                     gate: gate, shouldStop: shouldStop,
                     throttleProgress: throttleProgress, progress: progress
                 )
@@ -2082,17 +2260,36 @@ public enum BackupSyncer {
         var resultsByID: [String: BackupSyncResult] = [:]
         var runnable: [BackupSyncPlan] = []
         for p in plans {
+            let approval = approvalsByDestination[p.destination.id]
             if let issue = p.preflightIssue {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = issue
                 resultsByID[p.destination.id] = r
+            } else if let approval {
+                if !approval.approves(p) {
+                    var r = BackupSyncResult(destination: p.destination)
+                    r.confirmationBlocked = true
+                    r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(p)
+                    r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !approval.approvesArchives(p)
+                    resultsByID[p.destination.id] = r
+                } else if p.hasWork {
+                    runnable.append(p)
+                } else {
+                    resultsByID[p.destination.id] = BackupSyncResult(destination: p.destination)
+                }
             } else if p.requiresBackupOnlyConfirmation && !allowBackupOnlyArchiveFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.backupOnlyBlocked = true
+                r.confirmationBlocked = true
                 resultsByID[p.destination.id] = r
             } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.bulkRemovalBlocked = true
+                r.confirmationBlocked = true
+                resultsByID[p.destination.id] = r
+            } else if p.requiresSubstantialChangeConfirmation && !allowSubstantialChangesFor.contains(p.destination.id) {
+                var r = BackupSyncResult(destination: p.destination)
+                r.confirmationBlocked = true
                 resultsByID[p.destination.id] = r
             } else if p.hasWork {
                 runnable.append(p)
@@ -2106,6 +2303,8 @@ public enum BackupSyncer {
                     plan: p, store: store, audit: audit,
                     allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
                     allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(p.destination.id),
+                    allowSubstantialChanges: allowSubstantialChangesFor.contains(p.destination.id),
+                    approval: approvalsByDestination[p.destination.id],
                     gate: gate, shouldStop: shouldStop,
                     throttleProgress: throttleProgress, progress: progress
                 )
@@ -2497,6 +2696,8 @@ public enum BackupSyncer {
                         plan: p, store: store, audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(id),
                         allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(id),
+                        allowSubstantialChanges: allowSubstantialChangesFor.contains(id),
+                        approval: approvalsByDestination[id],
                         gate: gate, shouldStop: shouldStop,
                         throttleProgress: throttleProgress, progress: progress
                     )

@@ -23,7 +23,6 @@ struct MenuPanel: View {
     }
     @State private var contentHeight: CGFloat = 0
     @State private var skipRequest: CardRequest?
-    @State private var archiveBackupOnlyWarning: AppModel.BackupOnlyWarning?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -244,39 +243,15 @@ struct MenuPanel: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    if warning.heldPlan != nil {
-                        Button("Allow Archive…") {
-                            archiveBackupOnlyWarning = warning
+                    if let heldPlan = warning.heldPlan {
+                        Button("Trial Sync…") {
+                            model.showTrialSync(for: heldPlan.destination.id)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(model.isRecoveringBackupCaptures || model.isSyncingBackups)
                     }
                 }
             }
-        }
-        .confirmationDialog(
-            "Archive Backup-Only Captures?",
-            isPresented: Binding(get: { archiveBackupOnlyWarning != nil }, set: { if !$0 { archiveBackupOnlyWarning = nil } }),
-            presenting: archiveBackupOnlyWarning
-        ) { warning in
-            if let plan = warning.heldPlan {
-                let verb = plan.policy.archiveRemovedFiles ? "Archive to _Parity" : "Delete from Backup"
-                Button(verb, role: .destructive) {
-                    let approvedBackupOnly = Set(plan.backupOnlyCaptureArchives.map(\.relativePath))
-                    let approvedRemovals = plan.requiresBulkRemovalConfirmation
-                        ? [plan.destination.id: Set(plan.archives.map(\.relativePath))]
-                        : [:]
-                    model.syncBackupsNow(
-                        approvedRemovals: approvedRemovals,
-                        approvedBackupOnly: [plan.destination.id: approvedBackupOnly]
-                    )
-                }
-            }
-        } message: { warning in
-            let count = warning.captures.count
-            let archiveMode = warning.heldPlan?.policy.archiveRemovedFiles ?? true
-            Text("\(Fmt.plural(count, "camera capture")) on \(warning.destination.volumeName) \(count == 1 ? "has" : "have") no copy in the master session. \(archiveMode ? "Proceeding will move \(count == 1 ? "it" : "them") into _Parity on \(warning.destination.volumeName)." : "Proceeding will permanently delete \(count == 1 ? "it" : "them") from \(warning.destination.volumeName).")")
         }
         if model.settings.followCaptureOne && model.captureOne.automationDenied {
             NoticeRow(
@@ -319,16 +294,17 @@ struct MenuPanel: View {
                 .controlSize(.small)
             }
         }
-        ForEach(model.bulkRemovalHeldPlans, id: \.destination.id) { plan in
-            let verb = plan.policy.archiveRemovedFiles ? "archive" : "delete"
+        ForEach(model.confirmationHeldPlans, id: \.destination.id) { plan in
+            let summary = plan.holdReasons.first?.description(archiveRemovedFiles: plan.policy.archiveRemovedFiles)
+                ?? "Substantial changes require confirmation."
             NoticeRow(
                 symbol: "exclamationmark.triangle",
                 tint: .orange,
-                text: "Sync paused for \(plan.destination.volumeName): \(Fmt.plural(plan.archives.count, "file")) would \(verb)\(plan.policy.archiveRemovedFiles ? " to _Parity" : "")."
+                text: "Sync paused for \(plan.destination.volumeName): \(summary)"
             ) {
                 HStack(spacing: 6) {
-                    Button("Confirm Sync") {
-                        model.syncBackupsNow(approvedRemovals: [plan.destination.id: Set(plan.archives.map(\.relativePath))])
+                    Button("Trial Sync…") {
+                        model.showTrialSync(for: plan.destination.id)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -449,6 +425,12 @@ struct MenuPanel: View {
                         .foregroundStyle(Color.accentColor)
                 } else if !model.isVerifyingBackups {
                     if hasSyncDest {
+                        if model.hasInspectableBackupPlan {
+                            Button("Trial Sync…") { model.showTrialSync() }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
                         Button("Preview") { Task { await model.previewBackupSync() } }
                             .buttonStyle(.borderless)
                             .font(.caption)
@@ -500,10 +482,25 @@ struct MenuPanel: View {
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                         .fixedSize(horizontal: false, vertical: true)
+                                } else if !plan.isEmpty || plan.requiresConfirmation {
+                                    Button {
+                                        model.showTrialSync(for: status.destination.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text("Preview: \(plan.summaryLine)")
+                                                .monospacedDigit()
+                                            Text("· Trial Sync…")
+                                                .fontWeight(.medium)
+                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Inspect every planned operation in Trial Sync")
                                 } else {
                                     Text("Preview: \(plan.summaryLine)")
                                         .font(.caption2)
-                                        .foregroundStyle(plan.isEmpty ? Color.secondary : Color.accentColor)
+                                        .foregroundStyle(Color.secondary)
                                         .monospacedDigit()
                                 }
                             }
@@ -699,7 +696,7 @@ struct MenuPanel: View {
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return "externaldrive.badge.exclamationmark"
         }
-        if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
+        if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
             return "externaldrive.badge.exclamationmark"
         }
         if s.isComplete { return "externaldrive.badge.checkmark" }
@@ -712,7 +709,7 @@ struct MenuPanel: View {
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return .red
         }
-        if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
+        if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
             return .orange
         }
         if s.isComplete { return .green }

@@ -99,6 +99,8 @@ final class AppModel {
     var isRecoveringBackupCaptures = false
     var pendingPurges: [String] = []
     var reviewCardID: String?
+    var trialSyncDestinationID: String?
+    var isPlanningTrialSync = false
 
     var backupSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
@@ -133,6 +135,7 @@ final class AppModel {
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
+    @ObservationIgnored var onOpenTrialSync: (() -> Void)?
 
     #if DEBUG
     /// Unbuffered (stderr), so lines survive the app being killed during a scripted test run.
@@ -159,6 +162,28 @@ final class AppModel {
     func showMissingReview(for card: CardModel) {
         reviewCardID = card.id
         onOpenMissingReview?()
+    }
+
+    func showTrialSync(for destinationID: String? = nil) {
+        if let destinationID {
+            trialSyncDestinationID = destinationID
+        } else if trialSyncDestinationID == nil {
+            trialSyncDestinationID = heldBackupPlans.first?.destination.id
+                ?? pendingBackupPlans.values.first(where: { !$0.isEmpty })?.destination.id
+                ?? activeSyncDestinations.first?.id
+        }
+        onOpenTrialSync?()
+        let needsPlan = trialSyncDestinationID.map { pendingBackupPlans[$0] == nil } ?? pendingBackupPlans.isEmpty
+        if needsPlan && !isPlanningTrialSync {
+            Task { await refreshTrialSyncPlans() }
+        }
+    }
+
+    func refreshTrialSyncPlans() async {
+        guard !isPlanningTrialSync else { return }
+        isPlanningTrialSync = true
+        defer { isPlanningTrialSync = false }
+        await previewBackupSync()
     }
 
     init() {
@@ -536,6 +561,9 @@ final class AppModel {
             backupSyncNoticeAt = Date()
             await rescanProject()
             await refreshBackups(verifyHash: false)
+            if trialSyncDestinationID == destinationID {
+                await refreshTrialSyncPlans()
+            }
         }
     }
 
@@ -759,12 +787,24 @@ final class AppModel {
         activeBackupDestinations.filter { $0.syncMode == .sync }
     }
 
-    /// Destinations currently held by the bulk-removal safety guard awaiting user confirmation
-    /// (excluding destinations already held by the higher-priority backup-only captures guard).
-    var bulkRemovalHeldPlans: [BackupSyncPlan] {
+    /// Destinations held by bulk-removal or substantial-change guards awaiting operator review
+    /// (excluding destinations already surfaced under the higher-priority backup-only captures banner).
+    var confirmationHeldPlans: [BackupSyncPlan] {
         pendingBackupPlans.values
-            .filter { $0.requiresBulkRemovalConfirmation && !$0.requiresBackupOnlyConfirmation }
+            .filter { $0.requiresConfirmation && !$0.requiresBackupOnlyConfirmation }
             .sorted { $0.destination.volumeName < $1.destination.volumeName }
+    }
+
+    /// All destinations currently held for any confirmation reason (backup-only, bulk removal, or substantial changes).
+    var heldBackupPlans: [BackupSyncPlan] {
+        pendingBackupPlans.values
+            .filter(\.requiresConfirmation)
+            .sorted { $0.destination.volumeName < $1.destination.volumeName }
+    }
+
+    /// True when at least one pending plan has changes, a safety hold, or a preflight issue worth inspecting in Trial Sync.
+    var hasInspectableBackupPlan: Bool {
+        pendingBackupPlans.values.contains { !$0.isEmpty || $0.requiresConfirmation || $0.preflightIssue != nil }
     }
 
     /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
@@ -791,7 +831,7 @@ final class AppModel {
         if settings.autoSyncBackups, !readySyncDests.isEmpty {
             let syncDue = lastAutoSync.map { Date().timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
             if syncDue {
-                Task { await runBackupSync(auto: true, approvedRemovals: [:]) }
+                Task { await runBackupSync(auto: true, approvals: [:]) }
                 return
             }
         }
@@ -892,28 +932,37 @@ final class AppModel {
         notifyBackupOnlyCaptures(backupOnlyWarnings)
     }
 
-    /// `approvedRemovals` maps a destination ID to the archive/delete paths the user confirmed (the
-    /// held plan they were shown). `approvedBackupOnly` does the same for backup-only CR3 captures.
-    /// A fresh plan only proceeds if it removes nothing beyond those sets, so a confirmation can
-    /// never authorise removals or backup-only captures that appeared after it was given.
+    /// Runs sync across active Sync destinations (or a single reviewed destination from Trial Sync).
+    /// `approvals` maps destination IDs to exact reviewed path sets (`BackupSyncApproval`) so any
+    /// unreviewed change that appears after preview automatically re-holds.
     func syncBackupsNow(
-        approvedRemovals: [String: Set<String>] = [:],
-        approvedBackupOnly: [String: Set<String>] = [:]
+        approvals: [String: BackupSyncApproval] = [:],
+        onlyDestinationID: String? = nil
     ) {
-        Task { await runBackupSync(auto: false, approvedRemovals: approvedRemovals, approvedBackupOnly: approvedBackupOnly) }
+        Task { await runBackupSync(auto: false, approvals: approvals, onlyDestinationID: onlyDestinationID) }
+    }
+
+    /// Runs the single destination reviewed in the Trial Sync window with its exact approval set.
+    func syncReviewedPlan(_ plan: BackupSyncPlan, approval: BackupSyncApproval) {
+        syncBackupsNow(approvals: [plan.destination.id: approval], onlyDestinationID: plan.destination.id)
     }
 
     private func runBackupSync(
         auto: Bool,
-        approvedRemovals: [String: Set<String>],
-        approvedBackupOnly: [String: Set<String>] = [:]
+        approvals: [String: BackupSyncApproval],
+        onlyDestinationID: String? = nil
     ) async {
         guard !isSyncingBackups, !isVerifyingBackups, !isRecoveringBackupCaptures else { return }
         if !auto {
             await refreshCaptureOneSessionState()
         }
         guard let project else { return }
-        let dests = activeSyncDestinations
+        let dests: [BackupDestination] = {
+            if let onlyDestinationID {
+                return activeSyncDestinations.filter { $0.id == onlyDestinationID }
+            }
+            return activeSyncDestinations
+        }()
         guard !dests.isEmpty else { return }
 
         let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
@@ -944,8 +993,8 @@ final class AppModel {
             Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
         }
 
-        let (plans, results, allowBulkRemovalFor, allowBackupOnlyFor) = await Task.detached(priority: auto ? .utility : .userInitiated) {
-            () -> ([BackupSyncPlan], [BackupSyncResult], Set<String>, Set<String>) in
+        let (plans, results, validatedApprovals) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+            () -> ([BackupSyncPlan], [BackupSyncResult], [String: BackupSyncApproval]) in
             // Plan all destinations first.
             let planned: [BackupSyncPlan] = dests.compactMap { dest in
                 guard let session = sessionsByID[dest.primarySessionID] else { return nil }
@@ -958,20 +1007,18 @@ final class AppModel {
                 )
             }
 
-            let allowBulkRemovalFor = Set(planned.compactMap { p -> String? in
-                guard p.requiresBulkRemovalConfirmation, let approved = approvedRemovals[p.destination.id] else { return nil }
-                return p.archives.allSatisfy { approved.contains($0.relativePath) } ? p.destination.id : nil
-            })
-
-            let allowBackupOnlyFor = Set(planned.compactMap { p -> String? in
-                guard p.requiresBackupOnlyConfirmation, let approved = approvedBackupOnly[p.destination.id] else { return nil }
-                return p.backupOnlyCaptureArchives.allSatisfy { approved.contains($0.relativePath) } ? p.destination.id : nil
-            })
+            var validated: [String: BackupSyncApproval] = [:]
+            for p in planned {
+                if let approval = approvals[p.destination.id], approval.approves(p) {
+                    validated[p.destination.id] = approval
+                }
+            }
 
             let runnable = planned.filter { p in
                 if p.preflightIssue != nil { return false }
-                if p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id) { return false }
-                if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) { return false }
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval { return false }
+                if p.requiresConfirmation && validated[p.destination.id] == nil { return false }
                 return p.hasWork
             }
 
@@ -979,8 +1026,12 @@ final class AppModel {
             for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = p.preflightIssue
-                r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id)
-                r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id)
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval || (p.requiresConfirmation && validated[p.destination.id] == nil) {
+                    r.confirmationBlocked = true
+                    r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation
+                    r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation
+                }
                 out.append(r)
             }
 
@@ -989,8 +1040,7 @@ final class AppModel {
                     plans: runnable,
                     store: store,
                     audit: audit,
-                    allowBulkRemovalFor: allowBulkRemovalFor,
-                    allowBackupOnlyArchiveFor: allowBackupOnlyFor,
+                    approvalsByDestination: validated,
                     gate: gate,
                     throttleProgress: true,
                     progress: onProgress
@@ -1003,8 +1053,7 @@ final class AppModel {
                         plan: p,
                         store: store,
                         audit: audit,
-                        allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
-                        allowBackupOnlyArchive: allowBackupOnlyFor.contains(p.destination.id),
+                        approval: validated[p.destination.id],
                         gate: gate,
                         throttleProgress: true,
                         progress: onProgress
@@ -1014,20 +1063,21 @@ final class AppModel {
                     out.append(r)
                 }
             }
-            return (planned, out, allowBulkRemovalFor, allowBackupOnlyFor)
+            return (planned, out, validated)
         }.value
 
-        var newPlans: [String: BackupSyncPlan] = [:]
+        var newPlans: [String: BackupSyncPlan] = onlyDestinationID != nil ? pendingBackupPlans : [:]
         var permDenied = false
         for p in plans {
             if case .permissionDenied = p.preflightIssue { permDenied = true }
-            // Retain plans that are held for backup-only or bulk-removal confirmation, or hit a preflight error.
-            if p.requiresBackupOnlyConfirmation && !allowBackupOnlyFor.contains(p.destination.id) {
-                newPlans[p.destination.id] = p
-            } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
+            // Retain plans held for confirmation, whose supplied approval went stale, or blocked by a preflight issue.
+            let hadUnmetApproval = approvals[p.destination.id] != nil && validatedApprovals[p.destination.id] == nil
+            if hadUnmetApproval || (p.requiresConfirmation && validatedApprovals[p.destination.id] == nil) {
                 newPlans[p.destination.id] = p
             } else if p.preflightIssue != nil {
                 newPlans[p.destination.id] = p
+            } else {
+                newPlans[p.destination.id] = nil
             }
         }
         pendingBackupPlans = newPlans
@@ -1051,7 +1101,7 @@ final class AppModel {
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let disconnected = results.contains(where: \.disconnected)
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
-        let bulkHeld = results.contains(where: \.bulkRemovalBlocked)
+        let confirmationHeld = results.contains(where: \.confirmationBlocked)
         let hadChanges = (copied + moved + archived + deleted) > 0
 
         backupSyncPaused = interrupted
@@ -1067,8 +1117,8 @@ final class AppModel {
             backupSyncNotice = "Backup paused — captures exist only on backup storage"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
-        } else if bulkHeld {
-            backupSyncNotice = "Backup paused for confirmation before archiving removed files"
+        } else if confirmationHeld {
+            backupSyncNotice = "Backup paused for review — open Trial Sync to inspect changes"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if !errors.isEmpty {
@@ -1222,7 +1272,7 @@ final class AppModel {
         Task {
             await refreshBackups(verifyHash: false)
             if suggestion.isNewFolderSuggestion {
-                await runBackupSync(auto: false, approvedRemovals: [:])
+                await runBackupSync(auto: false, approvals: [:])
             }
         }
     }
