@@ -532,8 +532,9 @@ import Testing
         project = ProjectScanner.scan(sessions: [session], store: reopened)
         final class Counter: @unchecked Sendable { var n = 0 }
         let calls = Counter()
+        // Polled before each file and between hash chunks (one chunk per 1.2 MB copy): 3 calls per file.
         let stopped = BackupVerifier.check(primary: project, destination: dest, store: reopened, verifyHash: true,
-                                           shouldStop: { calls.n += 1; return calls.n > 1 })
+                                           shouldStop: { calls.n += 1; return calls.n > 3 })
         #expect(stopped.hashInterrupted)
         #expect(stopped.hashPendingCount == 1)
         let resumed = BackupVerifier.check(primary: project, destination: dest, store: reopened)

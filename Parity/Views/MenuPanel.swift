@@ -188,6 +188,71 @@ struct MenuPanel: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if let wrong = model.wrongSessionAlert {
+            NoticeRow(
+                symbol: "exclamationmark.octagon.fill",
+                tint: .red,
+                text: wrongSessionText(wrong)
+            ) {
+                HStack(spacing: 6) {
+                    if let master = wrong.expectedMaster {
+                        Button("Open Master") {
+                            model.openMasterSession(master)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Reveal Master") {
+                            let target = BackupSessionGuard.sessionDatabaseURL(in: master.url) ?? master.url
+                            NSWorkspace.shared.activateFileViewerSelecting([target])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("Reveal Opened") {
+                            NSWorkspace.shared.activateFileViewerSelecting([wrong.openedSession.url])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if wrong.reason == .externalCopyOfMaster {
+                        Button("Use as Master") {
+                            model.dismissWrongSessionAlert()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        ForEach(model.backupOnlyWarnings) { warning in
+            let count = warning.captures.count
+            NoticeRow(
+                symbol: "exclamationmark.triangle.fill",
+                tint: .red,
+                text: "\(Fmt.plural(count, "frame")) \(count == 1 ? "exists" : "exist") only on \(warning.destination.volumeName) and not in the master session.\(warning.heldPlan != nil ? " Sync is paused until recovered or acknowledged." : "")"
+            ) {
+                HStack(spacing: 6) {
+                    Button(model.isRecoveringBackupCaptures ? "Copying…" : "Copy to Master") {
+                        model.recoverBackupOnlyCaptures(for: warning.id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isRecoveringBackupCaptures || model.isSyncingBackups)
+                    Button("Reveal Files") {
+                        model.revealBackupOnlyCaptures(for: warning.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    if let heldPlan = warning.heldPlan {
+                        Button("Trial Sync…") {
+                            model.showTrialSync(for: heldPlan.destination.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
         if model.settings.followCaptureOne && model.captureOne.automationDenied {
             NoticeRow(
                 symbol: "lock.shield",
@@ -214,14 +279,58 @@ struct MenuPanel: View {
                     .controlSize(.small)
             }
         }
+        if model.backupPermissionDenied {
+            NoticeRow(
+                symbol: "lock.shield",
+                tint: .orange,
+                text: "Allow Parity to access removable or network volumes in System Settings › Privacy & Security › Files & Folders to continue backups."
+            ) {
+                Button("Open Privacy Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        ForEach(model.confirmationHeldPlans, id: \.destination.id) { plan in
+            let summary = plan.holdReasons.first?.description(archiveRemovedFiles: plan.policy.archiveRemovedFiles)
+                ?? "Substantial changes require confirmation."
+            NoticeRow(
+                symbol: "exclamationmark.triangle",
+                tint: .orange,
+                text: "Sync paused for \(plan.destination.volumeName): \(summary)"
+            ) {
+                HStack(spacing: 6) {
+                    Button("Trial Sync…") {
+                        model.showTrialSync(for: plan.destination.id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Reveal Backup") {
+                        NSWorkspace.shared.activateFileViewerSelecting([plan.destination.backupURL])
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Dismiss") {
+                        model.dismissBulkRemovalHold(for: plan.destination.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
         ForEach(model.backupSuggestions) { s in
             NoticeRow(
                 symbol: "externaldrive.badge.plus",
                 tint: .accentColor,
-                text: "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
+                text: s.isNewFolderSuggestion
+                    ? "Start backing up \(s.primarySession.name) on \(s.volumeName) alongside your other sessions?"
+                    : "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
             ) {
                 HStack(spacing: 6) {
-                    Button("Add Backup") { model.acceptBackupSuggestion(s) }
+                    Button(s.isNewFolderSuggestion ? "Create Backup" : "Add Backup") { model.acceptBackupSuggestion(s) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     Button("Dismiss") { model.dismissBackupSuggestion(s) }
@@ -291,47 +400,125 @@ struct MenuPanel: View {
     /// "Verify Checksums", or "Verify 12 New Frames" once earlier frames are already checksummed.
     private var verifyButtonTitle: String {
         let connected = model.backupStatuses.filter(\.isConnected)
-        let pending = connected.reduce(0) { $0 + $1.hashPendingCount }
-        let done = connected.reduce(0) { $0 + $1.hashCheckedCount }
-        return done > 0 && pending > 0 ? "Verify \(Fmt.plural(pending, "New Frame"))" : "Verify Checksums"
+        let pending = connected.reduce(0) { $0 + $1.checksumPendingCount }
+        let done = connected.reduce(0) { $0 + $1.checksumCheckedCount }
+        return done > 0 && pending > 0 ? "Verify \(Fmt.plural(pending, "New File"))" : "Verify Checksums"
     }
 
     private var backupsSection: some View {
-        let hasConnected = model.backupStatuses.contains(where: \.isConnected)
-        let allHashVerified = model.backupStatuses.filter(\.isConnected).allSatisfy(\.isHashVerified)
+        let connected = model.backupStatuses.filter(\.isConnected)
+        let hasConnected = !connected.isEmpty
+        let hasSyncDest = model.activeSyncDestinations.contains { dest in
+            connected.contains { $0.destination.id == dest.id }
+        }
+        // Frames all verified isn't enough: videos and sidecars can still be waiting for a checksum.
+        let allHashVerified = connected.allSatisfy { $0.isHashVerified && $0.checksumPendingCount == 0 }
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("Backups")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if hasConnected && !model.isVerifyingBackups && !allHashVerified {
-                    Button(verifyButtonTitle) { model.verifyBackupsWithHash() }
+                if model.isSyncingBackups {
+                    Button("Pause") { model.pauseBackupSync() }
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
+                } else if !model.isVerifyingBackups {
+                    if hasSyncDest {
+                        if model.hasInspectableBackupPlan {
+                            Button("Trial Sync…") { model.showTrialSync() }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Button("Preview") { Task { await model.previewBackupSync() } }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Back Up Now") { model.syncBackupsNow() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                    } else if hasConnected && !allHashVerified {
+                        Button(verifyButtonTitle) { model.verifyBackupsWithHash() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                    }
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(model.backupStatuses.enumerated()), id: \.element.id) { index, status in
                     if index > 0 { Divider().padding(.leading, 32) }
+                    let plan = model.pendingBackupPlans[status.destination.id]
+                    let working = model.isDestinationWorking(status.destination.id)
                     HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: backupSymbol(status))
+                        Image(systemName: backupSymbol(status, plan: plan, isWorking: working))
                             .font(.callout)
-                            .foregroundStyle(backupTint(status))
+                            .foregroundStyle(backupTint(status, plan: plan, isWorking: working))
                             .symbolRenderingMode(.hierarchical)
                             .frame(width: 16)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(status.destination.volumeName)
-                                .font(.callout)
-                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(status.destination.volumeName)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                if status.destination.syncMode == .sync {
+                                    Text("Sync")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.quaternary, in: Capsule())
+                                }
+                            }
                             Text(backupDetail(status))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
+                            if let plan {
+                                if let issue = plan.preflightIssue {
+                                    Text(issue.message)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else if !plan.isEmpty || plan.requiresConfirmation {
+                                    Button {
+                                        model.showTrialSync(for: status.destination.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text("Preview: \(plan.summaryLine)")
+                                                .monospacedDigit()
+                                            Text("· Trial Sync…")
+                                                .fontWeight(.medium)
+                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Inspect every planned operation in Trial Sync")
+                                } else {
+                                    Text("Preview: \(plan.summaryLine)")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
                         }
                         Spacer(minLength: 4)
                         if status.isConnected {
+                            if model.hasBackupArchive(for: status.destination) {
+                                Button {
+                                    model.revealBackupArchive(for: status.destination)
+                                } label: {
+                                    Image(systemName: "archivebox")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Reveal _Parity Archive in Finder")
+                            }
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([status.destination.backupURL])
                             } label: {
@@ -346,41 +533,186 @@ struct MenuPanel: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
-                if !model.isVerifyingBackups, model.backupVerifyResult != nil {
+                if !model.isSyncingBackups, let syncNotice = model.backupSyncNotice {
+                    Divider()
+                    syncNoticeRow(syncNotice)
+                }
+                if !model.isVerifyingBackups, !model.isSyncingBackups, model.backupVerifyResult != nil {
                     Divider()
                     verifyResultRow
                 }
-                if model.isVerifyingBackups {
+                if model.isSyncingBackups {
                     Divider()
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let p = model.backupVerifyProgress, p.total > 0 {
-                            ProgressView(value: Double(p.done), total: Double(p.total))
-                            Text("\(model.isAutoVerifying ? "Checking checksums while shooting is paused" : "Comparing checksums") (\(p.done.formatted()) of \(p.total.formatted()))…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        } else {
-                            ProgressView().progressViewStyle(.linear)
-                            Text("Comparing checksums…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(10)
+                    syncProgressRow
+                } else if model.isVerifyingBackups {
+                    Divider()
+                    verifyProgressRow
                 }
             }
             .popoverGroup(padding: 0)
         }
     }
 
-    private func backupSymbol(_ s: BackupStatus) -> String {
+    private var hasMultipleBackups: Bool {
+        model.backupStatuses.count > 1
+    }
+
+    private var verifyProgressRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let p = model.backupVerifyProgress {
+                if hasMultipleBackups {
+                    HStack(spacing: 5) {
+                        Image(systemName: "externaldrive.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                        Text(p.volumeName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if p.total > 0 {
+                    ProgressView(value: Double(p.done), total: Double(p.total))
+                    Text("\(model.isAutoVerifying ? "Checking checksums while shooting is paused" : "Comparing checksums") (\(p.done.formatted()) of \(p.total.formatted()))…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                    Text("Comparing checksums…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView().progressViewStyle(.linear)
+                Text("Comparing checksums…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+    }
+
+    private var syncProgressRow: some View {
+        let active = model.activeBackupSyncProgresses
+        let showVolumeHeader = hasMultipleBackups || active.count > 1
+        return VStack(alignment: .leading, spacing: 8) {
+            if !active.isEmpty {
+                ForEach(active, id: \.destinationID) { p in
+                    syncProgressItem(p, showVolumeHeader: showVolumeHeader)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView().progressViewStyle(.linear)
+                    Text(model.isAutoSyncing ? "Continuing backup while shooting is paused…" : "Planning backup…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+    }
+
+    @ViewBuilder
+    private func syncProgressItem(_ p: BackupSyncProgress, showVolumeHeader: Bool) -> some View {
+        let rateSummary: String = {
+            var extras: [String] = []
+            if let bps = p.bytesPerSecond, bps > 1024 { extras.append(Fmt.speed(bps)) }
+            if let eta = p.estimatedSecondsRemaining, eta >= 1 { extras.append(Fmt.eta(eta)) }
+            return extras.joined(separator: " · ")
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            if showVolumeHeader {
+                HStack(spacing: 5) {
+                    Image(systemName: "externaldrive.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                    Text(p.volumeName)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !rateSummary.isEmpty {
+                        Text(rateSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+            if p.bytesTotal > 0 {
+                ProgressView(value: Double(min(p.bytesDone, p.bytesTotal)), total: Double(p.bytesTotal))
+                let doneSize = Fmt.bytes(p.bytesDone)
+                let totalSize = Fmt.bytes(p.bytesTotal)
+                let inlineRate = (!showVolumeHeader && !rateSummary.isEmpty) ? " · \(rateSummary)" : ""
+                Text("\(p.phase) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) · \(doneSize) of \(totalSize)\(inlineRate))…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(2)
+            } else if p.filesTotal > 0 {
+                ProgressView(value: Double(p.filesDone), total: Double(p.filesTotal))
+                Text("\(p.phase) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()))…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            } else {
+                ProgressView().progressViewStyle(.linear)
+                Text("\(p.phase)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func syncNoticeRow(_ text: String) -> some View {
+        let warn = model.backupSyncNoticeIsWarning
+        let paused = !warn && model.backupSyncPaused
+        return HStack(spacing: 6) {
+            Image(systemName: paused ? "pause.circle.fill" : warn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(paused ? Color.secondary : warn ? Color.orange : Color.green)
+            Text(text)
+                .foregroundStyle(warn ? Color.orange : Color.primary)
+            Spacer(minLength: 0)
+            if let at = model.backupSyncNoticeAt {
+                Text(Fmt.time.string(from: at))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func wrongSessionText(_ match: BackupSessionGuard.WrongSessionMatch) -> String {
+        if let master = match.expectedMaster {
+            return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) instead of master session \"\(master.name)\". Sync is paused until closed."
+        }
+        return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName). Switch back to the master session on internal storage."
+    }
+
+    private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {
+        if isWorking { return "arrow.triangle.2.circlepath" }
         if !s.isConnected { return "externaldrive.badge.xmark" }
+        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+            return "externaldrive.badge.exclamationmark"
+        }
+        if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
+            return "externaldrive.badge.exclamationmark"
+        }
         if s.isComplete { return "externaldrive.badge.checkmark" }
         return "externaldrive.badge.exclamationmark"
     }
 
-    private func backupTint(_ s: BackupStatus) -> Color {
+    private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> Color {
+        if isWorking { return .accentColor }
         if !s.isConnected { return .secondary }
+        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+            return .red
+        }
+        if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
+            return .orange
+        }
         if s.isComplete { return .green }
         return .orange
     }
@@ -388,11 +720,13 @@ struct MenuPanel: View {
     private func backupDetail(_ s: BackupStatus) -> String {
         guard s.isConnected else { return "Not connected" }
         var issues: [String] = []
+        if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
         if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
-        if s.isHashVerified {
+        if s.fileMismatchCount > 0 { issues.append("\(s.fileMismatchCount.formatted()) other \(s.fileMismatchCount == 1 ? "file differs" : "files differ")") }
+        if s.isHashVerified && !s.hasBackupOnlyCaptures {
             var line = "\(s.primaryCR3Count.formatted()) CR3 · checksums match"
             if let at = s.lastHashVerifiedAt { line += " · \(Fmt.relative(at))" }
             return line
@@ -405,7 +739,7 @@ struct MenuPanel: View {
     }
 
     private var verifyResultRow: some View {
-        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.hashMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
+        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.checksumMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
         let paused = ok && model.backupVerifyPaused
         return HStack(spacing: 6) {
             Image(systemName: paused ? "pause.circle.fill" : ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
@@ -525,37 +859,31 @@ struct MenuPanel: View {
     }
 
     private var backupLegend: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text("Backup:")
             ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
-                HStack(spacing: 5) {
-                    Capsule().fill(st.color).frame(width: 8, height: 3)
-                    Text(t)
+                HStack(spacing: 4) {
+                    Capsule().fill(st.color).frame(width: 7, height: 3)
+                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
-        .font(.caption2)
+        .font(.system(size: 10))
         .foregroundStyle(.secondary)
     }
 
     private var cardLegend: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             ForEach(legendItems, id: \.1) { c, t in
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(c.color)
-                        .frame(width: 8, height: 8)
-                    Text(t)
+                        .frame(width: 7, height: 7)
+                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
             }
-            if model.waivedFrameCount > 0 {
-                Spacer(minLength: 0)
-                Button("Request Skipped") { model.restoreSkippedVerification() }
-                    .buttonStyle(.link)
-                    .help("Ask for the cards you skipped again")
-            }
         }
-        .font(.caption2)
+        .font(.system(size: 10))
         .foregroundStyle(.secondary)
     }
 }

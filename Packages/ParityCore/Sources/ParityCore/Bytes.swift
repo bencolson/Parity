@@ -3,13 +3,16 @@ import Foundation
 /// Errors surfaced by ParityCore. Messages are user-facing.
 public enum ParityError: Error, LocalizedError, Sendable, Equatable {
     case io(String, Int32)
+    /// I/O failure reading the *source* (primary) side of a copy. Kept distinct from `.io` so a bad
+    /// sector on the primary is never mistaken for the backup drive being disconnected.
+    case sourceIO(String, Int32)
     case preflight(String)
     case verification(String)
     case unsupported(String)
 
     public var errorDescription: String? {
         switch self {
-        case .io(let what, let code): return "\(what): \(String(cString: strerror(code)))"
+        case .io(let what, let code), .sourceIO(let what, let code): return "\(what): \(String(cString: strerror(code)))"
         case .preflight(let why): return "Safety check failed: \(why)"
         case .verification(let why): return "Verification failed: \(why)"
         case .unsupported(let why): return why
@@ -42,11 +45,12 @@ public final class FileReader: ByteSource, @unchecked Sendable {
     public let size: UInt64
     private let fd: Int32
 
-    public init(url: URL, noCache: Bool = false) throws {
+    public init(url: URL, noCache: Bool = false, readAhead: Bool = false) throws {
         self.url = url
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { throw ParityError.io("Open \(url.lastPathComponent)", errno) }
         if noCache { _ = fcntl(fd, F_NOCACHE, 1) }
+        if readAhead { _ = fcntl(fd, F_RDAHEAD, 1) }
         var st = stat()
         guard fstat(fd, &st) == 0 else {
             let err = errno

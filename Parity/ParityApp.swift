@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var popover: NSPopover = makePopover()
     private var settingsWindow: NSWindow?
     private var missingWindow: NSWindow?
+    private var trialSyncWindow: NSWindow?
 
     static func main() {
         let app = NSApplication.shared
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.onOpenSettings = { [weak self] in self?.openSettingsWindow() }
         model.onOpenMissingReview = { [weak self] in self?.openMissingWindow() }
+        model.onOpenTrialSync = { [weak self] in self?.openTrialSyncWindow() }
         model.start()
 
         setupMainMenu()
@@ -86,6 +88,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openSettingsWindow()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.isSyncingBackups else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Backup in Progress"
+        alert.informativeText = "Quitting now will pause the active backup transfer. Large files will resume from where they stopped next time Parity runs."
+        alert.addButton(withTitle: "Keep Running")
+        alert.addButton(withTitle: "Pause and Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn {
+            model.pauseBackupSync()
+            return .terminateNow
+        }
+        return .terminateCancel
+    }
+
     // MARK: Status Item & Popover
 
     private func setupStatusItem() {
@@ -146,7 +163,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("Parity — Dropped Frames")
         case .alert:
             statusDot?.color = .systemRed
-            button.setAccessibilityLabel("Parity — Incomplete Transfers")
+            if model.wrongSessionAlert != nil {
+                button.setAccessibilityLabel("Parity — Backup Session Open in Capture One")
+            } else if model.hasBackupOnlyCaptures {
+                button.setAccessibilityLabel("Parity — Backup-Only Captures Detected")
+            } else {
+                button.setAccessibilityLabel("Parity — Incomplete Transfers")
+            }
         }
     }
 
@@ -221,6 +244,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         missingWindow?.makeKeyAndOrderFront(nil)
     }
+
+    private func openTrialSyncWindow() {
+        if popover.isShown { popover.performClose(nil) }
+
+        if trialSyncWindow == nil {
+            let hosting = NSHostingController(
+                rootView: TrialSyncView(onClose: { [weak self] in
+                    self?.trialSyncWindow?.close()
+                })
+                .environment(model)
+            )
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "Trial Sync"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 920, height: 620))
+            window.minSize = NSSize(width: 680, height: 440)
+            window.isReleasedWhenClosed = false
+            window.center()
+            trialSyncWindow = window
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        trialSyncWindow?.makeKeyAndOrderFront(nil)
+    }
 }
 
 @MainActor
@@ -234,6 +281,7 @@ private final class SettingsTabViewController: NSTabViewController {
         transitionOptions = []
 
         addTab(title: "General", symbol: "gearshape", view: GeneralSettingsView())
+        addTab(title: "Backups", symbol: "externaldrive", view: BackupSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
         observeDynamicLayout()
@@ -243,6 +291,7 @@ private final class SettingsTabViewController: NSTabViewController {
         withObservationTracking {
             _ = model.settings.projectRoots
             _ = model.settings.backupDestinations
+            _ = model.settings.archiveRemovedBackupFiles
             _ = model.c1Session
             _ = model.sessions
         } onChange: { [weak self] in

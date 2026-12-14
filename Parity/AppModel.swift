@@ -88,28 +88,54 @@ final class AppModel {
     var isScanningProject = false
     var projectProgress: ProjectScanner.Progress?
     var c1Session: SessionRef?
+    /// Non-nil when Capture One currently has a backup session open instead of the master session.
+    var wrongSessionAlert: BackupSessionGuard.WrongSessionMatch?
+    /// Raw session Capture One currently reports as open (including a blocked backup session).
+    @ObservationIgnored private var rawCaptureOneSessionURL: URL?
+    @ObservationIgnored private var lastNotifiedWrongSessionPath: String?
+    /// External-volume sessions the operator explicitly dismissed as standalone masters during this run.
+    @ObservationIgnored private var dismissedExternalSessionPaths: Set<String> = []
+    @ObservationIgnored private var notifiedBackupOnlyKeys: [String: Set<String>] = [:]
+    var isRecoveringBackupCaptures = false
     var pendingPurges: [String] = []
     var reviewCardID: String?
+    var trialSyncDestinationID: String?
+    var isPlanningTrialSync = false
 
     var backupSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
     var isVerifyingBackups = false
+    var isSyncingBackups = false
+    var isAutoSyncing = false
+    /// Live per-destination sync progress keyed by `BackupDestination.id` (supports sequential and simultaneous fan-out).
+    var backupSyncProgressByDestination: [String: BackupSyncProgress] = [:]
+    var backupSyncResults: [String: BackupSyncResult] = [:]
+    var pendingBackupPlans: [String: BackupSyncPlan] = [:]
+    var backupSyncNotice: String?
+    var backupSyncNoticeAt: Date?
+    var backupSyncNoticeIsWarning = false
+    var backupSyncPaused = false
+    var backupPermissionDenied = false
     /// Outcome of the last checksum run ("All 1,823 checksums match").
     var backupVerifyResult: String?
     var backupVerifyResultAt: Date?
     var backupVerifyPaused = false
     private var notifiedBackupMismatches = 0
-    var backupVerifyProgress: (done: Int, total: Int)?
+    var backupVerifyProgress: (destinationID: String, volumeName: String, done: Int, total: Int)?
     /// The running checksum pass was started automatically while shooting was idle.
     var isAutoVerifying = false
-    /// When a session frame last arrived or changed (shooting activity).
+    /// When a session frame or file last arrived or changed (shooting / export activity).
     private var lastFrameActivity = Date()
     private var autoVerifyStop: StopFlag?
+    private var activeSyncGate: ExecutionGate?
+    private let backupPowerGuard = PowerAssertionGuard()
     private var lastAutoVerify: (at: Date, pending: Int)?
+    private var lastAutoSync: Date?
     var wrapNotesCopied = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
+    @ObservationIgnored var onOpenTrialSync: (() -> Void)?
 
     #if DEBUG
     /// Unbuffered (stderr), so lines survive the app being killed during a scripted test run.
@@ -136,6 +162,28 @@ final class AppModel {
     func showMissingReview(for card: CardModel) {
         reviewCardID = card.id
         onOpenMissingReview?()
+    }
+
+    func showTrialSync(for destinationID: String? = nil) {
+        if let destinationID {
+            trialSyncDestinationID = destinationID
+        } else if trialSyncDestinationID == nil {
+            trialSyncDestinationID = heldBackupPlans.first?.destination.id
+                ?? pendingBackupPlans.values.first(where: { !$0.isEmpty })?.destination.id
+                ?? activeSyncDestinations.first?.id
+        }
+        onOpenTrialSync?()
+        let needsPlan = trialSyncDestinationID.map { pendingBackupPlans[$0] == nil } ?? pendingBackupPlans.isEmpty
+        if needsPlan && !isPlanningTrialSync {
+            Task { await refreshTrialSyncPlans() }
+        }
+    }
+
+    func refreshTrialSyncPlans() async {
+        guard !isPlanningTrialSync else { return }
+        isPlanningTrialSync = true
+        defer { isPlanningTrialSync = false }
+        await previewBackupSync()
     }
 
     init() {
@@ -168,7 +216,13 @@ final class AppModel {
                 await self?.rescanProject()
             }
         }
-        captureOne.onTerminate = { [weak self] in self?.flushPendingPurges() }
+        captureOne.onTerminate = { [weak self] in
+            guard let self else { return }
+            self.rawCaptureOneSessionURL = nil
+            self.wrongSessionAlert = nil
+            self.lastNotifiedWrongSessionPath = nil
+            self.flushPendingPurges()
+        }
         volumes = VolumeMonitor(
             onMount: { [weak self] url in self?.volumeMounted(url) },
             onUnmount: { [weak self] url in self?.volumeUnmounted(url) })
@@ -189,10 +243,12 @@ final class AppModel {
     /// Every 20 s: follow Capture One's open session, and fall back to a full scan when FSEvents can't
     /// be relied on. On local disks file changes arrive through `enqueue` instead.
     private func backgroundTick() {
-        startAutoVerifyIfIdle()
-        // An automatic checksum pass yields to scanning: a rescan is how polled (network) sessions
+        startAutoBackupWorkIfIdle()
+        // An automatic backup/checksum pass yields to scanning: a rescan is how polled (network) sessions
         // notice new frames, which is what pauses it.
-        guard !isScanningProject, !cards.contains(where: \.isBusy), !isVerifyingBackups || isAutoVerifying else { return }
+        guard !isScanningProject, !cards.contains(where: \.isBusy),
+              (!isVerifyingBackups || isAutoVerifying),
+              (!isSyncingBackups || isAutoSyncing) else { return }
         Task {
             let roots = await currentRoots().map(\.standardizedFileURL.path)
             let safetyDue = lastFullScan.map { Date().timeIntervalSince($0) >= Self.safetyScanInterval } ?? true
@@ -205,6 +261,16 @@ final class AppModel {
 
     private func enqueue(_ batch: [FileChange]) {
         guard !batch.isEmpty else { return }
+        let hasSessionActivity = batch.contains { change in
+            let parts = change.path.split(separator: "/").map(String.init)
+            if let last = parts.last, BackupExclusions.shouldSkipFile(name: last) { return false }
+            if BackupExclusions.shouldSkipDirectory(relativeComponents: parts) { return false }
+            return !parts.contains("Cache")
+        }
+        if hasSessionActivity {
+            lastFrameActivity = Date()
+            if isAutoSyncing { activeSyncGate?.cancel() }
+        }
         pendingChanges += batch
         if activeRescanTask == nil { Task { await runUpdates() } }
     }
@@ -254,11 +320,72 @@ final class AppModel {
     }
 
     var statusIcon: StatusIcon {
-        if !settledStubs.isEmpty { return .alert }
-        if cards.contains(where: \.isBusy) || isVerifyingBackups { return .busy }
+        if !settledStubs.isEmpty || wrongSessionAlert != nil || hasBackupOnlyCaptures { return .alert }
+        if cards.contains(where: \.isBusy) || isVerifyingBackups || isSyncingBackups || isRecoveringBackupCaptures { return .busy }
         if settings.detectDroppedFrames && !gaps.isEmpty { return .warning }
         if sessions.isEmpty { return .idle }
         return .active
+    }
+
+    var hasBackupOnlyCaptures: Bool {
+        backupStatuses.contains { $0.isConnected && $0.hasBackupOnlyCaptures }
+            || pendingBackupPlans.values.contains(where: \.requiresBackupOnlyConfirmation)
+    }
+
+    /// Unified per-destination warning for backup-only captures detected during verification or sync planning.
+    struct BackupOnlyWarning: Identifiable, Hashable {
+        var id: String { destination.id }
+        var destination: BackupDestination
+        var primaryRoot: URL
+        var captures: [BackupOnlyCapture]
+        var heldPlan: BackupSyncPlan?
+    }
+
+    var backupOnlyWarnings: [BackupOnlyWarning] {
+        var byID: [String: BackupOnlyWarning] = [:]
+        let sessionsByID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+
+        for status in backupStatuses where status.isConnected && status.hasBackupOnlyCaptures {
+            let primaryRoot = sessionsByID[status.destination.primarySessionID]?.url
+                ?? URL(fileURLWithPath: status.destination.primarySessionID, isDirectory: true)
+            let held = pendingBackupPlans[status.destination.id]
+            byID[status.destination.id] = BackupOnlyWarning(
+                destination: status.destination,
+                primaryRoot: primaryRoot,
+                captures: status.backupOnlyCaptures,
+                heldPlan: (held?.requiresBackupOnlyConfirmation == true) ? held : nil
+            )
+        }
+
+        for plan in pendingBackupPlans.values where plan.requiresBackupOnlyConfirmation {
+            let destID = plan.destination.id
+            if var existing = byID[destID] {
+                existing.heldPlan = plan
+                byID[destID] = existing
+            } else {
+                let captures = plan.backupOnlyCaptureArchives.compactMap { item -> BackupOnlyCapture? in
+                    guard let fk = item.frameKey else { return nil }
+                    let mtime = (try? item.destinationURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                    return BackupOnlyCapture(
+                        relativePath: item.archiveRelativePath,
+                        url: item.destinationURL,
+                        frameKey: fk,
+                        size: item.size,
+                        modified: mtime,
+                        cameraName: URL(fileURLWithPath: item.archiveRelativePath).lastPathComponent
+                    )
+                }
+                guard !captures.isEmpty else { continue }
+                byID[destID] = BackupOnlyWarning(
+                    destination: plan.destination,
+                    primaryRoot: plan.primaryRoot,
+                    captures: captures,
+                    heldPlan: plan
+                )
+            }
+        }
+
+        return byID.values.sorted { $0.destination.volumeName < $1.destination.volumeName }
     }
 
     func gate(for card: CardModel) -> FormatGate? {
@@ -283,14 +410,176 @@ final class AppModel {
 
     // MARK: Project scanning
 
+    /// Queries Capture One's currently open session and classifies it against configured backups
+    /// and known local master sessions so Parity never follows a backup copy as the master session.
+    private func refreshCaptureOneSessionState() async {
+        guard captureOne.isRunning else {
+            rawCaptureOneSessionURL = nil
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            return
+        }
+        guard settings.followCaptureOne || !settings.backupDestinations.isEmpty else {
+            rawCaptureOneSessionURL = nil
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            return
+        }
+
+        let opened = await captureOne.currentSession()
+        rawCaptureOneSessionURL = opened?.url
+
+        guard let opened else {
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            return
+        }
+
+        var knownMasters = sessions
+        if let currentMaster = c1Session, !knownMasters.contains(where: { $0.id == currentMaster.id }) {
+            knownMasters.append(currentMaster)
+        }
+        if knownMasters.isEmpty && !settings.projectRoots.isEmpty {
+            let configuredRoots = settings.projectRoots
+            let rootSessions = await Task.detached(priority: .utility) {
+                SessionLocator.sessions(under: configuredRoots)
+            }.value
+            knownMasters.append(contentsOf: rootSessions)
+        }
+
+        let backups = settings.backupDestinations
+        let match = await Task.detached(priority: .utility) {
+            BackupSessionGuard.classify(
+                openedSession: opened,
+                configuredBackups: backups,
+                knownMasterSessions: knownMasters
+            )
+        }.value
+
+        if let match, !(match.reason == .externalCopyOfMaster && dismissedExternalSessionPaths.contains(match.openedSession.id)) {
+            wrongSessionAlert = match
+            // Never switch the followed master session to the backup copy; anchor on the expected master if available.
+            if c1Session == nil, let expected = match.expectedMaster {
+                c1Session = expected
+            }
+            if isAutoSyncing {
+                activeSyncGate?.cancel()
+            }
+            notifyWrongSession(match)
+        } else {
+            wrongSessionAlert = nil
+            lastNotifiedWrongSessionPath = nil
+            if settings.followCaptureOne {
+                c1Session = opened
+            }
+        }
+    }
+
+    /// Allows the operator to treat an unconfigured external-volume session as a legitimate master session
+    /// for the rest of this run (never dismisses a configured backup destination).
+    func dismissWrongSessionAlert() {
+        guard let alert = wrongSessionAlert, alert.reason == .externalCopyOfMaster else { return }
+        dismissedExternalSessionPaths.insert(alert.openedSession.id)
+        wrongSessionAlert = nil
+        lastNotifiedWrongSessionPath = nil
+        Task { await rescanProject() }
+    }
+
+    private func notifyWrongSession(_ match: BackupSessionGuard.WrongSessionMatch) {
+        guard lastNotifiedWrongSessionPath != match.openedSession.id else { return }
+        lastNotifiedWrongSessionPath = match.openedSession.id
+        guard settings.notify else { return }
+        let body: String
+        if let master = match.expectedMaster {
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)) instead of master session at \(master.url.path)."
+        } else {
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)). Switch back to the master session on internal storage."
+        }
+        Notifier.post("Backup Session Open in Capture One", body, id: "parity.wrong-session.\(match.openedSession.id)")
+    }
+
+    private func notifyBackupOnlyCaptures(_ warnings: [BackupOnlyWarning]) {
+        let activeIDs = Set(warnings.map(\.id))
+        notifiedBackupOnlyKeys = notifiedBackupOnlyKeys.filter { activeIDs.contains($0.key) }
+
+        for w in warnings {
+            let keys = Set(w.captures.map(\.frameKey))
+            let previous = notifiedBackupOnlyKeys[w.id] ?? []
+            let fresh = keys.subtracting(previous)
+            notifiedBackupOnlyKeys[w.id] = keys
+            guard !fresh.isEmpty, settings.notify else { continue }
+            let count = w.captures.count
+            Notifier.post(
+                "Backup-Only Captures on \(w.destination.volumeName)",
+                "\(count.formatted()) \(count == 1 ? "frame exists" : "frames exist") only on \(w.destination.volumeName) and not in the master session. Copy to master before syncing.",
+                id: "parity.backup-only.\(w.id)"
+            )
+        }
+    }
+
+    func openMasterSession(_ session: SessionRef) {
+        if let dbURL = BackupSessionGuard.sessionDatabaseURL(in: session.url) {
+            NSWorkspace.shared.open(dbURL)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([session.url])
+        }
+    }
+
+    func revealBackupOnlyCaptures(for destinationID: String) {
+        guard let warning = backupOnlyWarnings.first(where: { $0.id == destinationID }) else { return }
+        let urls = warning.captures.map(\.url).filter { FileManager.default.fileExists(atPath: $0.path) }
+        NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [warning.destination.backupURL] : urls)
+    }
+
+    func recoverBackupOnlyCaptures(for destinationID: String) {
+        guard !isRecoveringBackupCaptures, !isSyncingBackups,
+              let warning = backupOnlyWarnings.first(where: { $0.id == destinationID }),
+              let op = self.op else { return }
+        isRecoveringBackupCaptures = true
+        let captures = warning.captures
+        let primaryRoot = warning.primaryRoot
+        let volumeName = warning.destination.volumeName
+        Task {
+            defer { isRecoveringBackupCaptures = false }
+            let result = await Task.detached(priority: .userInitiated) {
+                op.recoverBackupOnlyCaptures(captures, into: primaryRoot)
+            }.value
+
+            pendingBackupPlans[destinationID] = nil
+            if !result.errors.isEmpty {
+                backupSyncNotice = "Recovered \(result.recovered.count.formatted()) from \(volumeName) with \(result.errors.count.formatted()) \(result.errors.count == 1 ? "error" : "errors")"
+                backupSyncNoticeIsWarning = true
+            } else {
+                let totalRecovered = result.recovered.count + result.alreadyPresent.count
+                var msg = "Copied \(totalRecovered.formatted()) \(totalRecovered == 1 ? "frame" : "frames") from \(volumeName) to master"
+                if result.sidecarsCopied > 0 {
+                    msg += " (+\(result.sidecarsCopied.formatted()) \(result.sidecarsCopied == 1 ? "sidecar" : "sidecars"))"
+                }
+                backupSyncNotice = msg
+                backupSyncNoticeIsWarning = false
+            }
+            backupSyncNoticeAt = Date()
+            await rescanProject()
+            await refreshBackups(verifyHash: false)
+            if trialSyncDestinationID == destinationID {
+                await refreshTrialSyncPlans()
+            }
+        }
+    }
+
     private func currentRoots() async -> [URL] {
         var roots = settings.projectRoots
-        if settings.followCaptureOne, captureOne.isRunning, let s = await captureOne.currentSession() {
-            c1Session = s
-            roots.append(s.url)
-        } else if !captureOne.isRunning {
-            // Keep following the last open session after Capture One quits.
-            if let s = c1Session, settings.followCaptureOne { roots.append(s.url) }
+        await refreshCaptureOneSessionState()
+        if settings.followCaptureOne {
+            if captureOne.isRunning {
+                // Only follow `c1Session` when it is a genuine master session (or the expected master while a backup is open).
+                if let s = c1Session, wrongSessionAlert != nil || rawCaptureOneSessionURL != nil {
+                    roots.append(s.url)
+                }
+            } else if let s = c1Session {
+                // Keep following the last open master session after Capture One quits.
+                roots.append(s.url)
+            }
         }
         return roots
     }
@@ -484,9 +773,41 @@ final class AppModel {
         return Date().timeIntervalSince(last) >= Self.backupRefreshInterval
     }
 
-    // MARK: Automatic backup checksums
+    // MARK: Automatic backup sync & checksums
 
-    /// New or changed CR3s in the session mean shooting is under way: pause any automatic checksum pass
+    var backupSyncPolicy: BackupSyncPolicy {
+        BackupSyncPolicy(
+            archiveRemovedFiles: settings.archiveRemovedBackupFiles,
+            archiveReplacedFiles: settings.archiveReplacedBackupFiles
+        )
+    }
+
+    /// Configured active destinations opted into Sync mode.
+    var activeSyncDestinations: [BackupDestination] {
+        activeBackupDestinations.filter { $0.syncMode == .sync }
+    }
+
+    /// Destinations held by bulk-removal or substantial-change guards awaiting operator review
+    /// (excluding destinations already surfaced under the higher-priority backup-only captures banner).
+    var confirmationHeldPlans: [BackupSyncPlan] {
+        pendingBackupPlans.values
+            .filter { $0.requiresConfirmation && !$0.requiresBackupOnlyConfirmation }
+            .sorted { $0.destination.volumeName < $1.destination.volumeName }
+    }
+
+    /// All destinations currently held for any confirmation reason (backup-only, bulk removal, or substantial changes).
+    var heldBackupPlans: [BackupSyncPlan] {
+        pendingBackupPlans.values
+            .filter(\.requiresConfirmation)
+            .sorted { $0.destination.volumeName < $1.destination.volumeName }
+    }
+
+    /// True when at least one pending plan has changes, a safety hold, or a preflight issue worth inspecting in Trial Sync.
+    var hasInspectableBackupPlan: Bool {
+        pendingBackupPlans.values.contains { !$0.isEmpty || $0.requiresConfirmation || $0.preflightIssue != nil }
+    }
+
+    /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
     /// so it doesn't compete with transfers for disk bandwidth.
     private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
         guard let old else { return }
@@ -495,13 +816,35 @@ final class AppModel {
         guard changed else { return }
         lastFrameActivity = Date()
         if isAutoVerifying { autoVerifyStop?.stop() }
+        if isAutoSyncing { activeSyncGate?.cancel() }
+    }
+
+    private func startAutoBackupWorkIfIdle() {
+        guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
+              !cards.contains(where: \.isBusy),
+              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+
+        // 1. Continue backups on opted-in Sync destinations first.
+        let syncDests = activeSyncDestinations
+        let connectedIDs = Set(backupStatuses.filter(\.isConnected).map(\.destination.id))
+        let readySyncDests = syncDests.filter { connectedIDs.contains($0.id) || pendingBackupPlans[$0.id] == nil }
+        if settings.autoSyncBackups, !readySyncDests.isEmpty {
+            let syncDue = lastAutoSync.map { Date().timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
+            if syncDue {
+                Task { await runBackupSync(auto: true, approvals: [:]) }
+                return
+            }
+        }
+
+        // 2. Verify any remaining unhashed frames across connected destinations.
+        startAutoVerifyIfIdle()
     }
 
     private func startAutoVerifyIfIdle() {
-        guard settings.hashVerifyBackups, !isVerifyingBackups, !isScanningProject,
+        guard settings.hashVerifyBackups, !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
               Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
-        let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+        let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
         guard pending > 0 else { return }
         if let last = lastAutoVerify, last.pending == pending,
            Date().timeIntervalSince(last.at) < Self.autoVerifyRetryInterval { return }
@@ -512,8 +855,301 @@ final class AppModel {
             await refreshBackups(verifyHash: true, stop: flag)
             isAutoVerifying = false
             autoVerifyStop = nil
-            let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.hashPendingCount }
+            let left = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
             lastAutoVerify = backupStatuses.contains(where: \.hashInterrupted) ? nil : (Date(), left)
+        }
+    }
+
+    func invalidateBackupPreviews() {
+        pendingBackupPlans = [:]
+    }
+
+    func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
+        guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+        settings.backupDestinations[idx].syncMode = mode
+        pendingBackupPlans[dest.id] = nil
+        backupSyncResults[dest.id] = nil
+        if mode == .sync {
+            Task { await previewBackupSync() }
+        }
+    }
+
+    func hasBackupArchive(for dest: BackupDestination) -> Bool {
+        let url = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func revealBackupArchive(for dest: BackupDestination) {
+        let url = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+        let target = FileManager.default.fileExists(atPath: url.path) ? url : dest.backupURL
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
+    func dismissBulkRemovalHold(for destID: String) {
+        pendingBackupPlans[destID] = nil
+    }
+
+    /// Stops the active backup pass cleanly by cancelling its gate, flushing open staging files
+    /// and recording a clean-pause checkpoint (`clean_flush = 1`) for instant zero-reread resume.
+    func pauseBackupSync() {
+        activeSyncGate?.cancel()
+    }
+
+    /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
+    func previewBackupSync() async {
+        await refreshCaptureOneSessionState()
+        guard let project, !activeSyncDestinations.isEmpty else {
+            pendingBackupPlans = [:]
+            return
+        }
+        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let dests = activeSyncDestinations
+        let policy = backupSyncPolicy
+        let store = self.store
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
+
+        let plans = await Task.detached(priority: .userInitiated) { () -> [BackupSyncPlan] in
+            dests.compactMap { dest in
+                guard let session = sessionsByID[dest.primarySessionID] else { return nil }
+                return BackupPlanner.plan(
+                    primarySession: session,
+                    destination: dest,
+                    store: store,
+                    policy: policy,
+                    openCaptureOneSessionURL: openC1
+                )
+            }
+        }.value
+
+        var map: [String: BackupSyncPlan] = [:]
+        var permDenied = false
+        for p in plans {
+            map[p.destination.id] = p
+            if case .permissionDenied = p.preflightIssue { permDenied = true }
+        }
+        pendingBackupPlans = map
+        backupPermissionDenied = permDenied
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
+    }
+
+    /// Runs sync across active Sync destinations (or a single reviewed destination from Trial Sync).
+    /// `approvals` maps destination IDs to exact reviewed path sets (`BackupSyncApproval`) so any
+    /// unreviewed change that appears after preview automatically re-holds.
+    func syncBackupsNow(
+        approvals: [String: BackupSyncApproval] = [:],
+        onlyDestinationID: String? = nil
+    ) {
+        Task { await runBackupSync(auto: false, approvals: approvals, onlyDestinationID: onlyDestinationID) }
+    }
+
+    /// Runs the single destination reviewed in the Trial Sync window with its exact approval set.
+    func syncReviewedPlan(_ plan: BackupSyncPlan, approval: BackupSyncApproval) {
+        syncBackupsNow(approvals: [plan.destination.id: approval], onlyDestinationID: plan.destination.id)
+    }
+
+    private func runBackupSync(
+        auto: Bool,
+        approvals: [String: BackupSyncApproval],
+        onlyDestinationID: String? = nil
+    ) async {
+        guard !isSyncingBackups, !isVerifyingBackups, !isRecoveringBackupCaptures else { return }
+        if !auto {
+            await refreshCaptureOneSessionState()
+        }
+        guard let project else { return }
+        let dests: [BackupDestination] = {
+            if let onlyDestinationID {
+                return activeSyncDestinations.filter { $0.id == onlyDestinationID }
+            }
+            return activeSyncDestinations
+        }()
+        guard !dests.isEmpty else { return }
+
+        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let policy = backupSyncPolicy
+        let store = self.store
+        let audit = AuditLog(directory: Self.supportDirectory)
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
+        let simultaneous = settings.syncBackupsSimultaneously
+
+        let gate = ExecutionGate()
+        activeSyncGate = gate
+        isSyncingBackups = true
+        isAutoSyncing = auto
+        backupSyncProgressByDestination = [:]
+        backupSyncPaused = false
+
+        // Prevent macOS idle sleep and App Nap while an active backup transfer is running (display may still sleep).
+        backupPowerGuard.begin(reason: "Parity backup sync")
+        defer {
+            backupPowerGuard.end()
+            isSyncingBackups = false
+            isAutoSyncing = false
+            backupSyncProgressByDestination = [:]
+            activeSyncGate = nil
+        }
+
+        let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
+            Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
+        }
+
+        let (plans, results, validatedApprovals) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+            () -> ([BackupSyncPlan], [BackupSyncResult], [String: BackupSyncApproval]) in
+            // Plan all destinations first.
+            let planned: [BackupSyncPlan] = dests.compactMap { dest in
+                guard let session = sessionsByID[dest.primarySessionID] else { return nil }
+                return BackupPlanner.plan(
+                    primarySession: session,
+                    destination: dest,
+                    store: store,
+                    policy: policy,
+                    openCaptureOneSessionURL: openC1
+                )
+            }
+
+            var validated: [String: BackupSyncApproval] = [:]
+            for p in planned {
+                if let approval = approvals[p.destination.id], approval.approves(p) {
+                    validated[p.destination.id] = approval
+                }
+            }
+
+            let runnable = planned.filter { p in
+                if p.preflightIssue != nil { return false }
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval { return false }
+                if p.requiresConfirmation && validated[p.destination.id] == nil { return false }
+                return p.hasWork
+            }
+
+            var out: [BackupSyncResult] = []
+            for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
+                var r = BackupSyncResult(destination: p.destination)
+                r.preflightIssue = p.preflightIssue
+                let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
+                if hadUnmetApproval || (p.requiresConfirmation && validated[p.destination.id] == nil) {
+                    r.confirmationBlocked = true
+                    r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation
+                    r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation
+                }
+                out.append(r)
+            }
+
+            if simultaneous && runnable.count > 1 {
+                let fanoutResults = BackupSyncer.executeFanout(
+                    plans: runnable,
+                    store: store,
+                    audit: audit,
+                    approvalsByDestination: validated,
+                    gate: gate,
+                    throttleProgress: true,
+                    progress: onProgress
+                )
+                out.append(contentsOf: fanoutResults)
+            } else {
+                for p in runnable {
+                    if gate.isCancelled { break }
+                    let r = BackupSyncer.execute(
+                        plan: p,
+                        store: store,
+                        audit: audit,
+                        approval: validated[p.destination.id],
+                        gate: gate,
+                        throttleProgress: true,
+                        progress: onProgress
+                    )
+                    let finishedID = p.destination.id
+                    Task { @MainActor in self.backupSyncProgressByDestination.removeValue(forKey: finishedID) }
+                    out.append(r)
+                }
+            }
+            return (planned, out, validated)
+        }.value
+
+        var newPlans: [String: BackupSyncPlan] = onlyDestinationID != nil ? pendingBackupPlans : [:]
+        var permDenied = false
+        for p in plans {
+            if case .permissionDenied = p.preflightIssue { permDenied = true }
+            // Retain plans held for confirmation, whose supplied approval went stale, or blocked by a preflight issue.
+            let hadUnmetApproval = approvals[p.destination.id] != nil && validatedApprovals[p.destination.id] == nil
+            if hadUnmetApproval || (p.requiresConfirmation && validatedApprovals[p.destination.id] == nil) {
+                newPlans[p.destination.id] = p
+            } else if p.preflightIssue != nil {
+                newPlans[p.destination.id] = p
+            } else {
+                newPlans[p.destination.id] = nil
+            }
+        }
+        pendingBackupPlans = newPlans
+        backupPermissionDenied = permDenied
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
+
+        for r in results {
+            backupSyncResults[r.destination.id] = r
+        }
+
+        let interrupted = results.contains(where: \.interrupted)
+        if !interrupted {
+            lastAutoSync = Date()
+        }
+
+        let copied = results.reduce(0) { $0 + $1.copiedCount }
+        let moved = results.reduce(0) { $0 + $1.movedCount }
+        let archived = results.reduce(0) { $0 + $1.archivedCount }
+        let deleted = results.reduce(0) { $0 + $1.deletedCount }
+        let repaired = results.reduce(0) { $0 + $1.repairedCount }
+        let datesCorrected = results.reduce(0) { $0 + $1.datesCorrectedCount }
+        let errors = results.flatMap(\.errors)
+        let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
+        let disconnected = results.contains(where: \.disconnected)
+        let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
+        let confirmationHeld = results.contains(where: \.confirmationBlocked)
+        let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
+
+        backupSyncPaused = interrupted
+        if interrupted {
+            backupSyncNotice = auto ? "Backup paused while shooting" : "Backup paused — large files will resume next run"
+            backupSyncNoticeIsWarning = false
+            backupSyncNoticeAt = Date()
+        } else if disconnected {
+            backupSyncNotice = "Backup stopped because a drive was disconnected"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if backupOnlyHeld {
+            backupSyncNotice = "Backup paused — captures exist only on backup storage"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if confirmationHeld {
+            backupSyncNotice = "Backup paused for review — open Trial Sync to inspect changes"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if !errors.isEmpty {
+            backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if hadChanges || changedDuringCopy > 0 {
+            var parts: [String] = []
+            if copied > repaired { parts.append("\((copied - repaired).formatted()) copied") }
+            if repaired > 0 { parts.append("\(repaired.formatted()) damaged \(repaired == 1 ? "copy" : "copies") replaced") }
+            if datesCorrected > 0 { parts.append("\(datesCorrected.formatted()) \(datesCorrected == 1 ? "date" : "dates") corrected") }
+            if moved > 0 { parts.append("\(moved.formatted()) moved") }
+            if archived > 0 { parts.append("\(archived.formatted()) archived") }
+            if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
+            // Files that changed on the primary mid-copy were skipped, not backed up: say so.
+            if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
+            backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
+            backupSyncNoticeIsWarning = false
+            backupSyncNoticeAt = Date()
+        } else if !auto {
+            let issueMsg = results.compactMap(\.preflightIssue?.message).first
+            backupSyncNotice = issueMsg ?? "Backups are up to date"
+            backupSyncNoticeIsWarning = issueMsg != nil
+            backupSyncNoticeAt = Date()
+        }
+
+        await refreshBackups(verifyHash: false)
+        if auto && !interrupted && !disconnected {
+            startAutoVerifyIfIdle()
         }
     }
 
@@ -526,7 +1162,7 @@ final class AppModel {
         if verifyHash {
             guard !isVerifyingBackups else { return }
             isVerifyingBackups = true
-            backupVerifyProgress = (0, 0)
+            backupVerifyProgress = nil
         }
         defer {
             if verifyHash {
@@ -539,22 +1175,42 @@ final class AppModel {
         lastBackupRefresh = Date()
         lastBackupSessionIDs = Set(sessions.map(\.id))
         let configured = activeBackupDestinations
+        let allConfigured = settings.backupDestinations
         let configuredIDs = Set(configured.map(\.id))
         let dismissed = settings.dismissedBackupSuggestions
+        let suggestPatterns = settings.suggestPatternBackups
         let store = self.store
         let shouldStop: (@Sendable () -> Bool)? = stop.map { flag in { @Sendable in flag.isStopped } }
 
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
-            let discovered = BackupDiscovery.discover(for: sessions).filter { s in
+            var discoveredMap: [String: BackupSuggestion] = [:]
+            for s in BackupDiscovery.discover(for: sessions) {
                 let dest = BackupDestination(primarySessionID: s.primarySession.id, backupURL: s.backupSession.url, volumeName: s.volumeName)
-                return !configuredIDs.contains(dest.id) && !dismissed.contains(s.id)
+                if !configuredIDs.contains(dest.id) && !dismissed.contains(s.id) {
+                    discoveredMap[s.id] = s
+                }
             }
+            if suggestPatterns {
+                for s in BackupDiscovery.suggestFromPattern(for: sessions, existing: allConfigured) {
+                    if discoveredMap[s.id] == nil && !configuredIDs.contains(s.id) && !dismissed.contains(s.id) {
+                        discoveredMap[s.id] = s
+                    }
+                }
+            }
+            let discovered = discoveredMap.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
             var out: [BackupStatus] = []
             for dest in configured {
+                if verifyHash {
+                    let destID = dest.id
+                    let destName = dest.volumeName
+                    Task { @MainActor in self.backupVerifyProgress = (destID, destName, 0, 0) }
+                }
                 let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
                                                   shouldStop: shouldStop) { done, total in
                     if verifyHash {
-                        Task { @MainActor in self.backupVerifyProgress = (done, total) }
+                        let destID = dest.id
+                        let destName = dest.volumeName
+                        Task { @MainActor in self.backupVerifyProgress = (destID, destName, done, total) }
                     }
                 }
                 out.append(status)
@@ -564,6 +1220,7 @@ final class AppModel {
 
         backupSuggestions = suggestions
         backupStatuses = statuses
+        notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
             backupVerifyResult = Self.verifyResult(connected)
@@ -576,43 +1233,71 @@ final class AppModel {
 
     /// Notifies once per newly found checksum mismatch count, so a background pass can't fail silently.
     private func notifyBackupProblems(_ statuses: [BackupStatus]) {
-        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
         defer { notifiedBackupMismatches = mismatches }
         guard settings.notify, mismatches > notifiedBackupMismatches else { return }
-        let drives = statuses.filter { $0.hashMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
+        let drives = statuses.filter { $0.checksumMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
         Notifier.post("Backup Checksum Mismatch",
-                      "\(mismatches.formatted()) \(mismatches == 1 ? "frame differs" : "frames differ") from the session on \(drives).")
+                      "\(mismatches.formatted()) backed-up \(mismatches == 1 ? "file differs" : "files differ") from the session on \(drives). Syncing replaces them.")
     }
 
     /// One-line outcome of a checksum run, shown until the next one.
     static func verifyResult(_ statuses: [BackupStatus]) -> String? {
         guard !statuses.isEmpty else { return nil }
         if statuses.contains(where: \.hashInterrupted) {
-            let pending = statuses.reduce(0) { $0 + $1.hashPendingCount }
-            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "frame" : "frames") left to check"
+            let pending = statuses.reduce(0) { $0 + $1.checksumPendingCount }
+            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "file" : "files") left to check"
         }
-        let mismatches = statuses.reduce(0) { $0 + $1.hashMismatchCount }
+        let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
         let unreadable = statuses.reduce(0) { $0 + $1.hashReadErrorCount }
         if unreadable > 0 { return "\(unreadable.formatted()) \(unreadable == 1 ? "file" : "files") couldn't be read; will retry" }
         let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
-        let checked = statuses.reduce(0) { $0 + $1.hashCheckedCount }
+        let checked = statuses.reduce(0) { $0 + $1.checksumCheckedCount }
         if mismatches > 0 { return "\(mismatches.formatted()) \(mismatches == 1 ? "checksum does" : "checksums do") not match" }
         if problems > 0 { return "Checksums match, but \(problems.formatted()) \(problems == 1 ? "frame is" : "frames are") missing or damaged on backup" }
         return "All \(checked.formatted()) checksums match"
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {
+        if suggestion.isNewFolderSuggestion {
+            try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+        }
         let dest = BackupDestination(
             primarySessionID: suggestion.primarySession.id,
             backupURL: suggestion.backupSession.url,
-            volumeName: suggestion.volumeName
+            volumeName: suggestion.volumeName,
+            volumeUUID: suggestion.volumeUUID,
+            syncMode: suggestion.isNewFolderSuggestion ? .sync : .verifyOnly
         )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         backupSuggestions.removeAll { $0.id == suggestion.id }
-        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
-        Task { await refreshBackups(verifyHash: false) }
+        Task {
+            await refreshBackups(verifyHash: false)
+            if suggestion.isNewFolderSuggestion {
+                await runBackupSync(auto: false, approvals: [:])
+            }
+        }
+    }
+
+    /// Active backup sync progresses ordered to match `backupStatuses`.
+    var activeBackupSyncProgresses: [BackupSyncProgress] {
+        guard !backupSyncProgressByDestination.isEmpty else { return [] }
+        let order = Dictionary(uniqueKeysWithValues: backupStatuses.enumerated().map { ($1.destination.id, $0) })
+        return backupSyncProgressByDestination.values.sorted { a, b in
+            let ia = order[a.destinationID] ?? Int.max
+            let ib = order[b.destinationID] ?? Int.max
+            if ia != ib { return ia < ib }
+            return a.volumeName.localizedStandardCompare(b.volumeName) == .orderedAscending
+        }
+    }
+
+    /// True while `destinationID` is actively syncing or having its checksums verified.
+    func isDestinationWorking(_ destinationID: String) -> Bool {
+        if isSyncingBackups, backupSyncProgressByDestination[destinationID] != nil { return true }
+        if isVerifyingBackups, backupVerifyProgress?.destinationID == destinationID { return true }
+        return false
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {
@@ -631,18 +1316,27 @@ final class AppModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let target = SessionLocator.session(containing: url)?.url ?? url
         guard target.standardizedFileURL != session.url.standardizedFileURL else { return }
-        let volName = (try? target.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? target.lastPathComponent
-        let dest = BackupDestination(primarySessionID: session.id, backupURL: target, volumeName: volName)
+        let rv = try? target.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+        let volName = rv?.volumeName ?? target.lastPathComponent
+        let dest = BackupDestination(
+            primarySessionID: session.id,
+            backupURL: target,
+            volumeName: volName,
+            volumeUUID: rv?.volumeUUIDString,
+            syncMode: .verifyOnly
+        )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
-        // Checksums follow when shooting is idle (see startAutoVerifyIfIdle).
+        // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         Task { await refreshBackups(verifyHash: false) }
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
         settings.backupDestinations.removeAll { $0.id == dest.id }
         backupStatuses.removeAll { $0.id == dest.id }
+        pendingBackupPlans[dest.id] = nil
+        backupSyncResults[dest.id] = nil
         store?.removeBackupHashes(destinationID: dest.id)
         Task { await refreshBackups(verifyHash: false) }
     }
@@ -696,7 +1390,11 @@ final class AppModel {
         if let ref = CardDiscovery.card(at: url) {
             addCard(ref)
         } else {
-            Task { await refreshBackups(verifyHash: false) }
+            Task {
+                await refreshBackups(verifyHash: false)
+                lastAutoSync = nil
+                startAutoBackupWorkIfIdle()
+            }
         }
     }
 
@@ -834,6 +1532,9 @@ final class AppModel {
     }
 
     var waivedFrameCount: Int { days.reduce(0) { $0 + $1.waived } }
+    var hasWaivedFrames: Bool {
+        waivedFrameCount > 0 || resolutions.values.contains { $0.contains(.waived) }
+    }
 
     func restoreSkippedVerification() {
         guard let store else { return }

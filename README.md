@@ -6,9 +6,9 @@
 [![License: GPL-3.0](https://img.shields.io/github/license/bencolson/Parity)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue?logo=apple)](https://github.com/bencolson/Parity/releases/latest)
 
-An open-source macOS menu bar app for Canon wireless tethering into Capture One. Parity checks that every frame on your camera cards reached the session intact, and repairs or recovers any frame that did not.
+An open-source macOS menu bar app for Canon wireless tethering into Capture One. Parity checks that every frame on your camera cards reached the session intact, repairs or recovers any frame that did not, and keeps external backup drives verified and in sync.
 
-Wireless tethering into Capture One can fail silently. A transfer can land as a `crxp` proxy stub—same filename, same file size, valid preview, but zero-filled RAW data past the first 128 KB—or never arrive at all. Parity catches both.
+Wireless tethering into Capture One can fail silently. A transfer can land as a `crxp` proxy stub—same filename, same file size, valid preview, but zero-filled RAW data past the first 128 KB—or never arrive at all. Parity catches both, and guards the session through backup and wrap.
 
 ## Download
 
@@ -16,13 +16,14 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 
 ## What It Does
 
+### Wireless Tether & Card Verification
+
 - **Detects incomplete and dropped transfers.** Watches active Capture One sessions (or added project folders) for unreplaced `crxp` proxies and Canon frame-number gaps, and notifies you which camera card is needed.
-- **Shows card coverage.** Tracks verified, unchecked, and incomplete frames on a per-day, per-camera timeline and lists the time ranges still needing cards.
+- **Shows card coverage.** Tracks verified, skipped, unchecked, and incomplete frames on a per-day, per-camera timeline and lists the time ranges still needing cards.
 - **Matches cards automatically.** Scans any mounted SD or CFexpress card with a `DCIM/` folder and matches frames by capture identity (timestamp, body serial, and exact size)—unaffected by Capture One renaming or misconfigured camera clocks.
-- **Repairs proxies in place.** Replaces incomplete files under their existing Capture One filenames so `.cos` edits, ratings, and crops stay intact, then clears stale preview caches.
+- **Repairs proxies in place.** Replaces incomplete files under their existing Capture One filenames so `.cos` edits, ratings, and crops stay intact, then clears stale preview caches after Capture One quits.
 - **Recovers missing frames.** Lets you review thumbnails of frames that never transferred, skip test shots, and copy the rest into `Capture/Recovered` or the neighboring Capture folder.
 - **Safe to Format check.** Confirms a card has no unresolved proxies, missing frames, anomalies, or unreviewed non-CR3 media (such as `.MP4`, `.CRM`, or `.JPG` files anywhere on the card) before formatting. Memory cards are treated as read-only unless card clearing is enabled in Settings.
-- **External backups & wrap notes.** Automatically detects matching Capture One sessions on connected external drives, runs CR3 integrity (and optional `xxHash64`) checks against them, and copies concise wrap notes for handoff.
 
 | Card File | Session State | Result |
 |---|---|---|
@@ -33,10 +34,20 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 | Intact CR3 | Same moment, different bytes | Anomaly (manual review) |
 | Any | Outside project shoot days | Other Shoots (ignored) |
 
+### Session Backup & Integrity
+
+- **Verify Only or Sync per destination.** Automatically discovers matching Capture One sessions on connected external drives (and suggests matching folders for new sessions on known drives), with per-destination **Verify Only** (default) or one-way **Sync** mode in **Settings › Backups**.
+- **Full-session one-way sync.** Copies CR3s, video clips, `CaptureOne/Settings*` adjustments, `Output/` exports, and live-safe `.cosessiondb` SQLite snapshots while skipping Capture One preview caches, `_Parity`, and NAS snapshot/recycle directories. Starts automatically when shooting pauses, pauses immediately when shooting resumes, resumes interrupted large files mid-transfer without re-reading copied bytes, and can fan out a single source read across multiple backup drives simultaneously.
+- **Zero-copy moves & `_Parity` archiving.** Matches renamed or moved CR3s by camera metadata and other files by inode/hash so moves happen in place on the backup drive without re-copying. Removed or overwritten files move into `<BackupSession>/_Parity/<timestamp>/` instead of being permanently deleted (configurable in **Settings › Backups**).
+- **Trial Sync & substantial-change holds.** Automatically holds syncs that propose bulk removals or large overwrites/archives and opens a resizable **Trial Sync** window listing every planned copy, overwrite, move, archive, and skip so you can inspect and confirm before anything changes on disk.
+- **Wrong-session & backup-only guards.** Warns immediately if a backup session is opened in Capture One instead of the master session on internal storage (without following the backup as the primary session), and alerts if any frames exist only on backup storage without a copy in the master session—protecting them from being archived by sync.
+- **Background verification & self-healing.** Verifies CR3s, video clips, sidecars, and exports byte-for-byte with `xxHash64` while shooting is idle, pausing cleanly mid-file if shooting resumes. Tracks file change times (`ctime`) to catch silent corruption or files altered by other tools even when modified dates stay the same, repairs damaged backup copies automatically on the next sync, and fixes timestamp-only drift in place without recopying.
+- **Wrap notes.** Copies a concise handoff summary of card coverage, anomalies, and backup status to the clipboard.
+
 ## Verification & Privacy
 
-- **Structural validation & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Every repaired or recovered file is streamed to a temporary file, flushed with `F_FULLFSYNC`, verified with `xxHash64`, and atomically renamed into place.
-- **Diagnostics.** Optional crash reports and diagnostics can be disabled in Settings › Verification. File and folder names are stripped before anything leaves your Mac.
+- **Structural validation, preflight checks & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Before syncing, Parity probes destination volumes for free space, FAT32 4 GB limits, case-sensitivity collisions, and open Capture One backup sessions. Every repaired, recovered, or synced file is streamed to a temporary file, flushed to disk, verified with native `xxHash64`, and atomically committed into place, with `ctime`-tracked records to detect later tampering.
+- **Diagnostics.** Optional crash reports and diagnostics can be disabled in **Settings › Verification**. File and folder names are stripped before anything leaves your Mac.
 
 ## Contributing
 
