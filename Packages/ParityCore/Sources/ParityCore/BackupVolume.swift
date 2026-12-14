@@ -1,5 +1,4 @@
 import Darwin
-import DiskArbitration
 import Foundation
 import IOKit
 import IOKit.storage
@@ -17,7 +16,7 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     public var supportsLargeFiles: Bool
     public var supportsPersistentInodes: Bool
     public var timestampTolerance: TimeInterval
-    /// Whole-disk BSD identifier (e.g. `"disk4"`) resolved via DiskArbitration, or `nil` for network/virtual mounts.
+    /// Whole-disk BSD identifier (e.g. `"disk4"`) resolved from `statfs`, or `nil` for network/virtual mounts.
     public var wholeDiskID: String?
     /// True when IOKit reports a rotational spinning HDD (`kIOPropertyMediumTypeRotational`).
     public var isRotational: Bool
@@ -73,11 +72,16 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     public static func probe(at url: URL) -> BackupVolumeProfile {
         var sfs = statfs()
         var fsType = "apfs"
+        var mntFromName = ""
         var isLocal = true
         var blockSize: UInt64 = 4096
 
         if statfs(url.path, &sfs) == 0 {
             fsType = withUnsafeBytes(of: sfs.f_fstypename) { raw -> String in
+                let ptr = raw.bindMemory(to: CChar.self).baseAddress!
+                return String(cString: ptr)
+            }
+            mntFromName = withUnsafeBytes(of: sfs.f_mntfromname) { raw -> String in
                 let ptr = raw.bindMemory(to: CChar.self).baseAddress!
                 return String(cString: ptr)
             }
@@ -129,7 +133,7 @@ public struct BackupVolumeProfile: Sendable, Hashable {
 
         var st = stat()
         let devID: Int32 = (stat(url.path, &st) == 0) ? st.st_dev : 0
-        let (wholeDisk, rotational) = isLocal ? probeDiskTopology(for: url) : (nil, false)
+        let (wholeDisk, rotational) = isLocal ? probeDiskTopology(mntFromName: mntFromName) : (nil, false)
 
         return BackupVolumeProfile(
             filesystemType: fsType,
@@ -146,31 +150,33 @@ public struct BackupVolumeProfile: Sendable, Hashable {
         )
     }
 
-    /// Resolves whole-disk BSD name and rotational/SSD medium type via DiskArbitration + IOKit.
-    private static func probeDiskTopology(for url: URL) -> (wholeDisk: String?, isRotational: Bool) {
-        guard let session = DASessionCreate(kCFAllocatorDefault),
-              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else {
-            return (nil, false)
-        }
-        let whole = DADiskCopyWholeDisk(disk) ?? disk
-        let bsdName = DADiskGetBSDName(whole).map { String(cString: $0) }
+    /// Resolves whole-disk BSD name from `statfs.f_mntfromname` and queries rotational/SSD medium type
+    /// directly via kernel IOKit (`IOBSDNameMatching`), avoiding DiskArbitration daemon IPC.
+    private static func probeDiskTopology(mntFromName: String) -> (wholeDisk: String?, isRotational: Bool) {
+        let stripped = mntFromName.hasPrefix("/dev/") ? String(mntFromName.dropFirst(5)) : mntFromName
+        guard stripped.hasPrefix("disk") else { return (nil, false) }
+        let digits = stripped.dropFirst(4).prefix(while: { $0.isNumber })
+        guard !digits.isEmpty else { return (nil, false) }
+        let wholeDisk = "disk" + digits
 
         var isRotational = false
-        let ioService = DADiskCopyIOMedia(whole)
-        if ioService != 0 {
-            defer { IOObjectRelease(ioService) }
-            if let prop = IORegistryEntrySearchCFProperty(
-                ioService,
-                kIOServicePlane,
-                kIOPropertyDeviceCharacteristicsKey as CFString,
-                kCFAllocatorDefault,
-                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
-            ) as? [String: Any],
-               let medium = prop[kIOPropertyMediumTypeKey] as? String {
-                isRotational = (medium == kIOPropertyMediumTypeRotationalKey)
+        if let matching = IOBSDNameMatching(kIOMainPortDefault, 0, wholeDisk) {
+            let ioService = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+            if ioService != 0 {
+                defer { IOObjectRelease(ioService) }
+                if let prop = IORegistryEntrySearchCFProperty(
+                    ioService,
+                    kIOServicePlane,
+                    kIOPropertyDeviceCharacteristicsKey as CFString,
+                    kCFAllocatorDefault,
+                    IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+                ) as? [String: Any],
+                   let medium = prop[kIOPropertyMediumTypeKey] as? String {
+                    isRotational = (medium == kIOPropertyMediumTypeRotationalKey)
+                }
             }
         }
-        return (bsdName, isRotational)
+        return (wholeDisk, isRotational)
     }
 
     /// Derives adaptive I/O buffer sizes, caching flags, small-file concurrency, and pipelining

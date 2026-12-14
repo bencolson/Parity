@@ -15,7 +15,6 @@ let package = Package(
             dependencies: ["CParityHash"],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
-                .linkedFramework("DiskArbitration"),
                 .linkedFramework("IOKit"),
             ]
         ),

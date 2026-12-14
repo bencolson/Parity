@@ -1365,7 +1365,7 @@ public enum BackupSyncer {
 
                 final class StagedSmallBox: @unchecked Sendable {
                     let lock = NSLock()
-                    var staged: [(item: BackupSyncPlan.CopyItem, tmpURL: URL, fd: Int32, hash: UInt64, wasCloned: Bool)] = []
+                    var staged: [(item: BackupSyncPlan.CopyItem, tmpURL: URL, hash: UInt64, wasCloned: Bool)] = []
                     var disconnected = false
                     var interrupted = false
                     var errors: [String] = []
@@ -1403,7 +1403,7 @@ public enum BackupSyncer {
                             ) {
                                 addProgressBytes(item.sourceSize, "Copying small files", item.relativePath)
                                 box.lock.lock()
-                                box.staged.append((item, staged.tmpURL, staged.fd, staged.hash, staged.wasCloned))
+                                box.staged.append((item, staged.tmpURL, staged.hash, staged.wasCloned))
                                 box.lock.unlock()
                             }
                         } catch {
@@ -1417,14 +1417,16 @@ public enum BackupSyncer {
                 }
                 grp.wait()
 
-                // Batched durability flush + verify + metadata + atomic rename for this batch.
-                for entry in box.staged {
-                    if entry.fd >= 0 {
-                        if !box.disconnected {
-                            try? PosixIOHints.flushDescriptor(entry.fd, strict: false)
-                        }
-                        close(entry.fd)
+                // Single batched durability barrier for this 64-file batch, then verify + metadata + atomic rename.
+                if !box.disconnected && !box.interrupted,
+                   let lastNonCloned = box.staged.last(where: { !$0.wasCloned }) {
+                    let flushFD = open(lastNonCloned.tmpURL.path, O_RDONLY | O_NOFOLLOW)
+                    if flushFD >= 0 {
+                        try? PosixIOHints.flushDescriptor(flushFD, strict: false)
+                        close(flushFD)
                     }
+                }
+                for entry in box.staged {
                     if box.disconnected || box.interrupted {
                         unlink(entry.tmpURL.path)
                         continue
@@ -1902,9 +1904,9 @@ public enum BackupSyncer {
                             var written = 0
                             while written < slab.validLength {
                                 let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
-                                if w < 0 {
-                                    if errno == EINTR { continue }
-                                    let err = ParityError.io("Write \(lane.item.relativePath)", errno)
+                                if w <= 0 {
+                                    if w < 0 && errno == EINTR { continue }
+                                    let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
                                     lane.failedError = err
                                     if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
                                         lane.disconnected = true
@@ -2098,7 +2100,6 @@ public enum BackupSyncer {
 
     private struct StagedSmallFile {
         var tmpURL: URL
-        var fd: Int32
         var hash: UInt64
         var wasCloned: Bool
     }
@@ -2116,7 +2117,7 @@ public enum BackupSyncer {
         // Optional Path A: same-volume APFS CoW clone for small files.
         if allowClone && PosixIOHints.tryClone(from: item.sourceURL.path, to: tmpURL.path) {
             let hash = try XXHash64.hashFile(item.sourceURL, noCache: false)
-            return StagedSmallFile(tmpURL: tmpURL, fd: -1, hash: hash, wasCloned: true)
+            return StagedSmallFile(tmpURL: tmpURL, hash: hash, wasCloned: true)
         }
 
         let maxAttempts = 1 + policy.maxTransientRetries
@@ -2178,9 +2179,9 @@ public enum BackupSyncer {
                             var written = 0
                             while written < size {
                                 let w = pwrite(outFD, base + written, size - written, off_t(written))
-                                if w < 0 {
-                                    if errno == EINTR { continue }
-                                    throw ParityError.io("Write \(item.sourceURL.lastPathComponent)", errno)
+                                if w <= 0 {
+                                    if w < 0 && errno == EINTR { continue }
+                                    throw ParityError.io("Write \(item.sourceURL.lastPathComponent)", w < 0 ? errno : EIO)
                                 }
                                 written += w
                             }
@@ -2191,7 +2192,8 @@ public enum BackupSyncer {
                     unlink(tmpURL.path)
                     throw error
                 }
-                return StagedSmallFile(tmpURL: tmpURL, fd: outFD, hash: hash, wasCloned: false)
+                close(outFD)
+                return StagedSmallFile(tmpURL: tmpURL, hash: hash, wasCloned: false)
             } catch {
                 unlink(tmpURL.path)
                 if BackupIOErrors.isTransient(error) && attempt < maxAttempts {
