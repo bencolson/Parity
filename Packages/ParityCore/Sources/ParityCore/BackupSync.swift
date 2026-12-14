@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 // MARK: - Exclusions & Policy
@@ -1004,10 +1005,15 @@ public enum BackupPlanner {
 
                 let idx = indices[pos]
                 let o = snapshot[idx]
-                if let ins = try? CR3Inspector.inspect(url: o.url) {
+                do {
+                    let ins = try CR3Inspector.inspect(url: o.url)
                     box.lock.lock()
                     box.inspections.append((idx, ins))
                     box.lock.unlock()
+                } catch {
+                    // Unreadable/damaged destination orphans are ineligible for rename matching and will be archived/replaced.
+                    Logger(subsystem: "com.bencolson.Parity", category: "BackupPlanner")
+                        .debug("Skipping destination CR3 rename inspection for \(o.relativePath, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
             }
         }
@@ -1771,7 +1777,7 @@ public enum BackupSyncer {
 
             // Drain all pipelined verification & commit jobs before moving to Phase 3.
             if submittedToVerifier && tuning.pipelineVerification {
-                emit("Verifying files", nil)
+                emit(ThroughputEstimator.verifyingPhase, nil)
             }
             let verified = verifier.waitAll()
             for committed in verified.completed {

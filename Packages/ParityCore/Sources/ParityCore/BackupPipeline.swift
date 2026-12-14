@@ -146,6 +146,8 @@ public final class AlignedSlabPool: @unchecked Sendable {
 /// Aggregates raw byte/file progress counters from concurrent I/O workers and emits smooth
 /// 10 Hz EWMA throughput (`bytesPerSecond`) + ETA snapshots without overwhelming the main actor.
 public final class ThroughputEstimator: @unchecked Sendable {
+    public static let verifyingPhase = "Verifying files"
+
     private let destinationID: String
     private let volumeName: String
     private let filesTotal: Int
@@ -240,7 +242,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
         let rate = ewmaBytesPerSecond
         lock.unlock()
 
-        let isVerifyingTail = (curPhase == "Verifying files") || (bytesTotal > 0 && curBytes >= bytesTotal)
+        let isVerifyingTail = (curPhase == Self.verifyingPhase) || (bytesTotal > 0 && curBytes >= bytesTotal)
         let reportedRate: Double? = isVerifyingTail ? nil : rate
         let eta: Double?
         if let r = reportedRate, r > 1024, bytesTotal > curBytes {

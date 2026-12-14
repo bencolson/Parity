@@ -517,6 +517,7 @@ enum AttributePreserver {
     static func fsyncDirectory(_ dirURL: URL) {
         let fd = open(dirURL.path, O_RDONLY)
         guard fd >= 0 else { return }
+        // F_FULLFSYNC returns 0 on success; fall back to fsync(2) on filesystems where F_FULLFSYNC is unsupported.
         if fcntl(fd, F_FULLFSYNC) != 0 {
             _ = fsync(fd)
         }
