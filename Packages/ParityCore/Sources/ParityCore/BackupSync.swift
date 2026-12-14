@@ -1365,21 +1365,20 @@ public enum BackupSyncer {
 
                 final class StagedSmallBox: @unchecked Sendable {
                     let lock = NSLock()
+                    var nextIndex = 0
                     var staged: [(item: BackupSyncPlan.CopyItem, tmpURL: URL, hash: UInt64, wasCloned: Bool)] = []
                     var disconnected = false
                     var interrupted = false
                     var errors: [String] = []
                 }
                 let box = StagedSmallBox()
-                let sem = DispatchSemaphore(value: workerCount)
-                let grp = DispatchGroup()
-                let q = DispatchQueue(label: "com.bencolson.parity.smallfiles", qos: .utility, attributes: .concurrent)
+                let batchSnapshot = batch
+                let effectiveWorkers = min(workerCount, batchSnapshot.count)
 
-                for item in batch {
-                    sem.wait()
-                    grp.enter()
-                    q.async {
-                        defer { sem.signal(); grp.leave() }
+                // Use concurrentPerform so the calling thread participates directly, preventing
+                // libdispatch cooperative-pool starvation when called from Swift Concurrency tasks.
+                DispatchQueue.concurrentPerform(iterations: effectiveWorkers) { _ in
+                    while true {
                         if let gate, !gate.waitIfPaused() {
                             box.lock.lock(); box.interrupted = true; box.lock.unlock()
                             return
@@ -1389,9 +1388,13 @@ public enum BackupSyncer {
                             return
                         }
                         box.lock.lock()
-                        let abort = box.disconnected || box.interrupted
+                        if box.disconnected || box.interrupted || box.nextIndex >= batchSnapshot.count {
+                            box.lock.unlock()
+                            return
+                        }
+                        let item = batchSnapshot[box.nextIndex]
+                        box.nextIndex += 1
                         box.lock.unlock()
-                        if abort { return }
 
                         do {
                             if let staged = try copySmallFileToStaging(
@@ -1415,7 +1418,6 @@ public enum BackupSyncer {
                         }
                     }
                 }
-                grp.wait()
 
                 // Verify, apply metadata, and atomically commit each staged file in this batch.
                 for entry in box.staged {
@@ -1853,11 +1855,13 @@ public enum BackupSyncer {
                 }
 
                 // Single-source-read fan-out loop: read each slab ONCE, write concurrently to all healthy lanes + hash inline.
-                var hasher = XXHash64()
+                final class HasherBox: @unchecked Sendable {
+                    var hasher = XXHash64()
+                }
+                let hasherBox = HasherBox()
                 var offset: UInt64 = 0
                 var interrupted = false
                 var readFailed = false
-                let fanoutQueue = DispatchQueue(label: "com.bencolson.parity.fanout", qos: .utility, attributes: .concurrent)
 
                 while offset < srcSize {
                     if let gate, !gate.waitIfPaused() { interrupted = true; break }
@@ -1889,32 +1893,30 @@ public enum BackupSyncer {
                     slab.validLength = got
                     slab.fileOffset = offset
 
-                    let writeGroup = DispatchGroup()
-                    for lane in healthy {
-                        slab.retain()
-                        writeGroup.enter()
-                        fanoutQueue.async {
-                            defer { slab.release(); writeGroup.leave() }
-                            var written = 0
-                            while written < slab.validLength {
-                                let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
-                                if w <= 0 {
-                                    if w < 0 && errno == EINTR { continue }
-                                    let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
-                                    lane.failedError = err
-                                    if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
-                                        lane.disconnected = true
-                                    }
-                                    break
+                    // Run inline XXH64 (idx == 0) concurrently with all target lane writes (idx 1...N).
+                    // concurrentPerform includes the calling thread, preventing cooperative-pool starvation.
+                    let slabBytesCount = got
+                    DispatchQueue.concurrentPerform(iterations: healthy.count + 1) { idx in
+                        if idx == 0 {
+                            hasherBox.hasher.update(UnsafeRawBufferPointer(start: slab.pointer, count: slabBytesCount))
+                            return
+                        }
+                        let lane = healthy[idx - 1]
+                        var written = 0
+                        while written < slab.validLength {
+                            let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
+                            if w <= 0 {
+                                if w < 0 && errno == EINTR { continue }
+                                let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
+                                lane.failedError = err
+                                if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                    lane.disconnected = true
                                 }
-                                written += w
+                                break
                             }
+                            written += w
                         }
                     }
-
-                    // Hash inline concurrently while target lanes write!
-                    hasher.update(UnsafeRawBufferPointer(start: slab.pointer, count: got))
-                    writeGroup.wait()
                     slab.release()
 
                     offset &+= UInt64(got)
@@ -1931,8 +1933,8 @@ public enum BackupSyncer {
                     || postStat.st_ctimespec.tv_nsec != preStat.st_ctimespec.tv_nsec
                     || offset != srcSize
 
-                let expectedHash = hasher.digest()
-                let commitGroup = DispatchGroup()
+                let expectedHash = hasherBox.hasher.digest()
+                var commitLanes: [LaneState] = []
 
                 for lane in lanes {
                     if lane.fd >= 0 {
@@ -1964,10 +1966,13 @@ public enum BackupSyncer {
                         fanoutBox.lock.unlock()
                         continue
                     }
+                    commitLanes.append(lane)
+                }
 
-                    commitGroup.enter()
-                    fanoutQueue.async {
-                        defer { commitGroup.leave() }
+                let lanesToCommit = commitLanes
+                if !lanesToCommit.isEmpty {
+                    DispatchQueue.concurrentPerform(iterations: lanesToCommit.count) { laneIdx in
+                        let lane = lanesToCommit[laneIdx]
                         let runArchiveRoot = lane.plan.backupRoot
                             .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
                             .appendingPathComponent(runStamp, isDirectory: true)
@@ -2032,7 +2037,6 @@ public enum BackupSyncer {
                         }
                     }
                 }
-                commitGroup.wait()
             }
         }
 

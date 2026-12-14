@@ -347,10 +347,11 @@ final class PipelinedVerifier: @unchecked Sendable {
     private let tuning: IoTuningProfile
     private let destinationID: String
     private let store: IndexStore?
-    private let queue = DispatchQueue(label: "com.bencolson.parity.verify", qos: .utility)
-    private let semaphore: DispatchSemaphore
-    private let group = DispatchGroup()
-    private let lock = NSLock()
+    private let condition = NSCondition()
+    private var pendingJobs: [PendingCommit] = []
+    private var workerStarted = false
+    private var finishing = false
+    private var workerDone = false
     private var completed: [CompletedCommit] = []
     private var errors: [(BackupSyncPlan.CopyItem, Error)] = []
 
@@ -366,43 +367,75 @@ final class PipelinedVerifier: @unchecked Sendable {
         self.tuning = tuning
         self.destinationID = destinationID
         self.store = store
-        self.semaphore = DispatchSemaphore(value: max(maxInFlight, 1))
     }
 
-    /// Submits a flushed staging file for verification and atomic commit. Blocks if `maxInFlight`
-    /// verification jobs are already running (bounded backpressure).
+    /// Submits a flushed staging file for verification and atomic commit. Blocks with bounded backpressure
+    /// if `maxInFlight` verification jobs are already queued. Runs on a dedicated OS `Thread` when async so
+    /// verification can never starve or deadlock Swift Concurrency's cooperative thread pool.
     func submit(_ job: PendingCommit, synchronous: Bool) {
         if synchronous {
             let outcome = Self.verifyAndCommit(job, profile: profile, tuning: tuning, destinationID: destinationID, store: store)
             record(job.item, outcome)
             return
         }
-        semaphore.wait()
-        group.enter()
-        queue.async { [self] in
-            defer {
-                semaphore.signal()
-                group.leave()
+        condition.lock()
+        if !workerStarted {
+            workerStarted = true
+            let thread = Thread { [self] in
+                runWorkerLoop()
             }
+            thread.name = "com.bencolson.parity.verify"
+            thread.qualityOfService = .utility
+            thread.start()
+        }
+        while pendingJobs.count >= maxInFlight {
+            condition.wait()
+        }
+        pendingJobs.append(job)
+        condition.signal()
+        condition.unlock()
+    }
+
+    private func runWorkerLoop() {
+        while true {
+            condition.lock()
+            while pendingJobs.isEmpty && !finishing {
+                condition.wait()
+            }
+            if pendingJobs.isEmpty && finishing {
+                workerDone = true
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            let job = pendingJobs.removeFirst()
+            condition.signal()
+            condition.unlock()
+
             let outcome = Self.verifyAndCommit(job, profile: profile, tuning: tuning, destinationID: destinationID, store: store)
             record(job.item, outcome)
         }
     }
 
     func waitAll() -> (completed: [CompletedCommit], errors: [(BackupSyncPlan.CopyItem, Error)]) {
-        group.wait()
-        lock.lock()
-        defer { lock.unlock() }
-        return (completed, errors)
+        condition.lock()
+        finishing = true
+        condition.broadcast()
+        while workerStarted && !workerDone {
+            condition.wait()
+        }
+        let result = (completed, errors)
+        condition.unlock()
+        return result
     }
 
     private func record(_ item: BackupSyncPlan.CopyItem, _ outcome: Result<CompletedCommit, Error>) {
-        lock.lock()
+        condition.lock()
         switch outcome {
         case .success(let c): completed.append(c)
         case .failure(let e): errors.append((item, e))
         }
-        lock.unlock()
+        condition.unlock()
     }
 
     static func verifyAndCommit(

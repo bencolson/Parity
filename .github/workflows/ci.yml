@@ -15,27 +15,7 @@ jobs:
           brew install xcodegen
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
       - name: Core tests
-        run: |
-          swift test --package-path Packages/ParityCore &
-          PID=$!
-          (
-            sleep 90
-            if kill -0 "$PID" 2>/dev/null; then
-              echo "::error::swift test hung after 90s; sampling child processes"
-              ps -ef | grep -E 'swift|ParityCore' || true
-              for p in $(pgrep -f 'swiftpm-testing|ParityCorePackageTests' || true); do
-                echo "=== sample $p ==="
-                sample "$p" 1 -mayDie 2>&1 | head -n 160 || true
-              done
-              kill -9 "$PID" 2>/dev/null || true
-              pkill -9 -f 'swiftpm-testing|ParityCorePackageTests' 2>/dev/null || true
-            fi
-          ) &
-          WDOG=$!
-          wait "$PID"
-          RC=$?
-          kill "$WDOG" 2>/dev/null || true
-          exit "$RC"
+        run: swift test --package-path Packages/ParityCore
       - name: Build app (unsigned)
         run: |
           xcodegen generate
