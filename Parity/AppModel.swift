@@ -96,7 +96,8 @@ final class AppModel {
     var isVerifyingBackups = false
     var isSyncingBackups = false
     var isAutoSyncing = false
-    var backupSyncProgress: BackupSyncProgress?
+    /// Live per-destination sync progress keyed by `BackupDestination.id` (supports sequential and simultaneous fan-out).
+    var backupSyncProgressByDestination: [String: BackupSyncProgress] = [:]
     var backupSyncResults: [String: BackupSyncResult] = [:]
     var pendingBackupPlans: [String: BackupSyncPlan] = [:]
     var backupSyncNotice: String?
@@ -109,7 +110,7 @@ final class AppModel {
     var backupVerifyResultAt: Date?
     var backupVerifyPaused = false
     private var notifiedBackupMismatches = 0
-    var backupVerifyProgress: (done: Int, total: Int)?
+    var backupVerifyProgress: (destinationID: String, volumeName: String, done: Int, total: Int)?
     /// The running checksum pass was started automatically while shooting was idle.
     var isAutoVerifying = false
     /// When a session frame or file last arrived or changed (shooting / export activity).
@@ -673,6 +674,7 @@ final class AppModel {
         activeSyncGate = gate
         isSyncingBackups = true
         isAutoSyncing = auto
+        backupSyncProgressByDestination = [:]
         backupSyncPaused = false
 
         // Prevent macOS idle sleep and App Nap while an active backup transfer is running (display may still sleep).
@@ -681,12 +683,12 @@ final class AppModel {
             backupPowerGuard.end()
             isSyncingBackups = false
             isAutoSyncing = false
-            backupSyncProgress = nil
+            backupSyncProgressByDestination = [:]
             activeSyncGate = nil
         }
 
         let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
-            Task { @MainActor in self.backupSyncProgress = p }
+            Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
         }
 
         let (plans, results) = await Task.detached(priority: auto ? .utility : .userInitiated) {
@@ -740,6 +742,8 @@ final class AppModel {
                         throttleProgress: true,
                         progress: onProgress
                     )
+                    let finishedID = p.destination.id
+                    Task { @MainActor in self.backupSyncProgressByDestination.removeValue(forKey: finishedID) }
                     out.append(r)
                 }
             }
@@ -826,7 +830,7 @@ final class AppModel {
         if verifyHash {
             guard !isVerifyingBackups else { return }
             isVerifyingBackups = true
-            backupVerifyProgress = (0, 0)
+            backupVerifyProgress = nil
         }
         defer {
             if verifyHash {
@@ -864,10 +868,17 @@ final class AppModel {
             let discovered = discoveredMap.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
             var out: [BackupStatus] = []
             for dest in configured {
+                if verifyHash {
+                    let destID = dest.id
+                    let destName = dest.volumeName
+                    Task { @MainActor in self.backupVerifyProgress = (destID, destName, 0, 0) }
+                }
                 let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
                                                   shouldStop: shouldStop) { done, total in
                     if verifyHash {
-                        Task { @MainActor in self.backupVerifyProgress = (done, total) }
+                        let destID = dest.id
+                        let destName = dest.volumeName
+                        Task { @MainActor in self.backupVerifyProgress = (destID, destName, done, total) }
                     }
                 }
                 out.append(status)
@@ -935,6 +946,25 @@ final class AppModel {
                 await runBackupSync(auto: false, allowBulkRemovalFor: [])
             }
         }
+    }
+
+    /// Active backup sync progresses ordered to match `backupStatuses`.
+    var activeBackupSyncProgresses: [BackupSyncProgress] {
+        guard !backupSyncProgressByDestination.isEmpty else { return [] }
+        let order = Dictionary(uniqueKeysWithValues: backupStatuses.enumerated().map { ($1.destination.id, $0) })
+        return backupSyncProgressByDestination.values.sorted { a, b in
+            let ia = order[a.destinationID] ?? Int.max
+            let ib = order[b.destinationID] ?? Int.max
+            if ia != ib { return ia < ib }
+            return a.volumeName.localizedStandardCompare(b.volumeName) == .orderedAscending
+        }
+    }
+
+    /// True while `destinationID` is actively syncing or having its checksums verified.
+    func isDestinationWorking(_ destinationID: String) -> Bool {
+        if isSyncingBackups, backupSyncProgressByDestination[destinationID] != nil { return true }
+        if isVerifyingBackups, backupVerifyProgress?.destinationID == destinationID { return true }
+        return false
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {

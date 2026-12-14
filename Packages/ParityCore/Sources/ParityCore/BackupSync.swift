@@ -1780,6 +1780,27 @@ public enum BackupSyncer {
 
             let runStamp = archiveTimestamp(Date())
 
+            // Per-destination live telemetry during the shared fan-out stage so multi-drive UI
+            // immediately shows every active volume's progress, speed, and ETA.
+            var fanoutEstimators: [String: ThroughputEstimator] = [:]
+            if let progress {
+                for p in groupPlans {
+                    let est = ThroughputEstimator(
+                        destinationID: p.destination.id,
+                        volumeName: p.destination.volumeName,
+                        filesTotal: p.moves.count + p.copies.count + p.archives.count,
+                        bytesTotal: p.totalBytesToCopy,
+                        onSnapshot: progress
+                    )
+                    if throttleProgress { est.start() }
+                    fanoutEstimators[p.destination.id] = est
+                }
+            }
+            defer {
+                for est in fanoutEstimators.values { est.stop(emitFinal: false) }
+            }
+            let estimatorsSnapshot = fanoutEstimators
+
             for (relPath, targets) in sharedEntries {
                 if let gate, !gate.waitIfPaused() {
                     fanoutBox.lock.lock()
@@ -1812,6 +1833,13 @@ public enum BackupSyncer {
                 }
                 var preStat = stat()
                 guard fstat(srcFD, &preStat) == 0 else { continue }
+
+                for t in liveTargets {
+                    if let est = estimatorsSnapshot[t.plan.destination.id] {
+                        est.setPhase("Copying files", file: relPath)
+                        if !throttleProgress { est.tick() }
+                    }
+                }
 
                 // Open staging FD per lane.
                 final class LaneState: @unchecked Sendable {
@@ -1916,6 +1944,10 @@ public enum BackupSyncer {
                             }
                             written += w
                         }
+                        if written > 0, let est = estimatorsSnapshot[lane.plan.destination.id] {
+                            est.addBytes(UInt64(written))
+                            if !throttleProgress { est.tick() }
+                        }
                     }
                     slab.release()
 
@@ -2008,6 +2040,10 @@ public enum BackupSyncer {
                             fanoutBox.tallies[id] = t
                             fanoutBox.handledByFanout[id, default: []].insert(relPath)
                             fanoutBox.lock.unlock()
+                            if let est = estimatorsSnapshot[id] {
+                                est.addFiles(1)
+                                if !throttleProgress { est.tick() }
+                            }
 
                             store?.recordBackupManifest(destinationID: id, [BackupManifestRecord(
                                 relativePath: relPath, size: srcSize, mtime: srcMtime,

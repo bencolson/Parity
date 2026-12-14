@@ -379,10 +379,11 @@ struct MenuPanel: View {
                 ForEach(Array(model.backupStatuses.enumerated()), id: \.element.id) { index, status in
                     if index > 0 { Divider().padding(.leading, 32) }
                     let plan = model.pendingBackupPlans[status.destination.id]
+                    let working = model.isDestinationWorking(status.destination.id)
                     HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: backupSymbol(status, plan: plan))
+                        Image(systemName: backupSymbol(status, plan: plan, isWorking: working))
                             .font(.callout)
-                            .foregroundStyle(backupTint(status, plan: plan))
+                            .foregroundStyle(backupTint(status, plan: plan, isWorking: working))
                             .symbolRenderingMode(.hierarchical)
                             .frame(width: 16)
                         VStack(alignment: .leading, spacing: 1) {
@@ -457,58 +458,122 @@ struct MenuPanel: View {
                     syncProgressRow
                 } else if model.isVerifyingBackups {
                     Divider()
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let p = model.backupVerifyProgress, p.total > 0 {
-                            ProgressView(value: Double(p.done), total: Double(p.total))
-                            Text("\(model.isAutoVerifying ? "Checking checksums while shooting is paused" : "Comparing checksums") (\(p.done.formatted()) of \(p.total.formatted()))…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        } else {
-                            ProgressView().progressViewStyle(.linear)
-                            Text("Comparing checksums…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(10)
+                    verifyProgressRow
                 }
             }
             .popoverGroup(padding: 0)
         }
     }
 
-    private var syncProgressRow: some View {
+    private var hasMultipleBackups: Bool {
+        model.backupStatuses.count > 1
+    }
+
+    private var verifyProgressRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let p = model.backupSyncProgress, p.bytesTotal > 0 {
-                ProgressView(value: Double(min(p.bytesDone, p.bytesTotal)), total: Double(p.bytesTotal))
-                let doneSize = Fmt.bytes(p.bytesDone)
-                let totalSize = Fmt.bytes(p.bytesTotal)
-                let rateSuffix: String = {
-                    var extras: [String] = []
-                    if let bps = p.bytesPerSecond, bps > 1024 { extras.append(Fmt.speed(bps)) }
-                    if let eta = p.estimatedSecondsRemaining, eta >= 1 { extras.append(Fmt.eta(eta)) }
-                    return extras.isEmpty ? "" : " · " + extras.joined(separator: " · ")
-                }()
-                Text("\(p.phase) · \(p.volumeName) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) · \(doneSize) of \(totalSize)\(rateSuffix))…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(2)
-            } else if let p = model.backupSyncProgress, p.filesTotal > 0 {
-                ProgressView(value: Double(p.filesDone), total: Double(p.filesTotal))
-                Text("\(p.phase) · \(p.volumeName) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()))…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+            if let p = model.backupVerifyProgress {
+                if hasMultipleBackups {
+                    HStack(spacing: 5) {
+                        Image(systemName: "externaldrive.fill")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                        Text(p.volumeName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if p.total > 0 {
+                    ProgressView(value: Double(p.done), total: Double(p.total))
+                    Text("\(model.isAutoVerifying ? "Checking checksums while shooting is paused" : "Comparing checksums") (\(p.done.formatted()) of \(p.total.formatted()))…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                    Text("Comparing checksums…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 ProgressView().progressViewStyle(.linear)
-                Text(model.isAutoSyncing ? "Continuing backup while shooting is paused…" : "Planning backup…")
+                Text("Comparing checksums…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .padding(10)
+    }
+
+    private var syncProgressRow: some View {
+        let active = model.activeBackupSyncProgresses
+        let showVolumeHeader = hasMultipleBackups || active.count > 1
+        return VStack(alignment: .leading, spacing: 8) {
+            if !active.isEmpty {
+                ForEach(active, id: \.destinationID) { p in
+                    syncProgressItem(p, showVolumeHeader: showVolumeHeader)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView().progressViewStyle(.linear)
+                    Text(model.isAutoSyncing ? "Continuing backup while shooting is paused…" : "Planning backup…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+    }
+
+    @ViewBuilder
+    private func syncProgressItem(_ p: BackupSyncProgress, showVolumeHeader: Bool) -> some View {
+        let rateSummary: String = {
+            var extras: [String] = []
+            if let bps = p.bytesPerSecond, bps > 1024 { extras.append(Fmt.speed(bps)) }
+            if let eta = p.estimatedSecondsRemaining, eta >= 1 { extras.append(Fmt.eta(eta)) }
+            return extras.joined(separator: " · ")
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            if showVolumeHeader {
+                HStack(spacing: 5) {
+                    Image(systemName: "externaldrive.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                    Text(p.volumeName)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !rateSummary.isEmpty {
+                        Text(rateSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+            if p.bytesTotal > 0 {
+                ProgressView(value: Double(min(p.bytesDone, p.bytesTotal)), total: Double(p.bytesTotal))
+                let doneSize = Fmt.bytes(p.bytesDone)
+                let totalSize = Fmt.bytes(p.bytesTotal)
+                let inlineRate = (!showVolumeHeader && !rateSummary.isEmpty) ? " · \(rateSummary)" : ""
+                Text("\(p.phase) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) · \(doneSize) of \(totalSize)\(inlineRate))…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(2)
+            } else if p.filesTotal > 0 {
+                ProgressView(value: Double(p.filesDone), total: Double(p.filesTotal))
+                Text("\(p.phase) (\(p.filesDone.formatted()) of \(p.filesTotal.formatted()))…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            } else {
+                ProgressView().progressViewStyle(.linear)
+                Text("\(p.phase)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func syncNoticeRow(_ text: String) -> some View {
@@ -531,7 +596,8 @@ struct MenuPanel: View {
         .padding(.vertical, 8)
     }
 
-    private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?) -> String {
+    private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {
+        if isWorking { return "arrow.triangle.2.circlepath" }
         if !s.isConnected { return "externaldrive.badge.xmark" }
         if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
             return "externaldrive.badge.exclamationmark"
@@ -540,7 +606,8 @@ struct MenuPanel: View {
         return "externaldrive.badge.exclamationmark"
     }
 
-    private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?) -> Color {
+    private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> Color {
+        if isWorking { return .accentColor }
         if !s.isConnected { return .secondary }
         if plan?.preflightIssue != nil || plan?.requiresBulkRemovalConfirmation == true {
             return .orange
@@ -685,41 +752,42 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             cardLegend
             if model.days.contains(where: \.hasBackups) { backupLegend }
+            if model.waivedFrameCount > 0 {
+                Button("Re-request Skipped Cards") { model.restoreSkippedVerification() }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+                    .help("Ask for the cards you skipped again")
+            }
         }
     }
 
     private var backupLegend: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text("Backup:")
             ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
-                HStack(spacing: 5) {
-                    Capsule().fill(st.color).frame(width: 8, height: 3)
-                    Text(t)
+                HStack(spacing: 4) {
+                    Capsule().fill(st.color).frame(width: 7, height: 3)
+                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
-        .font(.caption2)
+        .font(.system(size: 10))
         .foregroundStyle(.secondary)
     }
 
     private var cardLegend: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             ForEach(legendItems, id: \.1) { c, t in
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(c.color)
-                        .frame(width: 8, height: 8)
-                    Text(t)
+                        .frame(width: 7, height: 7)
+                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
             }
-            if model.waivedFrameCount > 0 {
-                Spacer(minLength: 0)
-                Button("Request Skipped") { model.restoreSkippedVerification() }
-                    .buttonStyle(.link)
-                    .help("Ask for the cards you skipped again")
-            }
         }
-        .font(.caption2)
+        .font(.system(size: 10))
         .foregroundStyle(.secondary)
     }
 }
