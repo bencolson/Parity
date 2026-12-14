@@ -306,9 +306,38 @@ final class AppModel {
         return settings.backupDestinations.filter { ids.contains($0.primarySessionID) }.uniquedByID()
     }
 
-    /// Bodies whose clocks Parity is compensating for.
-    var clockNotes: [BodyClock] {
+    /// Bumped when clock notices are dismissed or restored, so views re-read the stored dismissals.
+    private var clockDismissalVersion = 0
+
+    private var clockDismissals: [String: Double] {
+        _ = clockDismissalVersion
+        return store?.clockDismissals(sessionIDs: sessions.map(\.id)) ?? [:]
+    }
+
+    /// Bodies whose clocks Parity is compensating for (all of them, dismissed or not).
+    var significantClocks: [BodyClock] {
         (project?.clock.bodies.values.filter(\.isSignificant) ?? []).sorted { $0.label < $1.label }
+    }
+
+    /// Clock notices to show: those not dismissed for this session at about their current offset.
+    var clockNotes: [BodyClock] {
+        let dismissed = clockDismissals
+        return significantClocks.filter { !$0.staysDismissed(dismissedOffset: dismissed[$0.body]) }
+    }
+
+    /// Clock notices currently hidden for this session.
+    var hiddenClockNoteCount: Int { significantClocks.count - clockNotes.count }
+
+    /// Hides a camera's clock notice for the current session. Correction still applies.
+    func dismissClockNote(_ clock: BodyClock) {
+        store?.dismissClockNotice(body: clock.body, offset: clock.offset, sessionIDs: sessions.map(\.id))
+        clockDismissalVersion += 1
+    }
+
+    /// Shows dismissed clock notices for the current session again.
+    func restoreClockNotes() {
+        store?.restoreClockNotices(sessionIDs: sessions.map(\.id))
+        clockDismissalVersion += 1
     }
 
     enum StatusIcon: Equatable {
