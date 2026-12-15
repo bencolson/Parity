@@ -125,18 +125,17 @@ struct MenuPanel: View {
 
     private var footer: some View {
         VStack(spacing: 1) {
-            if !model.sessions.isEmpty {
-                MenuFooterRow(
-                    title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
-                    shortcut: "⇧⌘C"
-                ) {
-                    model.copyWrapNotes()
-                }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
-
-                Divider()
-                    .padding(.vertical, 3)
+            MenuFooterRow(
+                title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                shortcut: "⇧⌘C"
+            ) {
+                model.copyWrapNotes()
             }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(!model.canCopyWrapNotes)
+
+            Divider()
+                .padding(.vertical, 3)
 
             MenuFooterRow(title: "Settings…", shortcut: "⌘,") {
                 model.showSettings()

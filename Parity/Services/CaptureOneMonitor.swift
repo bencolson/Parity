@@ -8,6 +8,9 @@ final class CaptureOneMonitor {
     private(set) var isRunning = false
     /// True when macOS denied Automation (Apple Events) permission to query Capture One.
     private(set) var automationDenied = false
+    /// True when the last query succeeded and Capture One reported no open document. A query that failed,
+    /// timed out or was denied leaves this false, since the session may still be open.
+    @ObservationIgnored private(set) var confirmedNoDocument = false
     @ObservationIgnored var onLaunch: (() -> Void)?
     @ObservationIgnored var onTerminate: (() -> Void)?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -45,8 +48,9 @@ final class CaptureOneMonitor {
     /// Runs `osascript` off the main thread (NSAppleScript is main-thread only), with a timeout so a busy
     /// or modal Capture One instance never blocks Parity's UI or its scans.
     func currentSession() async -> SessionRef? {
+        confirmedNoDocument = false
         guard let id = Self.runningApp()?.bundleIdentifier else { return nil }
-        let outcome = await Task.detached(priority: .utility) { () -> (session: SessionRef?, denied: Bool) in
+        let outcome = await Task.detached(priority: .utility) { () -> (session: SessionRef?, denied: Bool, noDocument: Bool) in
             // In Capture One 16+, `path of current document` returns the session's parent folder
             // (e.g. /Users/.../Pictures/) while `name` is "<Session>.cosessiondb" and `captures` is
             // "<Session>/Capture/". Query all three and resolve whichever points to a `.cosessiondb`.
@@ -90,7 +94,9 @@ final class CaptureOneMonitor {
             return n & linefeed & pStr & linefeed & cStr
             """
             let script = OSAScriptRunner.run(source, timeout: 15)
-            guard let result = script.output else { return (nil, script.automationDenied) }
+            guard let result = script.output else { return (nil, script.automationDenied, false) }
+            // Only the "no documents" branch of the script returns nothing; the other always has line breaks.
+            if result.isEmpty { return (nil, false, true) }
             let lines = result.components(separatedBy: .newlines)
             let name = lines.indices.contains(0) ? lines[0].trimmingCharacters(in: .whitespaces) : ""
             let parentPath = lines.indices.contains(1) ? lines[1].trimmingCharacters(in: .whitespaces) : ""
@@ -126,13 +132,14 @@ final class CaptureOneMonitor {
             let fm = FileManager.default
             for url in candidates where fm.fileExists(atPath: url.path) {
                 if let session = SessionLocator.session(containing: url) {
-                    return (session, false)
+                    return (session, false, false)
                 }
             }
-            return (nil, false)
+            return (nil, false, false)
         }.value
 
         automationDenied = outcome.denied
+        confirmedNoDocument = outcome.noDocument
         return outcome.session
     }
 }
