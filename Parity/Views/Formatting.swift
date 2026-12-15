@@ -164,6 +164,7 @@ struct MenuFooterRow: View {
     let title: String
     var shortcut: String?
     let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
     var body: some View {
@@ -182,7 +183,7 @@ struct MenuFooterRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.08) : .clear)
+                    .fill(isHovered && isEnabled ? Color.primary.opacity(0.08) : .clear)
             )
             .contentShape(Rectangle())
         }

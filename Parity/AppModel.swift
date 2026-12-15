@@ -224,6 +224,7 @@ final class AppModel {
             self.wrongSessionAlert = nil
             self.lastNotifiedWrongSessionPath = nil
             self.flushPendingPurges()
+            Task { if await self.clearUntouchedSession() { await self.rescanProject() } }
         }
         volumes = VolumeMonitor(
             onMount: { [weak self] url in self?.volumeMounted(url) },
@@ -598,9 +599,30 @@ final class AppModel {
         }
     }
 
+    /// Forgets the followed session once it is closed in Capture One, if it was never used: no files, no
+    /// backup set up, and no card waiting to be checked against it. Opening it again follows it again.
+    @discardableResult
+    private func clearUntouchedSession() async -> Bool {
+        func canClear(_ session: SessionRef) -> Bool {
+            c1Session?.id == session.id
+                && (!captureOne.isRunning || rawCaptureOneSessionURL == nil)
+                && wrongSessionAlert == nil
+                && cards.isEmpty
+                && !settings.backupDestinations.contains { $0.primarySessionID == session.id }
+                && !(project?.files.contains { $0.session.id == session.id } ?? false)
+        }
+        guard let session = c1Session, canClear(session) else { return false }
+        let untouched = await Task.detached(priority: .utility) { SessionLocator.isUntouched(session) }.value
+        // Capture One may have reopened it, or a card arrived, while the folder was being read.
+        guard untouched, canClear(session) else { return false }
+        c1Session = nil
+        return true
+    }
+
     private func currentRoots() async -> [URL] {
         var roots = settings.projectRoots
         await refreshCaptureOneSessionState()
+        await clearUntouchedSession()
         if settings.followCaptureOne {
             if captureOne.isRunning {
                 // Only follow `c1Session` when it is a genuine master session (or the expected master while a backup is open).
@@ -1495,6 +1517,11 @@ final class AppModel {
     }
 
     // MARK: Wrap Notes & Finder Helpers
+
+    /// Whether there is anything to report: frames in the session, or a backup of it.
+    var canCopyWrapNotes: Bool {
+        !sessions.isEmpty && (!(project?.files.isEmpty ?? true) || !activeBackupDestinations.isEmpty)
+    }
 
     func copyWrapNotes() {
         Task {

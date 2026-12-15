@@ -80,6 +80,30 @@ public enum SessionLocator {
         }
         return nil
     }
+
+    /// True when a session holds nothing but what Capture One creates for a new one: its database, its own
+    /// `CaptureOne` folders and empty folders. Any other file counts as use, whatever its type or folder.
+    /// False when the session can't be read in full (an unplugged drive is not an empty session).
+    public static func isUntouched(_ session: SessionRef) -> Bool {
+        let fm = FileManager.default
+        guard let top = try? fm.contentsOfDirectory(atPath: session.url.path),
+              top.contains(where: { $0.lowercased().hasSuffix(".cosessiondb") }) else { return false }
+        var readFailed = false
+        guard let e = fm.enumerator(at: session.url, includingPropertiesForKeys: [.isDirectoryKey],
+                                    options: [.skipsHiddenFiles],
+                                    errorHandler: { _, _ in readFailed = true; return false }) else { return false }
+        for case let url as URL in e {
+            let name = url.lastPathComponent
+            guard let isDirectory = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else { return false }
+            if isDirectory {
+                if name == "CaptureOne" { e.skipDescendants() }
+                continue
+            }
+            if Noise.isNoise(name) || name.lowercased().contains(".cosessiondb") { continue }
+            return false
+        }
+        return !readFailed
+    }
 }
 
 /// Files Parity never treats as images.
