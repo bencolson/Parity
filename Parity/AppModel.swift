@@ -601,11 +601,12 @@ final class AppModel {
 
     /// Forgets the followed session once it is closed in Capture One, if it was never used: no files, no
     /// backup set up, and no card waiting to be checked against it. Opening it again follows it again.
+    /// Closed means Capture One quit or said nothing is open; a failed query never counts.
     @discardableResult
     private func clearUntouchedSession() async -> Bool {
         func canClear(_ session: SessionRef) -> Bool {
             c1Session?.id == session.id
-                && (!captureOne.isRunning || rawCaptureOneSessionURL == nil)
+                && (!captureOne.isRunning || captureOne.confirmedNoDocument)
                 && wrongSessionAlert == nil
                 && cards.isEmpty
                 && !settings.backupDestinations.contains { $0.primarySessionID == session.id }
