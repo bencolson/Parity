@@ -401,8 +401,8 @@ import Testing
         let gaps = GapDetector.detect(afterGrace, gracePeriod: 90)
         #expect(gaps.count == 1)
         #expect(gaps[0].missingCount == 2)
-        #expect(gaps[0].afterFileNumber == 1_010_002)
-        #expect(gaps[0].beforeFileNumber == 1_010_005)
+        #expect(gaps[0].afterCounter == 1_010_002)
+        #expect(gaps[0].beforeCounter == 1_010_005)
 
         // Within grace period -> suppressed.
         let duringGrace = ProjectSnapshot(sessions: raw.sessions, files: raw.files, scannedAt: base.addingTimeInterval(40))

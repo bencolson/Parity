@@ -9,7 +9,9 @@ enum SyntheticCR3 {
         var subSec = "20"
         var serial = "000000001234"
         var model = "Canon EOS R5m2"
-        var fileNumber: UInt32 = 1000001
+        /// Written by older Canon bodies; the EOS R5 and later write `imageID` instead.
+        var fileNumber: UInt32? = 1000001
+        var imageID: Data?
         var payloadSize = 2 << 20
         var seed: UInt64 = 1
     }
@@ -38,6 +40,9 @@ enum SyntheticCR3 {
                     extra += bytes
                     if extra.count % 2 == 1 { extra.append(0) }
                 }
+            } else if let d = value as? Data {
+                ifd += le16(1) + le32(UInt32(d.count)) + le32(UInt32(8 + ifdSize + extra.count))
+                extra += d
             } else if let n = value as? UInt32 {
                 ifd += le16(4) + le32(1) + le32(n)
             } else if let r = value as? (UInt32, UInt32) {
@@ -60,7 +65,10 @@ enum SyntheticCR3 {
         let cmt1 = tiff([(0x010F, "Canon"), (0x0110, s.model), (0x0132, s.dateTimeOriginal)])
         let cmt2 = tiff([(0x9003, s.dateTimeOriginal), (0x9291, s.subSec), (0xA431, s.serial),
                          (0x829A, (UInt32(1), UInt32(250))), (0x829D, (UInt32(28), UInt32(10))), (0x8827, UInt32(400))])
-        let cmt3 = tiff([(0x0008, s.fileNumber)])
+        var note: [(UInt16, Any)] = []
+        if let n = s.fileNumber { note.append((0x0008, n)) }
+        if let id = s.imageID { note.append((0x0028, id)) }
+        let cmt3 = tiff(note)
         let canon = CR3Inspector.canonUUID + box("CMT1", cmt1) + box("CMT2", cmt2) + box("CMT3", cmt3) + box("THMB", Data(count: 16) + fakeJPEG(2000))
         let moov = box("moov", box("uuid", canon))
         let ftyp = box("ftyp", Data("crx ".utf8) + be32(1) + Data("crx isom".utf8))

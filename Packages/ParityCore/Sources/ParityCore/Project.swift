@@ -113,6 +113,10 @@ enum Noise {
         name.hasPrefix("._") || name == ".DS_Store" || name.hasPrefix(".") || sidecarExtensions.contains((name as NSString).pathExtension.lowercased())
     }
     static func isRaw(_ url: URL) -> Bool { url.pathExtension.lowercased() == "cr3" && !isNoise(url.lastPathComponent) }
+    /// Camera files other than CR3, read only for their shot counter.
+    static func isCountedImage(_ url: URL) -> Bool {
+        ShotCounterReader.extensions.contains(url.pathExtension.lowercased()) && !isNoise(url.lastPathComponent)
+    }
 }
 
 // MARK: - Project snapshot
@@ -120,7 +124,12 @@ enum Noise {
 public struct ProjectSnapshot: Sendable {
     public let sessions: [SessionRef]
     public let files: [SessionFile]
+    /// Camera files other than CR3 (other makes' raws, JPEGs). Only dropped-frame detection reads these:
+    /// they aren't matched to cards, checked for damage or counted as frames.
+    public let otherImages: [SessionFile]
     public let clock: ClockModel
+    /// `clock` for the bodies in `otherImages`.
+    let otherClock: ClockModel
     public let window: ShootWindow
     /// The time grace periods are measured against: when the files were last read, advanced by the app
     /// while it waits for an in-flight transfer to settle.
@@ -134,9 +143,11 @@ public struct ProjectSnapshot: Sendable {
     /// Every camera body with at least one identified frame in the project (Trash included).
     public let bodies: Set<String>
 
-    public init(sessions: [SessionRef], files: [SessionFile], scannedAt: Date = Date()) {
+    public init(sessions: [SessionRef], files: [SessionFile], otherImages: [SessionFile] = [], scannedAt: Date = Date()) {
         self.sessions = sessions
         self.files = files
+        self.otherImages = otherImages
+        self.otherClock = ClockModel.calibrate(otherImages)
         self.scannedAt = scannedAt
         let clock = ClockModel.calibrate(files)
         self.clock = clock
@@ -183,7 +194,8 @@ public enum ProjectScanner {
         var collector = Collector()
         for session in sessions { collector.enumerate(session.url, in: session) }
         let files = process(collector.found, store: store, bypassCache: false, progress: progress)
-        return ProjectSnapshot(sessions: sessions, files: files)
+        return ProjectSnapshot(sessions: sessions, files: files.filter { Noise.isRaw($0.url) },
+                               otherImages: files.filter { !Noise.isRaw($0.url) })
     }
 
     static let resourceKeys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .creationDateKey, .isRegularFileKey]
@@ -202,14 +214,14 @@ public enum ProjectScanner {
         var relativeFolder: String; var bucket: Bucket
     }
 
-    /// Gathers CR3 files to inspect, resolving each folder's session-relative path once.
+    /// Gathers camera files to inspect, resolving each folder's session-relative path once.
     struct Collector {
         var found: [PendingFile] = []
         var seen = Set<String>()
         // Resolving symlinks costs several syscalls, so do it once per directory rather than per file.
         private var folderInfo: [String: (relative: String, bucket: Bucket)] = [:]
 
-        /// Adds every tracked CR3 at or below `dir` (a folder inside `session`).
+        /// Adds every tracked camera file at or below `dir` (a folder inside `session`).
         mutating func enumerate(_ dir: URL, in session: SessionRef) {
             guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: ProjectScanner.resourceKeys,
                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
@@ -219,12 +231,12 @@ public enum ProjectScanner {
             }
         }
 
-        /// Adds one file if it is a regular, tracked CR3.
+        /// Adds one file if it is a regular, tracked camera file.
         mutating func add(_ candidate: URL, in session: SessionRef) {
             // One path form for every file, whether it came from the enumerator (which reports
             // /private/var/...) or from FSEvents, so full scans and incremental updates agree.
             let url = URL(fileURLWithPath: ProjectScanner.normalize(candidate.path))
-            guard Noise.isRaw(url), !seen.contains(url.path),
+            guard Noise.isRaw(url) || Noise.isCountedImage(url), !seen.contains(url.path),
                   let rv = try? url.resourceValues(forKeys: Set(ProjectScanner.resourceKeys)), rv.isRegularFile == true else { return }
             let dir = url.deletingLastPathComponent()
             let cacheKey = session.id + "\u{0}" + dir.path
@@ -266,10 +278,11 @@ public enum ProjectScanner {
                 var inspection: Inspection?
                 if isDataless(p.url) {
                     inspection = nil
-                } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub {
+                } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub,
+                          c.revision == Inspection.currentRevision {
                     inspection = c
                 } else {
-                    inspection = try? CR3Inspector.inspect(url: p.url)
+                    inspection = try? Noise.isRaw(p.url) ? CR3Inspector.inspect(url: p.url) : ShotCounterReader.inspect(url: p.url)
                     if let ins = inspection {
                         acc.lock.lock(); acc.toStore.append((p.url.path, p.size, mtime, ins)); acc.lock.unlock()
                     }
