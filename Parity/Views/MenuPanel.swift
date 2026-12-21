@@ -23,6 +23,7 @@ struct MenuPanel: View {
     }
     @State private var contentHeight: CGFloat = 0
     @State private var skipRequest: CardRequest?
+    @State private var showBackupIssues = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -674,7 +675,25 @@ struct MenuPanel: View {
         }
     }
 
+    @ViewBuilder
     private func syncNoticeRow(_ text: String) -> some View {
+        if model.backupSyncIssues.isEmpty {
+            syncNoticeLabel(text, hasDetails: false)
+        } else {
+            Button { showBackupIssues = true } label: {
+                syncNoticeLabel(text, hasDetails: true)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Show what went wrong")
+            .popover(isPresented: $showBackupIssues, arrowEdge: .trailing) {
+                BackupIssueList(issues: model.backupSyncIssues)
+                    .environment(model)
+            }
+        }
+    }
+
+    private func syncNoticeLabel(_ text: String, hasDetails: Bool) -> some View {
         let warn = model.backupSyncNoticeIsWarning
         let paused = !warn && model.backupSyncPaused
         return HStack(spacing: 6) {
@@ -687,6 +706,11 @@ struct MenuPanel: View {
                 Text(Fmt.time.string(from: at))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+            }
+            if hasDetails {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
         }
         .font(.caption)
@@ -861,40 +885,44 @@ struct MenuPanel: View {
         return items
     }
 
+    /// One row per bar in a lane: the thick bar is the session's own files, the thin one its backup.
     private var legend: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            cardLegend
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            sessionLegend
             if model.days.contains(where: \.hasBackups) { backupLegend }
         }
+        .font(.system(size: 10))
+        .foregroundStyle(.secondary)
     }
 
     private var backupLegend: some View {
-        HStack(spacing: 8) {
-            Text("Backup:")
-            ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
-                HStack(spacing: 4) {
-                    Capsule().fill(st.color).frame(width: 7, height: 3)
-                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        GridRow {
+            Text("Backup:").fixedSize()
+            HStack(spacing: 8) {
+                ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
+                    HStack(spacing: 4) {
+                        Capsule().fill(st.color).frame(width: 7, height: 3)
+                        Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
         }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
     }
 
-    private var cardLegend: some View {
-        HStack(spacing: 8) {
-            ForEach(legendItems, id: \.1) { c, t in
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(c.color)
-                        .frame(width: 7, height: 7)
-                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+    private var sessionLegend: some View {
+        GridRow {
+            Text("Session:").fixedSize()
+            HStack(spacing: 8) {
+                ForEach(legendItems, id: \.1) { c, t in
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(c.color)
+                            .frame(width: 7, height: 7)
+                        Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
         }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
     }
 }
 

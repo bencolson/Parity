@@ -117,6 +117,8 @@ final class AppModel {
     var backupSyncNotice: String?
     var backupSyncNoticeAt: Date?
     var backupSyncNoticeIsWarning = false
+    /// What went wrong in the run `backupSyncNotice` describes.
+    var backupSyncIssues: [BackupIssue] = []
     var backupSyncPaused = false
     var backupPermissionDenied = false
     /// Outcome of the last checksum run ("All 1,823 checksums match").
@@ -601,6 +603,7 @@ final class AppModel {
             }.value
 
             pendingBackupPlans[destinationID] = nil
+            backupSyncIssues = result.errors.map { BackupIssue(volumeName: volumeName, error: $0) }
             if !result.errors.isEmpty {
                 backupSyncNotice = "Recovered \(result.recovered.count.formatted()) from \(volumeName) with \(result.errors.count.formatted()) \(result.errors.count == 1 ? "error" : "errors")"
                 backupSyncNoticeIsWarning = true
@@ -1286,6 +1289,8 @@ final class AppModel {
         let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
 
         backupSyncPaused = interrupted
+        // An automatic run with nothing to do leaves the last notice up, so its details stay too.
+        let previousNoticeAt = backupSyncNoticeAt
         if interrupted {
             backupSyncNotice = auto ? "Backup paused while shooting" : "Backup paused — large files will resume next run"
             backupSyncNoticeIsWarning = false
@@ -1324,6 +1329,9 @@ final class AppModel {
             backupSyncNotice = issueMsg ?? "Backups are up to date"
             backupSyncNoticeIsWarning = issueMsg != nil
             backupSyncNoticeAt = Date()
+        }
+        if backupSyncNoticeAt != previousNoticeAt {
+            backupSyncIssues = results.flatMap { r in r.errors.map { BackupIssue(volumeName: r.destination.volumeName, error: $0) } }
         }
 
         await refreshBackups(verifyHash: false)

@@ -30,6 +30,50 @@ struct BackupSafetyTests {
         return Fixture(tmp: tmp, primary: primary, backup: backup, store: store, session: session, dest: dest)
     }
 
+    /// Files moved within the session between planning and copying: named plainly, logged, and copied next time.
+    @Test func fileMovedDuringABackupIsExplainedAndCopiedNextTime() throws {
+        let f = try makeFixture("ShootMoved")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: f.primary.appendingPathComponent("Output"), withIntermediateDirectories: true)
+        let files = [("Output/BIG.psd", 5 << 20), ("Output/small.jpg", 20_000)]
+        for (rel, size) in files {
+            let url = f.primary.appendingPathComponent(rel)
+            try pseudoRandom(size, seed: 7).write(to: url)
+            try setMtime(url, Date().addingTimeInterval(-600))
+        }
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        let plan = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        for (rel, _) in files {
+            try fm.moveItem(at: f.primary.appendingPathComponent(rel), to: f.primary.appendingPathComponent((rel as NSString).lastPathComponent))
+        }
+
+        let logs = f.tmp.appendingPathComponent("Audit", isDirectory: true)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        let r = BackupSyncer.execute(plan: plan, store: f.store, audit: AuditLog(directory: logs))
+        let issues = r.errors.map { BackupIssue(volumeName: "D", error: $0) }.sorted { ($0.file ?? "") < ($1.file ?? "") }
+        #expect(issues.map(\.file) == ["BIG.psd", "small.jpg"])
+        #expect(issues.allSatisfy { $0.folder == "Output" && $0.reason.hasPrefix("Moved, renamed or deleted in the session") })
+        let log = try String(contentsOf: logs.appendingPathComponent("audit.jsonl"), encoding: .utf8)
+        #expect(log.components(separatedBy: "\"backup-error\"").count == 3)
+
+        let next = BackupPlanner.plan(primarySession: f.session, destination: f.dest, store: f.store, policy: policy)
+        let r2 = BackupSyncer.execute(plan: next, store: f.store, audit: nil)
+        #expect(r2.succeeded && r2.copiedCount == 2)
+        #expect(fm.fileExists(atPath: f.backup.appendingPathComponent("BIG.psd").path))
+    }
+
+    @Test func backupErrorsAreSplitForDisplay() {
+        let a = BackupIssue(volumeName: "D", error: "Output/PSDs/A - 01.psd: Open A - 01.psd: Permission denied")
+        #expect(a.file == "A - 01.psd" && a.folder == "Output/PSDs" && a.reason == "Open A - 01.psd: Permission denied")
+        let top = BackupIssue(volumeName: "D", error: "A.psd: No space left on device")
+        #expect(top.file == "A.psd" && top.folder == nil)
+        let general = BackupIssue(volumeName: "D", error: "Create backup folder: Permission denied")
+        #expect(general.file == nil && general.reason == "Create backup folder: Permission denied")
+        #expect(BackupIssue(volumeName: "D", error: "Something else").reason == "Something else")
+        #expect(BackupIssue.text([a, general]) == "D: Output/PSDs/A - 01.psd\n  Open A - 01.psd: Permission denied\nD: Create backup folder: Permission denied")
+    }
+
     private func pseudoRandom(_ count: Int, seed: UInt64) -> Data {
         var bytes = Data(count: count)
         bytes.withUnsafeMutableBytes { ptr in
