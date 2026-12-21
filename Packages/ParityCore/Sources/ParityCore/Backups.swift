@@ -459,6 +459,27 @@ public enum BackupDiscovery {
         return found.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
     }
 
+    /// True when a change on a connected drive could mean a backup of one of `sessions` just appeared (or went
+    /// away), so it's worth running `discover` again: its session folder or `.cosessiondb` was created, moved
+    /// or removed. Changes inside the sessions themselves and backups already set up don't count.
+    public static func mayRevealBackup(_ change: FileChange, of sessions: [SessionRef], existing: [BackupDestination]) -> Bool {
+        guard change.kind == .structural else { return false }
+        let url = URL(fileURLWithPath: change.path).standardizedFileURL
+        let parts = url.pathComponents
+        guard let last = parts.last, !parts.contains(where: skippedDirectories.contains) else { return false }
+        let names = Set(sessions.map { $0.name.lowercased() })
+        let isMatch: Bool
+        if url.pathExtension.lowercased() == "cosessiondb" {
+            isMatch = names.contains(url.deletingPathExtension().lastPathComponent.lowercased())
+                || names.contains(url.deletingLastPathComponent().lastPathComponent.lowercased())
+        } else {
+            isMatch = names.contains(last.lowercased())
+        }
+        guard isMatch else { return false }
+        let known = sessions.map(\.url) + existing.map(\.backupURL)
+        return !known.contains { url.path == $0.standardizedFileURL.path || url.path.hasPrefix($0.standardizedFileURL.path + "/") }
+    }
+
     /// Infers one-click backup suggestions for active sessions that don't yet have a backup on a
     /// connected drive where another session from the same primary parent folder is already backed up.
     public static func suggestFromPattern(
