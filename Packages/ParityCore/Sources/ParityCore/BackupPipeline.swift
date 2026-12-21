@@ -411,7 +411,10 @@ final class PipelinedVerifier: @unchecked Sendable {
                 runWorkerLoop()
             }
             thread.name = "com.bencolson.parity.verify"
-            thread.qualityOfService = .utility
+            // Same priority as the copying thread that feeds it. macOS throttles disk I/O by priority, so a
+            // lower one here starved read-back whenever this sync's own writes were in flight (45 MB/s
+            // against 519 MB/s on a USB SSD), which then stalled the copy behind it.
+            thread.qualityOfService = Self.currentQualityOfService
             thread.start()
         }
         while pendingJobs.count >= maxInFlight {
@@ -420,6 +423,16 @@ final class PipelinedVerifier: @unchecked Sendable {
         pendingJobs.append(job)
         condition.signal()
         condition.unlock()
+    }
+
+    static var currentQualityOfService: QualityOfService {
+        switch qos_class_self() {
+        case QOS_CLASS_USER_INTERACTIVE: return .userInteractive
+        case QOS_CLASS_USER_INITIATED: return .userInitiated
+        case QOS_CLASS_UTILITY: return .utility
+        case QOS_CLASS_BACKGROUND: return .background
+        default: return .default
+        }
     }
 
     private func runWorkerLoop() {

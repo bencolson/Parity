@@ -55,6 +55,9 @@ struct BenchOptions {
     var jsonOutput: Bool = false
 }
 
+if CommandLine.arguments.dropFirst().first == "scan" {
+    ScanProfile.run(Array(CommandLine.arguments.dropFirst(2)))
+}
 if CommandLine.arguments.dropFirst().first == "gaps" {
     GapReport.run(Array(CommandLine.arguments.dropFirst(2)))
 }

@@ -94,14 +94,17 @@ public enum TimelineBuilder {
                              waived: Set<String> = [], backup: [String: BackupFrameState] = [:],
                              proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
         struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String; var url: URL }
-        let cal = Calendar.current
+        var dayCache = DayCache()
         var grouped: [Date: [String: [Frame]]] = [:]
         var labels: [String: String] = [:]
         var dedupe = Set<FrameKey>()
 
-        // One entry per unique frame; prefer the healthiest session copy.
-        let ordered = project.files.sorted { rank($0) < rank($1) }
-        for f in ordered {
+        // One entry per unique frame; prefer the healthiest session copy. Bucketed by rank (a stable
+        // order) rather than sorted, because each comparison would copy the files' inspections.
+        var byRank: [[Int]] = Array(repeating: [], count: 4)
+        for (i, f) in project.files.enumerated() { byRank[rank(f)].append(i) }
+        for i in byRank.joined() {
+            let f = project.files[i]
             guard let k = f.key, let m = f.metadata, let t = m.cameraTime, dedupe.insert(k).inserted else { continue }
             let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
             let isInFlightProxy = f.health == .proxyStub && proxyGracePeriod > 0
@@ -113,8 +116,9 @@ public enum TimelineBuilder {
             } else {
                 cov = .proxy
             }
-            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description), key: k.description, url: f.url))
-            labels[m.bodyID] = m.bodyLabel
+            let id = k.description
+            grouped[dayCache.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(id), key: id, url: f.url))
+            if labels[m.bodyID] == nil { labels[m.bodyID] = m.bodyLabel }
         }
 
         var days: [DayTimeline] = []
@@ -126,9 +130,10 @@ public enum TimelineBuilder {
                 let frames = framesUnsorted.sorted { $0.time < $1.time }
                 var segs: [TimelineSegment] = []
                 for fr in frames {
-                    if var last = segs.last, last.coverage == fr.coverage, fr.time.timeIntervalSince(last.end) < breakGap {
-                        last.end = fr.time; last.frames += 1; last.files.append(fr.url)
-                        segs[segs.count - 1] = last
+                    // Extend the last segment in place: copying it out and back would copy its `files` on
+                    // every frame.
+                    if let i = segs.indices.last, segs[i].coverage == fr.coverage, fr.time.timeIntervalSince(segs[i].end) < breakGap {
+                        segs[i].end = fr.time; segs[i].frames += 1; segs[i].files.append(fr.url)
                     } else {
                         segs.append(TimelineSegment(start: fr.time, end: fr.time, coverage: fr.coverage, frames: 1, files: [fr.url]))
                     }
@@ -141,9 +146,9 @@ public enum TimelineBuilder {
                     for fr in frames {
                         guard let state = backup[fr.key] else { continue }
                         backupCounts[state, default: 0] += 1
-                        if var last = backupSegs.last, last.state == state, fr.time.timeIntervalSince(last.end) < breakGap {
-                            last.end = fr.time; last.frames += 1
-                            backupSegs[backupSegs.count - 1] = last
+                        if let i = backupSegs.indices.last, backupSegs[i].state == state,
+                           fr.time.timeIntervalSince(backupSegs[i].end) < breakGap {
+                            backupSegs[i].end = fr.time; backupSegs[i].frames += 1
                         } else {
                             backupSegs.append(BackupSegment(start: fr.time, end: fr.time, state: state, frames: 1))
                         }
@@ -166,13 +171,13 @@ public enum TimelineBuilder {
                         continue
                     }
                     let proxy = fr.coverage == .proxy ? 1 : 0
-                    let keys = fr.coverage == .unseen ? [fr.key] : []
-                    if var c = current {
-                        c.end = fr.time; c.frames += 1; c.proxies += proxy; c.uncheckedKeys += keys
-                        current = c
+                    if current != nil {
+                        // Mutated in place so `uncheckedKeys` isn't copied on every frame.
+                        current!.end = fr.time; current!.frames += 1; current!.proxies += proxy
+                        if fr.coverage == .unseen { current!.uncheckedKeys.append(fr.key) }
                     } else {
                         current = CardRequest(body: body, label: lane.label, start: fr.time, end: fr.time,
-                                              frames: 1, proxies: proxy, uncheckedKeys: keys)
+                                              frames: 1, proxies: proxy, uncheckedKeys: fr.coverage == .unseen ? [fr.key] : [])
                     }
                 }
                 if let c = current { requests.append(c) }
@@ -240,7 +245,7 @@ public enum GapDetector {
             }
         }
 
-        let calendar = Calendar.current
+        var days = DayCache()
         var found: [ShotSequence.Line: [FrameGap]] = [:]
         var steps: [ShotSequence.Line: (single: Int, jumps: Int)] = [:]
         for (run, map) in runs {
@@ -248,7 +253,7 @@ public enum GapDetector {
             for (prev, curr) in zip(sorted, sorted.dropFirst()) {
                 let missing = Int(curr.index - prev.index - 1)
                 guard missing <= longestGap,
-                      calendar.isDate(prev.realTime, inSameDayAs: curr.realTime),
+                      days.startOfDay(for: prev.realTime) == days.startOfDay(for: curr.realTime),
                       curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
                 if missing == 0 { steps[run.line, default: (0, 0)].single += 1; continue }
                 steps[run.line, default: (0, 0)].jumps += 1

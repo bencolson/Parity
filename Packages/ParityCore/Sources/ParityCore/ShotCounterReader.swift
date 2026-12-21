@@ -13,7 +13,7 @@ enum ShotCounterReader {
     static let extensions: Set<String> = ["nef", "arw", "raf", "iiq", "jpg", "jpeg"]
 
     static func inspect(url: URL) throws -> Inspection {
-        try inspect(FileReader(url: url))
+        try inspect(HeadPrefetchedSource(FileReader(url: url), count: CR3Inspector.headPrefetch))
     }
 
     static func inspect(_ src: ByteSource) throws -> Inspection {
