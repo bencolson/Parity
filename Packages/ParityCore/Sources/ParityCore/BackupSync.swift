@@ -607,13 +607,13 @@ enum BackupVolumeCheck {
 
     static func availableCapacity(at url: URL) -> UInt64? {
         let rv = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        if let important = rv?.volumeAvailableCapacityForImportantUsage, important >= 0 {
-            return UInt64(important)
-        }
-        if let cap = rv?.volumeAvailableCapacity, cap >= 0 {
-            return UInt64(cap)
-        }
-        return nil
+        return availableCapacity(important: rv?.volumeAvailableCapacityForImportantUsage, plain: rv?.volumeAvailableCapacity)
+    }
+
+    /// `important` adds what macOS could reclaim to the plain free space, so it should never be the smaller one.
+    /// It sometimes reads 0 on a drive with plenty free, which would refuse a backup that fits.
+    static func availableCapacity(important: Int64?, plain: Int?) -> UInt64? {
+        [important, plain.map(Int64.init)].compactMap { $0 }.filter { $0 >= 0 }.max().map(UInt64.init)
     }
 }
 

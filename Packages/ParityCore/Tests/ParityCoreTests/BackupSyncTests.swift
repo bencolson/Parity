@@ -815,6 +815,15 @@ struct BackupSyncTests {
         #expect((last?.estimatedSecondsRemaining ?? 0) > 0)
     }
 
+    /// macOS sometimes reports 0 bytes "for important usage" on a drive with space; that must not refuse a backup.
+    @Test func freeSpaceIgnoresAMistakenZeroButAFullDriveIsStillFull() {
+        #expect(BackupVolumeCheck.availableCapacity(important: 0, plain: 500) == 500)
+        #expect(BackupVolumeCheck.availableCapacity(important: 900, plain: 500) == 900)
+        #expect(BackupVolumeCheck.availableCapacity(important: nil, plain: 500) == 500)
+        #expect(BackupVolumeCheck.availableCapacity(important: 0, plain: 0) == 0)
+        #expect(BackupVolumeCheck.availableCapacity(important: nil, plain: nil) == nil)
+    }
+
     @Test func smallFileBatchPoolSingleReadMultiDriveFanoutAndOptionalCoWClone() throws {
         let tmp = try TempDir.make()
         defer { try? FileManager.default.removeItem(at: tmp) }
