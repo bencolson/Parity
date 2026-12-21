@@ -675,11 +675,16 @@ public enum BackupVerifier {
         var missing = 0
         var damaged = 0
 
-        // A copy damaged badly enough has no readable frame key: recognise it by its place in the session.
+        // A frame key includes the file size, so a cut-off copy never has its original's key: recognise it by
+        // its place in the session, or by camera and time. One written moments ago may still be arriving from
+        // another backup tool, so it isn't called damaged yet.
         func relativePath(_ f: SessionFile) -> String { f.relativeFolder + "/" + f.url.lastPathComponent }
-        let unidentifiedDamage = Set(backupSnapshot.files
-            .filter { $0.key == nil && $0.health != nil && $0.health != .intact }
-            .map(relativePath))
+        let damagedCopies = backupSnapshot.files.filter {
+            guard let health = $0.health, health != .intact, $0.bucket != .trash else { return false }
+            return now.timeIntervalSince($0.modified) >= settleWindow
+        }
+        let damagedPaths = Set(damagedCopies.map(relativePath))
+        let damagedMoments = Set(damagedCopies.compactMap { $0.key?.moment })
 
         for (key, primaryFile) in primaryByKey {
             let candidates = backupSnapshot.byKey[key] ?? []
@@ -687,7 +692,7 @@ public enum BackupVerifier {
                 matchedPairs.append((key.description, primaryFile, intact))
                 frames[key.description] = .copied
             } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated })
-                        || unidentifiedDamage.contains(relativePath(primaryFile)) {
+                        || damagedPaths.contains(relativePath(primaryFile)) || damagedMoments.contains(key.moment) {
                 damaged += 1
                 frames[key.description] = .problem
             } else {

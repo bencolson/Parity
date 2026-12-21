@@ -522,12 +522,20 @@ import Testing
         let before = BackupVerifier.check(primary: project, destination: dest, store: store)
         #expect(before.isComplete && before.hashCheckedCount == 0)
 
-        // A copy cut off before its frame can be identified is damaged, not "not copied yet".
+        // A cut-off copy is damaged, not "not copied yet": whether or not its header survived, and if renamed.
         let cutOff = backupCapture.appendingPathComponent("B_0002.CR3")
-        try bCorrupt.prefix(64).write(to: cutOff)
-        let broken = BackupVerifier.check(primary: project, destination: dest, store: store)
-        #expect(broken.damagedCount == 1 && broken.missingCount == 0)
-        #expect(broken.frames.values.sorted() == [.copied, .problem])
+        let renamed = backupCapture.appendingPathComponent("Renamed.CR3")
+        for (length, url) in [(64, cutOff), (600_000, cutOff), (600_000, renamed)] {
+            try? FileManager.default.removeItem(at: cutOff)
+            try bCorrupt.prefix(length).write(to: url)
+            let arriving = BackupVerifier.check(primary: project, destination: dest, store: store)
+            #expect(arriving.damagedCount == 0 && arriving.missingCount == 1) // may still be being written
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: url.path)
+            let broken = BackupVerifier.check(primary: project, destination: dest, store: store)
+            #expect(broken.damagedCount == 1 && broken.missingCount == 0)
+            #expect(broken.frames.values.sorted() == [.copied, .problem])
+        }
+        try FileManager.default.removeItem(at: renamed)
         try bCorrupt.write(to: cutOff)
         #expect(Set(before.frames.values) == [.copied])
 
