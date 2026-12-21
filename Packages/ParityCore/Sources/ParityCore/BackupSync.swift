@@ -525,6 +525,36 @@ public struct BackupSyncProgress: Sendable, Hashable {
     }
 }
 
+/// One entry of `BackupSyncResult.errors`, split up for display.
+public struct BackupIssue: Sendable, Hashable {
+    public var volumeName: String
+    /// File name, or nil when the problem isn't about one file.
+    public var file: String?
+    /// The file's folder within the session; nil at its top level.
+    public var folder: String?
+    public var reason: String
+
+    /// `error` is "relative/path: reason". Anything else is shown whole.
+    public init(volumeName: String, error: String) {
+        self.volumeName = volumeName
+        guard let split = error.range(of: ": ") else { reason = error; return }
+        let path = String(error[..<split.lowerBound])
+        guard !path.isEmpty, path.contains("/") || !(path as NSString).pathExtension.isEmpty else { reason = error; return }
+        file = (path as NSString).lastPathComponent
+        let parent = (path as NSString).deletingLastPathComponent
+        folder = parent.isEmpty ? nil : parent
+        reason = String(error[split.upperBound...])
+    }
+
+    /// Plain text, for the clipboard.
+    public static func text(_ issues: [BackupIssue]) -> String {
+        issues.map { i in
+            let path = [i.folder, i.file].compactMap { $0 }.joined(separator: "/")
+            return "\(i.volumeName): " + (path.isEmpty ? i.reason : "\(path)\n  \(i.reason)")
+        }.joined(separator: "\n")
+    }
+}
+
 public struct BackupSyncResult: Sendable, Hashable {
     public var destination: BackupDestination
     public var copiedCount: Int = 0
@@ -1551,6 +1581,16 @@ public enum BackupSyncer {
         return speed
     }
 
+    /// Logs a file that couldn't be backed up and describes it as "relative/path: reason" (see `BackupIssue`).
+    private static func failure(_ item: BackupSyncPlan.CopyItem, _ error: Error, plan: BackupSyncPlan, audit: AuditLog?) -> String {
+        var reason = error.localizedDescription
+        if case .sourceIO(_, ENOENT)? = error as? ParityError, FileManager.default.fileExists(atPath: plan.primaryRoot.path) {
+            reason = "Moved, renamed or deleted in the session while the backup was running. The next backup will pick up the change."
+        }
+        audit?.append(.init(action: "backup-error", source: item.sourceURL.path, destination: item.destinationURL.path, note: reason))
+        return "\(item.relativePath): \(reason)"
+    }
+
     private static func run(
         plan inputPlan: BackupSyncPlan,
         store: IndexStore?,
@@ -1754,7 +1794,7 @@ public enum BackupSyncer {
                         stagedPaths[i] = stageURL
                     } catch {
                         if checkDisconnected(error) { result.disconnected = true; result.finishedAt = Date(); return result }
-                        result.errors.append("Rename \(m.fromRelativePath): \(error.localizedDescription)")
+                        result.errors.append("\(m.fromRelativePath): Couldn't rename the backup copy. \(error.localizedDescription)")
                     }
                 }
             }
@@ -1792,7 +1832,7 @@ public enum BackupSyncer {
                         try? fm.moveItem(at: staged, to: m.fromDestinationURL)
                     }
                     if checkDisconnected(error) { result.disconnected = true; break }
-                    result.errors.append("Move \(m.fromRelativePath) → \(m.toRelativePath): \(error.localizedDescription)")
+                    result.errors.append("\(m.fromRelativePath): Couldn't move the backup copy to \(m.toRelativePath). \(error.localizedDescription)")
                 }
             }
             store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: manifestRemoves)
@@ -1910,9 +1950,7 @@ public enum BackupSyncer {
                                     note: "dest=\(plan.destination.volumeName)"))
             } catch {
                 if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                    destination: item.destinationURL.path, note: error.localizedDescription))
+                result.errors.append(failure(item, error, plan: plan, audit: audit))
             }
         }
         flushStoreBatches()
@@ -1996,7 +2034,7 @@ public enum BackupSyncer {
                             let disc = checkDisconnected(error)
                             box.lock.lock()
                             if disc { box.disconnected = true }
-                            else { box.errors.append("\(item.relativePath): \(error.localizedDescription)") }
+                            else { box.errors.append(failure(item, error, plan: plan, audit: audit)) }
                             box.lock.unlock()
                         }
                     }
@@ -2057,7 +2095,7 @@ public enum BackupSyncer {
                                 let disc = checkDisconnected(error)
                                 cbox.lock.lock()
                                 if disc { cbox.disconnected = true }
-                                else { cbox.errors.append("\(entry.item.relativePath): \(error.localizedDescription)") }
+                                else { cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit)) }
                                 cbox.lock.unlock()
                             }
                         }
@@ -2216,9 +2254,7 @@ public enum BackupSyncer {
                             }
                             continue
                         }
-                        result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                        audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                            destination: item.destinationURL.path, note: error.localizedDescription))
+                        result.errors.append(failure(item, error, plan: plan, audit: audit))
                         break
                     }
                 }
@@ -2237,9 +2273,7 @@ public enum BackupSyncer {
                 if checkDisconnected(error) {
                     result.disconnected = true
                 } else {
-                    result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                    audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                        destination: item.destinationURL.path, note: error.localizedDescription))
+                    result.errors.append(failure(item, error, plan: plan, audit: audit))
                 }
             }
             flushStoreBatches()
@@ -2275,7 +2309,7 @@ public enum BackupSyncer {
                 addProgressFiles(1)
             } catch {
                 if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append("Archive \(item.relativePath): \(error.localizedDescription)")
+                result.errors.append("\(item.relativePath): Couldn't archive the backup copy. \(error.localizedDescription)")
             }
         }
         store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: removedManifestPaths)
@@ -2696,7 +2730,8 @@ public enum BackupSyncer {
                         } else if interrupted {
                             fanoutBox.tallies[id, default: FanoutTally()].interrupted = true
                         } else if let err = lane.failedError {
-                            fanoutBox.tallies[id, default: FanoutTally()].errors.append("\(relPath): \(err.localizedDescription)")
+                            fanoutBox.tallies[id, default: FanoutTally()].errors.append(
+                                failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                             fanoutBox.handledByFanout[id, default: []].insert(relPath)
                         }
                         fanoutBox.lock.unlock()
@@ -2775,7 +2810,7 @@ public enum BackupSyncer {
                                 t.disconnected = true
                                 fanoutBox.deadLanes.insert(id)
                             } else {
-                                t.errors.append("\(relPath): \(err.localizedDescription)")
+                                t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                                 fanoutBox.handledByFanout[id, default: []].insert(relPath)
                             }
                             fanoutBox.tallies[id] = t
