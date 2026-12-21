@@ -495,8 +495,8 @@ public struct BackupSyncProgress: Sendable, Hashable {
     public var currentFile: String?
     public var bytesPerSecond: Double?
     public var estimatedSecondsRemaining: Double?
-    /// MB/s the drive has dropped to, while it's writing far below its normal speed.
-    public var slowedTo: Int?
+    /// Set while the drive is writing far below its normal speed.
+    public var slowDrive: SlowDrive?
 
     public init(
         destinationID: String,
@@ -509,7 +509,7 @@ public struct BackupSyncProgress: Sendable, Hashable {
         currentFile: String? = nil,
         bytesPerSecond: Double? = nil,
         estimatedSecondsRemaining: Double? = nil,
-        slowedTo: Int? = nil
+        slowDrive: SlowDrive? = nil
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
@@ -521,7 +521,7 @@ public struct BackupSyncProgress: Sendable, Hashable {
         self.currentFile = currentFile
         self.bytesPerSecond = bytesPerSecond
         self.estimatedSecondsRemaining = estimatedSecondsRemaining
-        self.slowedTo = slowedTo
+        self.slowDrive = slowDrive
     }
 }
 
@@ -1520,23 +1520,35 @@ public enum BackupSyncer {
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
-        let recorder = writeSpeedRecorder(for: inputPlan)
+        let recorder = writeSpeedRecorder(for: inputPlan, store: store)
         var result = run(
             plan: inputPlan, store: store, audit: audit, allowBulkRemoval: allowBulkRemoval,
             allowBackupOnlyArchive: allowBackupOnlyArchive, allowSubstantialChanges: allowSubstantialChanges,
             approval: approval, gate: gate, shouldStop: shouldStop, writeSpeed: recorder,
             throttleProgress: throttleProgress, progress: progress)
-        result.writeSpeed = recorder?.finish()
+        result.writeSpeed = finish(recorder, store: store)
         return result
     }
 
     /// nil for network shares: their writes land in memory first, so timing them says nothing about the drive.
-    private static func writeSpeedRecorder(for plan: BackupSyncPlan) -> WriteSpeedRecorder? {
+    private static func writeSpeedRecorder(for plan: BackupSyncPlan, store: IndexStore?) -> WriteSpeedRecorder? {
         guard plan.hasWork, plan.volumeProfile.tuningProfile(sourceWholeDiskID: plan.sourceProfile.wholeDiskID).largeFileUncached else { return nil }
         // Plain free space: `availableCapacity` adds what macOS could reclaim, which the drive still sees as used.
         let volume = BackupVolumeCheck.mountedVolume(for: plan.backupRoot)
-        let free = (try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
-        return WriteSpeedRecorder(freeBytes: free.map { UInt64(max(0, $0)) })
+        let values = try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey])
+        // The volume's own ID, so one drive is recognised across sessions, renames and ports.
+        let driveID = values?.volumeUUIDString ?? plan.destination.volumeUUID
+        return WriteSpeedRecorder(freeBytes: values?.volumeAvailableCapacity.map { UInt64(max(0, $0)) },
+                                  driveID: driveID, usual: driveID.flatMap { store?.usualWriteSpeed(driveID: $0) })
+    }
+
+    /// Ends the recording, remembering the drive's speed once enough was written to trust it.
+    private static func finish(_ recorder: WriteSpeedRecorder?, store: IndexStore?) -> WriteSpeed? {
+        guard let recorder, let speed = recorder.finish() else { return nil }
+        if let id = recorder.driveID, speed.samples.count >= WriteSpeed.slowSamples {
+            store?.recordWriteSpeed(driveID: id, speed.normal)
+        }
+        return speed
     }
 
     private static func run(
@@ -1637,7 +1649,7 @@ public enum BackupSyncer {
                 volumeName: plan.destination.volumeName,
                 filesTotal: totalFiles,
                 bytesTotal: totalBytes,
-                slowedTo: { writeSpeed?.slowedTo },
+                slowDrive: { writeSpeed?.slowDrive },
                 onSnapshot: cb
             )
         }
@@ -2430,7 +2442,7 @@ public enum BackupSyncer {
         let primaryGroups = Dictionary(grouping: runnable) { $0.primaryRoot.path }
         let fanoutBox = FanoutStateBox()
         // One recorder per drive for the whole run: shared files first, then the drive's own.
-        let fanoutSpeeds = Dictionary(runnable.map { ($0.destination.id, writeSpeedRecorder(for: $0)) }, uniquingKeysWith: { a, _ in a })
+        let fanoutSpeeds = Dictionary(runnable.map { ($0.destination.id, writeSpeedRecorder(for: $0, store: store)) }, uniquingKeysWith: { a, _ in a })
             .compactMapValues { $0 }
 
         for (_, groupPlans) in primaryGroups where groupPlans.count > 1 {
@@ -2470,7 +2482,7 @@ public enum BackupSyncer {
                         volumeName: p.destination.volumeName,
                         filesTotal: p.moves.count + p.copies.count + p.archives.count,
                         bytesTotal: p.totalBytesToCopy,
-                        slowedTo: { speed?.slowedTo },
+                        slowDrive: { speed?.slowDrive },
                         onSnapshot: progress
                     )
                     if throttleProgress { est.start() }
@@ -2813,7 +2825,7 @@ public enum BackupSyncer {
                     : BackupSyncResult(destination: p.destination)
             }
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
-            res.writeSpeed = fanoutSpeeds[id]?.finish()
+            res.writeSpeed = finish(fanoutSpeeds[id], store: store)
             if let tally {
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied

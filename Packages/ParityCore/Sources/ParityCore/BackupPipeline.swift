@@ -153,7 +153,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
     private let filesTotal: Int
     private let bytesTotal: UInt64
     private let alpha: Double = 0.25
-    private let slowedTo: @Sendable () -> Int?
+    private let slowDrive: @Sendable () -> SlowDrive?
     private let onSnapshot: @Sendable (BackupSyncProgress) -> Void
 
     private let lock = NSLock()
@@ -175,14 +175,14 @@ public final class ThroughputEstimator: @unchecked Sendable {
         volumeName: String,
         filesTotal: Int,
         bytesTotal: UInt64,
-        slowedTo: @escaping @Sendable () -> Int? = { nil },
+        slowDrive: @escaping @Sendable () -> SlowDrive? = { nil },
         onSnapshot: @escaping @Sendable (BackupSyncProgress) -> Void
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
         self.filesTotal = filesTotal
         self.bytesTotal = bytesTotal
-        self.slowedTo = slowedTo
+        self.slowDrive = slowDrive
         self.onSnapshot = onSnapshot
     }
 
@@ -230,7 +230,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
     public func tick() { tick(now: Date()) }
 
     func tick(now: Date) {
-        let slow = slowedTo()
+        let slow = slowDrive()
         lock.lock()
         let dt = now.timeIntervalSince(lastSampledAt)
         let curBytes = bytesDone
@@ -278,7 +278,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
             currentFile: curFile,
             bytesPerSecond: reportedRate,
             estimatedSecondsRemaining: eta,
-            slowedTo: isVerifyingTail ? nil : slow
+            slowDrive: isVerifyingTail ? nil : slow
         ))
     }
 }

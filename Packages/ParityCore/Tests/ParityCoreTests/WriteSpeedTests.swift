@@ -68,7 +68,7 @@ import Testing
 
     // MARK: Alert
 
-    /// Each write's effect on `slowedTo`, as (seconds of writing so far, value) whenever it changes.
+    /// Each write's effect on `slowDrive`, as (seconds of writing so far, value) whenever it changes.
     static func slowChanges(_ stretches: [(speed: Double, seconds: Double)]) -> [(at: Double, speed: Int?)] {
         let r = WriteSpeedRecorder()
         var t = 0.0, last: Int?, out: [(Double, Int?)] = []
@@ -76,8 +76,8 @@ import Testing
             let each = 8 / speed
             for _ in 0..<Int((seconds / each).rounded()) {
                 r.add(bytes: 8_000_000, seconds: each); t += each
-                if (r.slowedTo == nil) != (last == nil) { out.append((t, r.slowedTo)) }
-                last = r.slowedTo
+                if (r.slowDrive == nil) != (last == nil) { out.append((t, r.slowDrive?.speed)) }
+                last = r.slowDrive?.speed
             }
         }
         return out
@@ -100,15 +100,15 @@ import Testing
         #expect(Self.slowChanges([(120, 300)]).isEmpty)
     }
 
-    static func progress(_ id: String = "d", slowedTo: Int? = 55, left: Double? = 2_400) -> BackupSyncProgress {
+    static func progress(_ id: String = "d", slow: SlowDrive? = SlowDrive(speed: 55), left: Double? = 2_400) -> BackupSyncProgress {
         BackupSyncProgress(destinationID: id, volumeName: "Backup A", phase: "Copying files", filesDone: 1, filesTotal: 9,
-                           bytesDone: 1, bytesTotal: 9, estimatedSecondsRemaining: left, slowedTo: slowedTo)
+                           bytesDone: 1, bytesTotal: 9, estimatedSecondsRemaining: left, slowDrive: slow)
     }
 
     @Test func alertsOncePerDriveAndOnlyWhenItMatters() {
         var alerts = SlowDriveAlerts()
         let t = Date(timeIntervalSince1970: 1_000_000)
-        let none = [Self.progress(slowedTo: nil), Self.progress(left: nil), Self.progress(left: 60)].map { alerts.alert(for: $0, now: t) }
+        let none = [Self.progress(slow: nil), Self.progress(left: nil), Self.progress(left: 60)].map { alerts.alert(for: $0, now: t) }
         #expect(none == [nil, nil, nil])
         let first = alerts.alert(for: Self.progress(), now: t)
         #expect(first?.title == "Backup A Has Slowed Down")
@@ -123,21 +123,21 @@ import Testing
 
     /// Time left on a drive like the X9 above: based on the slow speed as soon as it's reported, and steady through bursts.
     @Test func timeLeftFollowsTheSlowSpeedAndIsSteadyThroughBursts() throws {
-        final class Box: @unchecked Sendable { var slow: Int?; var last: BackupSyncProgress? }
+        final class Box: @unchecked Sendable { var slow: SlowDrive?; var last: BackupSyncProgress? }
         let box = Box()
         let est = ThroughputEstimator(destinationID: "d", volumeName: "V", filesTotal: 1, bytesTotal: 300_000_000_000,
-                                      slowedTo: { box.slow }) { box.last = $0 }
+                                      slowDrive: { box.slow }) { box.last = $0 }
         var now = Date() + 1
         func write(_ speed: Double, seconds: Int) {
             for _ in 0..<seconds * 10 { est.addBytes(UInt64(speed * 100_000)); now += 0.1; est.tick(now: now) }
         }
         write(945, seconds: 100)
         write(55, seconds: 31)
-        #expect(box.last?.slowedTo == nil)
-        box.slow = 55
+        #expect(box.last?.slowDrive == nil)
+        box.slow = SlowDrive(speed: 55)
         write(55, seconds: 1)
         let first = try #require(box.last), firstRate = try #require(first.bytesPerSecond)
-        #expect(first.slowedTo == 55)
+        #expect(first.slowDrive?.speed == 55)
         #expect(abs(firstRate - 55_000_000) < 3_000_000)
 
         write(55, seconds: 120)
@@ -149,6 +149,82 @@ import Testing
         est.addBytes(300_000_000_000)
         now += 1
         est.tick(now: now)
-        #expect(box.last?.slowedTo == nil)
+        #expect(box.last?.slowDrive == nil)
+    }
+
+    // MARK: Remembered speeds
+
+    /// Writes at each speed for the given seconds and returns what the recorder says about the drive then.
+    static func slowDrive(usual: Int?, _ stretches: [(speed: Double, seconds: Double)]) -> SlowDrive? {
+        let r = WriteSpeedRecorder(usual: usual)
+        for (speed, seconds) in stretches {
+            for _ in 0..<Int((seconds * speed / 8).rounded()) { r.add(bytes: 8_000_000, seconds: 8 / speed) }
+        }
+        return r.slowDrive
+    }
+
+    /// A backup resumed while the cache is still full never sees the drive's normal speed.
+    @Test func driveSlowFromTheStartIsNoticedOnlyWhenItsUsualSpeedIsKnown() throws {
+        #expect(Self.slowDrive(usual: nil, [(55, 120)]) == nil)
+        #expect(Self.slowDrive(usual: 945, [(55, 20)]) == nil)
+        let s = try #require(Self.slowDrive(usual: 945, [(55, 60)]))
+        #expect(s.usual == 945)
+        #expect(abs(s.speed - 55) <= 3)
+        // It worked normally first, so it's an ordinary slowdown.
+        let later = try #require(Self.slowDrive(usual: 945, [(945, 60), (55, 60)]))
+        #expect(later.usual == nil)
+        #expect(Self.slowDrive(usual: 945, [(55, 60), (945, 60)]) == nil)
+    }
+
+    /// Two drives sharing a hub each get about half their usual speed. That isn't worth a warning.
+    @Test func sharingAHubIsNotSlow() {
+        #expect(Self.slowDrive(usual: 945, [(430, 300)]) == nil)
+    }
+
+    @Test func slowFromTheStartSaysSo() throws {
+        var alerts = SlowDriveAlerts()
+        let slow = SlowDrive(speed: 55, usual: 945)
+        let alert = alerts.alert(for: Self.progress(slow: slow))
+        #expect(alert?.title == "Backup A Is Slower Than Usual")
+        #expect(alert?.body == "It's writing at 55 MB/s, usually 945 MB/s. Its write cache may still be full, or it's on a slower cable or port. The backup is still running, with about 40 minutes left.")
+        #expect(slow.summary == "Drive is writing at 55 MB/s, usually 945 MB/s. Its write cache may still be full, or it's on a slower cable or port.")
+
+        #expect(WriteSpeed(samples: [Int](repeating: 55, count: 20), usual: 945).summary == "drive wrote at 55 MB/s, far below its usual 945 MB/s")
+        #expect(WriteSpeed(samples: [Int](repeating: 55, count: 20) + [Int](repeating: 945, count: 20)).summary == "drive wrote at 945 MB/s; started at 55 MB/s, for 100 s")
+    }
+
+    @Test func usualSpeedIsTheMedianOfRecentDaysBest() throws {
+        final class Clock: @unchecked Sendable { var day = 20_000.0 }
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let clock = Clock()
+        let open = { try IndexStore(directory: tmp, now: { Date(timeIntervalSince1970: clock.day * 86_400 + 100) }) }
+        var store = try open()
+        #expect(store.usualWriteSpeed(driveID: "A") == nil)
+
+        // The same day's slow runs don't count, nor does a slow day after a normal one.
+        store.recordWriteSpeed(driveID: "A", 945)
+        store.recordWriteSpeed(driveID: "A", 55)
+        store.recordWriteSpeed(driveID: "B", 437)
+        #expect(store.usualWriteSpeed(driveID: "A") == 945)
+        clock.day += 1
+        store.recordWriteSpeed(driveID: "A", 60)
+        #expect(store.usualWriteSpeed(driveID: "A") == 945)
+        #expect(store.usualWriteSpeed(driveID: "B") == 437)
+
+        // Kept across launches. A lasting change is accepted within a few days.
+        store = try open()
+        #expect(store.usualWriteSpeed(driveID: "A") == 945)
+        for _ in 0..<5 { clock.day += 1; store.recordWriteSpeed(driveID: "A", 400) }
+        #expect(store.usualWriteSpeed(driveID: "A") == 400)
+        // Only the last days are kept: the old 945 can't come back.
+        clock.day += 1
+        for _ in 0..<3 { store.recordWriteSpeed(driveID: "A", 410) }
+        #expect(store.usualWriteSpeed(driveID: "A") == 400)
+    }
+
+    @Test func logsWrittenBeforeUsualSpeedsStillLoad() throws {
+        let old = try JSONDecoder().decode(WriteSpeed.self, from: Data(#"{"samples":[437],"freeBytes":9}"#.utf8))
+        #expect(old == WriteSpeed(samples: [437], freeBytes: 9))
     }
 }
