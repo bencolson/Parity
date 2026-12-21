@@ -903,10 +903,11 @@ final class AppModel {
         let mb = Double(r.bytesCopied) / 1_000_000
         if seconds >= 1 {
             note += String(format: "; %.0f s", seconds)
-            if mb >= 1 { note += String(format: ", %.0f MB/s", mb / seconds) }
+            if mb >= 1 { note += String(format: ", %.0f MB/s overall", mb / seconds) }
         }
+        if let speed = r.writeSpeed?.summary { note += "; " + speed }
         return AuditLog.Entry(action: "backup-run-end", destination: (plan?.backupRoot ?? r.destination.backupURL).path,
-                              note: note, bytes: r.bytesCopied > 0 ? r.bytesCopied : nil)
+                              note: note, bytes: r.bytesCopied > 0 ? r.bytesCopied : nil, writeSpeed: r.writeSpeed)
     }
 
     /// Configured active destinations opted into Sync mode.

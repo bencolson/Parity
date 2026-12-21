@@ -739,13 +739,15 @@ public final class AuditLog: @unchecked Sendable {
         public var note: String?
         /// Bytes written, where the operation copied data.
         public var bytes: UInt64?
+        /// Finished backup runs only.
+        public var writeSpeed: WriteSpeed?
 
         public init(at: Date = Date(), action: String, cardID: String? = nil, source: String? = nil,
                     destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil,
-                    bytes: UInt64? = nil) {
+                    bytes: UInt64? = nil, writeSpeed: WriteSpeed? = nil) {
             self.at = at; self.action = action; self.cardID = cardID; self.source = source
             self.destination = destination; self.frameKey = frameKey; self.xxh64 = xxh64; self.note = note
-            self.bytes = bytes
+            self.bytes = bytes; self.writeSpeed = writeSpeed
         }
     }
 
