@@ -72,10 +72,18 @@ struct DayTimelineView: View {
     @ViewBuilder
     private func backupBadge(_ lane: BodyLane) -> some View {
         let problems = lane.backupCounts[.problem, default: 0]
+        let notCopied = lane.backupCounts[.notCopied, default: 0]
+        let partial = lane.backupCounts[.notOnEveryDrive, default: 0]
         let copied = lane.backupCounts[.copied, default: 0]
         if problems > 0 {
-            Label("\(problems.formatted()) not backed up", systemImage: "externaldrive.badge.exclamationmark")
+            Label("\(problems.formatted()) backup \(problems == 1 ? "problem" : "problems")", systemImage: "externaldrive.badge.exclamationmark")
+                .foregroundStyle(.red)
+        } else if notCopied > 0 {
+            Label("\(notCopied.formatted()) not backed up", systemImage: "externaldrive.badge.exclamationmark")
                 .foregroundStyle(.orange)
+        } else if partial > 0 {
+            Label("\(partial.formatted()) not on every drive", systemImage: "externaldrive")
+                .foregroundStyle(.secondary)
         } else if copied == 0 {
             Label("Checksums match", systemImage: "externaldrive.badge.checkmark")
                 .foregroundStyle(.green)
@@ -86,7 +94,7 @@ struct DayTimelineView: View {
     }
 
     private func backupHelp(_ lane: BodyLane) -> String {
-        let names: [BackupFrameState: String] = [.checksumVerified: "checksum match", .copied: "copied, not checksummed", .problem: "missing, damaged or mismatched"]
+        let names: [BackupFrameState: String] = [.checksumVerified: "checksum match", .copied: "copied, not checksummed", .notOnEveryDrive: "copied, but not to every drive yet", .notCopied: "not copied yet", .problem: "damaged, unreadable or mismatched"]
         let lines = lane.backupSegments.map { "\(Fmt.range($0.start, $0.end)): \(names[$0.state]!) (\($0.frames.formatted()))" }
         return (["Backup"] + lines).joined(separator: "\n")
     }

@@ -122,9 +122,8 @@ final class AppModel {
     var backupSyncPaused = false
     var backupPermissionDenied = false
     /// Outcome of the last checksum run ("All 1,823 checksums match").
-    var backupVerifyResult: String?
+    var backupVerifyResult: BackupChecksumSummary?
     var backupVerifyResultAt: Date?
-    var backupVerifyPaused = false
     private var notifiedBackupMismatches = 0
     private var slowDriveAlerts = SlowDriveAlerts()
     var backupVerifyProgress: (destinationID: String, volumeName: String, done: Int, total: Int)?
@@ -1414,10 +1413,16 @@ final class AppModel {
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
             Self.logChecksumRun(connected, audit: AuditLog(directory: Self.supportDirectory))
-            backupVerifyResult = Self.verifyResult(connected)
+            backupVerifyResult = BackupChecksumSummary(connected)
             backupVerifyResultAt = Date()
-            backupVerifyPaused = connected.contains(where: \.hashInterrupted)
             notifyBackupProblems(connected)
+        } else if let last = backupVerifyResult {
+            // The row is hidden while a backup runs; don't bring back a problem the backup has fixed.
+            let updated = last.updated(for: statuses)
+            if updated != last {
+                backupVerifyResult = updated
+                backupVerifyResultAt = Date()
+            }
         }
         refreshDerived()
     }
@@ -1449,23 +1454,6 @@ final class AppModel {
                                    note: "\(s.hashMismatchCount) CR3 \(s.hashMismatchCount == 1 ? "frame differs" : "frames differ") from the session; the next sync replaces them"))
             }
         }
-    }
-
-    /// One-line outcome of a checksum run, shown until the next one.
-    static func verifyResult(_ statuses: [BackupStatus]) -> String? {
-        guard !statuses.isEmpty else { return nil }
-        if statuses.contains(where: \.hashInterrupted) {
-            let pending = statuses.reduce(0) { $0 + $1.checksumPendingCount }
-            return "Paused while shooting · \(pending.formatted()) \(pending == 1 ? "file" : "files") left to check"
-        }
-        let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
-        let unreadable = statuses.reduce(0) { $0 + $1.hashReadErrorCount }
-        if unreadable > 0 { return "\(unreadable.formatted()) \(unreadable == 1 ? "file" : "files") couldn't be read; will retry" }
-        let problems = statuses.reduce(0) { $0 + $1.missingCount + $1.damagedCount }
-        let checked = statuses.reduce(0) { $0 + $1.checksumCheckedCount }
-        if mismatches > 0 { return "\(mismatches.formatted()) \(mismatches == 1 ? "checksum does" : "checksums do") not match" }
-        if problems > 0 { return "Checksums match, but \(problems.formatted()) \(problems == 1 ? "frame is" : "frames are") missing or damaged on backup" }
-        return "All \(checked.formatted()) checksums match"
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {

@@ -370,10 +370,69 @@ public enum BackupFrameState: Int, Sendable, Hashable, Comparable {
     case checksumVerified
     /// Backup copy is present and structurally intact; checksum not compared yet.
     case copied
-    /// Backup copy is missing, damaged, or its checksum didn't match.
+    /// Copied to at least one connected backup but not to all of them. Only `combinedFrames` produces this.
+    case notOnEveryDrive
+    /// No copy on this backup yet. Normal on a new drive, or for frames shot since the last sync.
+    case notCopied
+    /// There is a backup copy, but it's damaged, unreadable, or its checksum didn't match.
     case problem
 
     public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// One-line outcome of a checksum run. It covers only copies that exist: frames not copied yet are
+/// reported by the drive's own count, and never as a problem here.
+public struct BackupChecksumSummary: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case matched, paused, mismatched, unreadable, damaged
+    }
+
+    public var kind: Kind
+    public var text: String
+    public var isProblem: Bool { kind != .matched && kind != .paused }
+
+    /// nil when no drive is connected or there was nothing to compare.
+    public init?(_ statuses: [BackupStatus]) {
+        let connected = statuses.filter(\.isConnected)
+        func total(_ count: (BackupStatus) -> Int) -> Int { connected.reduce(0) { $0 + count($1) } }
+        func files(_ n: Int) -> String { "\(n.formatted()) \(n == 1 ? "file" : "files")" }
+
+        let mismatched = total(\.checksumMismatchCount), unreadable = total(\.hashReadErrorCount)
+        let damaged = total(\.damagedCount), pending = total(\.checksumPendingCount), checked = total(\.checksumCheckedCount)
+        if mismatched > 0 {
+            kind = .mismatched
+            text = "\(mismatched.formatted()) \(mismatched == 1 ? "checksum does" : "checksums do") not match"
+        } else if unreadable > 0 {
+            kind = .unreadable
+            text = "\(files(unreadable)) couldn't be read; will retry"
+        } else if damaged > 0 {
+            kind = .damaged
+            text = "\(damaged.formatted()) backup \(damaged == 1 ? "copy is" : "copies are") damaged"
+        } else if connected.contains(where: \.hashInterrupted) {
+            kind = .paused
+            text = "Paused while shooting · \(files(pending)) left to check"
+        } else if checked > 0 {
+            kind = .matched
+            text = pending == 0
+                ? "All \(checked.formatted()) checksums match"
+                : "\(checked.formatted()) \(checked == 1 ? "checksum matches" : "checksums match") · \(files(pending)) left to check"
+        } else {
+            return nil
+        }
+    }
+
+    /// The summary to show after a refresh that compared nothing itself. A sync replaces bad copies and
+    /// verifies what it writes, so an earlier problem must not outlive its cause.
+    public func updated(for statuses: [BackupStatus]) -> BackupChecksumSummary? {
+        switch kind {
+        case .mismatched, .damaged:
+            return BackupChecksumSummary(statuses)
+        case .paused:
+            return statuses.contains { $0.isConnected && $0.checksumPendingCount > 0 } ? self : BackupChecksumSummary(statuses)
+        case .matched, .unreadable:  // read errors aren't stored, so only another run can clear them
+            return self
+        }
+    }
 }
 
 public enum BackupDiscovery {
@@ -584,7 +643,7 @@ public enum BackupVerifier {
                 hashCheckedCount: 0,
                 hashMismatchCount: 0,
                 checkedAt: now,
-                frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .problem) })
+                frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .notCopied) })
             )
         }
 
@@ -626,7 +685,7 @@ public enum BackupVerifier {
                 frames[key.description] = .problem
             } else {
                 missing += 1
-                frames[key.description] = .problem
+                frames[key.description] = .notCopied
             }
         }
 
@@ -810,9 +869,14 @@ public enum BackupVerifier {
     public static func combinedFrames(_ statuses: [BackupStatus]) -> [String: BackupFrameState] {
         var out: [String: BackupFrameState] = [:]
         for s in statuses where s.isConnected {
-            for (k, v) in s.frames { out[k] = max(out[k] ?? v, v) }
+            for (k, v) in s.frames { out[k] = out[k].map { combine($0, v) } ?? v }
         }
         return out
+    }
+
+    /// The weaker of two copies, except that a frame another drive already holds isn't "not copied".
+    private static func combine(_ a: BackupFrameState, _ b: BackupFrameState) -> BackupFrameState {
+        max(a, b) == .notCopied && min(a, b) != .notCopied ? .notOnEveryDrive : max(a, b)
     }
 }
 

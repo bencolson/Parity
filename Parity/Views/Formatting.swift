@@ -81,7 +81,9 @@ extension BackupFrameState {
         switch self {
         case .checksumVerified: return .green
         case .copied: return Color.secondary.opacity(0.35)
-        case .problem: return .orange
+        case .notOnEveryDrive: return .yellow
+        case .notCopied: return .orange
+        case .problem: return .red
         }
     }
 }

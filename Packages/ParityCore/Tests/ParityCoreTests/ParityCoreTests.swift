@@ -439,6 +439,8 @@ import Testing
         #expect(partial.primaryCR3Count == 2)
         #expect(partial.matchedCount == 1)
         #expect(partial.missingCount == 1)
+        #expect(partial.frames.values.filter { $0 == .notCopied }.count == 1)
+        #expect(!partial.frames.values.contains(.problem)) // not copied yet isn't damage
         #expect(!partial.isComplete)
 
         // Copy second file -> complete & xxHash64 verified.
