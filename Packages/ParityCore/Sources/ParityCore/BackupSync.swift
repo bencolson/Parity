@@ -132,6 +132,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Also write the human-readable transfer log into `<BackupSession>/_Parity/Logs/yyyy-MM-dd/`, so the
     /// record of what was copied travels with the drive.
     public var writesLogsToBackup: Bool = true
+    /// Copy settings chosen by the user in place of the automatic ones.
+    public var tuning = IoTuningOverrides()
 
     public init(
         archiveRemovedFiles: Bool = true,
@@ -175,6 +177,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
 public enum BackupPreflightIssue: Sendable, Hashable {
     case driveNotConnected
     case destinationFolderMissing
+    /// The backup is set to a whole drive, so everything else on it would count as removed from the session.
+    case destinationIsWholeDrive
     case volumeUUIDMismatch(expected: String, actual: String)
     case destinationOpenInCaptureOne
     case permissionDenied(String)
@@ -188,6 +192,8 @@ public enum BackupPreflightIssue: Sendable, Hashable {
             return "Backup drive is not connected."
         case .destinationFolderMissing:
             return "Backup folder is missing on the mounted drive (it may have been moved or renamed)."
+        case .destinationIsWholeDrive:
+            return "This backup is set to the whole drive, so Parity won't sync to it. Remove it in Settings › Backups and add the drive again to use a folder for this session."
         case .volumeUUIDMismatch:
             return "A different drive with the same name is mounted. Reconnect the original backup drive."
         case .destinationOpenInCaptureOne:
@@ -731,6 +737,11 @@ public enum BackupPlanner {
         }
 
         let backupRoot = dstExists ? rawBackupRoot.resolvingSymlinksInPath() : rawBackupRoot
+
+        // A sync mirrors the session, archiving whatever else is there: never point that at a whole drive.
+        if BackupDiscovery.isVolumeRoot(backupRoot) {
+            return fail(.destinationIsWholeDrive)
+        }
 
         // 5. Refuse to write into a backup session currently open in Capture One.
         if let openURL = openCaptureOneSessionURL?.standardizedFileURL.resolvingSymlinksInPath(),
@@ -1562,7 +1573,7 @@ public enum BackupSyncer {
 
     /// nil for network shares: their writes land in memory first, so timing them says nothing about the drive.
     private static func writeSpeedRecorder(for plan: BackupSyncPlan, store: IndexStore?) -> WriteSpeedRecorder? {
-        guard plan.hasWork, plan.volumeProfile.tuningProfile(sourceWholeDiskID: plan.sourceProfile.wholeDiskID).largeFileUncached else { return nil }
+        guard plan.hasWork, plan.tuning.largeFileUncached else { return nil }
         // Plain free space: `availableCapacity` adds what macOS could reclaim, which the drive still sees as used.
         let volume = BackupVolumeCheck.mountedVolume(for: plan.backupRoot)
         let values = try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey])
@@ -1663,7 +1674,7 @@ public enum BackupSyncer {
 
         let fm = FileManager.default
         let backupRoot = plan.backupRoot
-        let tuning = plan.volumeProfile.tuningProfile(sourceWholeDiskID: plan.sourceProfile.wholeDiskID)
+        let tuning = plan.tuning
 
         // Ensure backup root exists (for newly approved folder suggestions).
         if !fm.fileExists(atPath: backupRoot.path) {
@@ -2483,7 +2494,7 @@ public enum BackupSyncer {
             // Map relativePath -> [(plan, copyItem)]
             var byRelPath: [String: [(plan: BackupSyncPlan, item: BackupSyncPlan.CopyItem)]] = [:]
             for p in groupPlans {
-                let tuning = p.volumeProfile.tuningProfile(sourceWholeDiskID: p.sourceProfile.wholeDiskID)
+                let tuning = p.tuning
                 for c in p.copies where !c.isSQLiteSessionDB
                     && c.sourceSize >= tuning.smallFileThresholdBytes
                     && c.bytesRemaining == c.sourceSize {
@@ -2497,7 +2508,7 @@ public enum BackupSyncer {
 
             guard !sharedEntries.isEmpty else { continue }
 
-            let slabBytes = groupPlans.map { $0.volumeProfile.tuningProfile(sourceWholeDiskID: $0.sourceProfile.wholeDiskID).slabBytes }.min() ?? (4 << 20)
+            let slabBytes = groupPlans.map { $0.tuning.slabBytes }.min() ?? (4 << 20)
             let maxSharedSize = sharedEntries.compactMap { $0.value.first?.item.sourceSize }.max() ?? 0
             let activeSlab = maxSharedSize >= (32 << 20) ? slabBytes : min(slabBytes, 4 << 20)
             let slabPool = AlignedSlabPool(slabBytes: activeSlab, slabCount: 4)
@@ -2592,7 +2603,7 @@ public enum BackupSyncer {
 
                 var lanes: [LaneState] = []
                 for t in liveTargets {
-                    let tuning = t.plan.volumeProfile.tuningProfile(sourceWholeDiskID: t.plan.sourceProfile.wholeDiskID)
+                    let tuning = t.plan.tuning
                     let tmpURL = t.item.destinationURL.deletingLastPathComponent()
                         .appendingPathComponent(".\(t.item.destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
                     let lane = LaneState(plan: t.plan, item: t.item, tuning: tuning, tmpURL: tmpURL)

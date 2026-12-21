@@ -864,6 +864,7 @@ final class AppModel {
             archiveReplacedFiles: settings.archiveReplacedBackupFiles
         )
         policy.writesLogsToBackup = settings.keepTransferLogsOnBackups
+        policy.tuning = settings.syncTuning
         return policy
     }
 
@@ -1518,25 +1519,51 @@ final class AppModel {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Add Backup"
-        panel.message = "Select the backup copy of \(session.name) on an external drive."
+        panel.message = "Choose a drive or folder for the backup of \(session.name). Parity uses the “\(session.name)” folder inside it."
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let target = SessionLocator.session(containing: url)?.url ?? url
-        guard target.standardizedFileURL != session.url.standardizedFileURL else { return }
+        Task { await addBackupDestination(for: session, in: url) }
+    }
+
+    private func addBackupDestination(for session: SessionRef, in chosen: URL) async {
+        let target = await Task.detached(priority: .userInitiated) {
+            BackupDiscovery.backupFolder(for: session, in: chosen)
+        }.value
+        guard target.resolvingSymlinksInPath() != session.url else {
+            Self.showBackupAlert("That’s where \(session.name) itself is stored", "Choose a different drive or folder for the backup.")
+            return
+        }
+        let isNew = !FileManager.default.fileExists(atPath: target.path)
+        if isNew {
+            do {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            } catch {
+                Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
+                return
+            }
+        }
         let rv = try? target.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
-        let volName = rv?.volumeName ?? target.lastPathComponent
         let dest = BackupDestination(
             primarySessionID: session.id,
             backupURL: target,
-            volumeName: volName,
+            volumeName: rv?.volumeName ?? target.lastPathComponent,
             volumeUUID: rv?.volumeUUIDString,
-            syncMode: .verifyOnly
+            // There is nothing to verify in a folder that was just created.
+            syncMode: isNew ? .sync : .verifyOnly
         )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
-        Task { await refreshBackups(verifyHash: false) }
+        await refreshBackups(verifyHash: false)
+        if isNew { await previewBackupSync() }
+    }
+
+    private static func showBackupAlert(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {

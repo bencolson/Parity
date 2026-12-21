@@ -38,6 +38,49 @@ public struct IoTuningProfile: Sendable, Hashable {
     }
 }
 
+/// User choices that replace parts of the automatic `IoTuningProfile` on every drive. nil keeps the automatic
+/// value. These change speed only: every copy is still flushed, read back and checksum-verified.
+public struct IoTuningOverrides: Sendable, Hashable {
+    /// Files from this size up can resume after an interruption, which the small-file path doesn't do.
+    public static let maxSmallFileThresholdBytes: UInt64 = 4 << 20
+
+    public var smallFileThresholdBytes: UInt64?
+    public var smallFileWorkers: Int?
+    public var smallFileFlushBatch: Int?
+    public var slabBytes: Int?
+    public var pipelineVerification: Bool?
+
+    public init(smallFileThresholdBytes: UInt64? = nil, smallFileWorkers: Int? = nil, smallFileFlushBatch: Int? = nil,
+                slabBytes: Int? = nil, pipelineVerification: Bool? = nil) {
+        self.smallFileThresholdBytes = smallFileThresholdBytes
+        self.smallFileWorkers = smallFileWorkers
+        self.smallFileFlushBatch = smallFileFlushBatch
+        self.slabBytes = slabBytes
+        self.pipelineVerification = pipelineVerification
+    }
+
+    public func applied(to p: IoTuningProfile) -> IoTuningProfile {
+        IoTuningProfile(
+            slabBytes: min(slabBytes ?? p.slabBytes, 64 << 20),
+            ringSlabCount: p.ringSlabCount,
+            smallFileThresholdBytes: min(smallFileThresholdBytes ?? p.smallFileThresholdBytes, Self.maxSmallFileThresholdBytes),
+            largeFileUncached: p.largeFileUncached,
+            useReadAhead: p.useReadAhead,
+            usePreallocate: p.usePreallocate,
+            smallFileWorkers: min(smallFileWorkers ?? p.smallFileWorkers, 16),
+            smallFileFlushBatch: smallFileFlushBatch ?? p.smallFileFlushBatch,
+            pipelineVerification: pipelineVerification ?? p.pipelineVerification
+        )
+    }
+}
+
+extension BackupSyncPlan {
+    /// How this plan's files are copied: tuned for the drive, with the user's overrides on top.
+    public var tuning: IoTuningProfile {
+        policy.tuning.applied(to: volumeProfile.tuningProfile(sourceWholeDiskID: sourceProfile.wholeDiskID))
+    }
+}
+
 // MARK: - Page-Aligned Zero-Allocation Slab Pool
 
 /// A reference-counted page-aligned raw memory slab managed by `AlignedSlabPool`.
