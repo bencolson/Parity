@@ -6,6 +6,9 @@ public enum Coverage: Int, Sendable, Comparable {
     /// Session copy is intact, but the card that held it was wiped before Parity saw it and the
     /// operator chose to skip verification.
     case waived
+    /// Session copy is intact and hasn't been seen on a card, in a session whose card verification is
+    /// turned off.
+    case exempt
     /// Session copy is intact but no scanned card has held this frame yet.
     case unseen
     /// Session only holds a crxp proxy (or a damaged copy).
@@ -47,6 +50,7 @@ public struct BodyLane: Sendable, Identifiable, Hashable {
     public var proxies: Int
     public var unseen: Int
     public var waived: Int
+    public var exempt = 0
     /// Backup state of this lane's frames; empty when none of them belongs to a session with a
     /// connected backup.
     public var backupSegments: [BackupSegment] = []
@@ -63,6 +67,7 @@ public struct DayTimeline: Sendable, Identifiable, Hashable {
     public var proxies: Int { lanes.reduce(0) { $0 + $1.proxies } }
     public var unseen: Int { lanes.reduce(0) { $0 + $1.unseen } }
     public var waived: Int { lanes.reduce(0) { $0 + $1.waived } }
+    public var exempt: Int { lanes.reduce(0) { $0 + $1.exempt } }
     public var hasBackups: Bool { lanes.contains { !$0.backupSegments.isEmpty } }
 }
 
@@ -88,10 +93,12 @@ public enum TimelineBuilder {
     /// - seen: frame keys found on any card scanned so far.
     /// - available: frame keys on cards mounted right now (never requested — they're actionable already).
     /// - waived: frame keys whose card was wiped unverified; they stop being requested.
+    /// - exemptSessions: sessions with card verification turned off. Their intact frames are never requested;
+    ///   incomplete ones still are.
     /// - backup: each frame's weakest state across connected backups (see `BackupVerifier.combinedFrames`).
     /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
     public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
-                             waived: Set<String> = [], backup: [String: BackupFrameState] = [:],
+                             waived: Set<String> = [], exemptSessions: Set<String> = [], backup: [String: BackupFrameState] = [:],
                              proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
         struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String; var url: URL }
         var dayCache = DayCache()
@@ -112,7 +119,9 @@ public enum TimelineBuilder {
             let cov: Coverage
             if f.health == .intact || isInFlightProxy {
                 let id = k.description
-                cov = seen.contains(id) ? .verified : waived.contains(id) ? .waived : .unseen
+                cov = seen.contains(id) ? .verified
+                    : exemptSessions.contains(f.session.id) ? .exempt
+                    : waived.contains(id) ? .waived : .unseen
             } else {
                 cov = .proxy
             }
@@ -158,6 +167,7 @@ public enum TimelineBuilder {
                                     proxies: frames.filter { $0.coverage == .proxy }.count,
                                     unseen: frames.filter { $0.coverage == .unseen }.count,
                                     waived: frames.filter { $0.coverage == .waived }.count)
+                lane.exempt = frames.filter { $0.coverage == .exempt }.count
                 lane.backupSegments = backupSegs
                 lane.backupCounts = backupCounts
                 lanes.append(lane)
@@ -165,7 +175,7 @@ public enum TimelineBuilder {
                 // Merge consecutive frames still needing a card into one request.
                 var current: CardRequest?
                 for fr in frames {
-                    let settled = fr.coverage == .verified || fr.coverage == .waived
+                    let settled = fr.coverage == .verified || fr.coverage == .waived || fr.coverage == .exempt
                     if settled || fr.available {
                         if settled, let c = current { requests.append(c); current = nil }
                         continue

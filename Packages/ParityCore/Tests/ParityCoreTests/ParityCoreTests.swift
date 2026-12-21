@@ -273,6 +273,43 @@ import Testing
         #expect(proxy.revealTarget?.folder.lastPathComponent == "StudioA")
     }
 
+    @Test func sessionWithoutCardVerificationAsksOnlyForIncompleteFrames() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let project = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let before = TimelineBuilder.build(project, seen: [])
+        let unchecked = before.requests.flatMap(\.uncheckedKeys)
+        let sessions = Set(project.sessions.map(\.id))
+
+        // Applies over ranges already skipped one by one.
+        let after = TimelineBuilder.build(project, seen: [], waived: [unchecked[0]], exemptSessions: sessions)
+        #expect(after.days[0].unseen == 0 && after.days[0].waived == 0)
+        #expect(after.days[0].exempt == unchecked.count)
+        #expect(after.days[0].proxies == before.days[0].proxies)
+        #expect(after.requests.reduce(0) { $0 + $1.frames } == before.days[0].proxies)
+        let notes = WrapNotes.format(project: project, days: after.days, gaps: [], resolutions: [:], backups: [])
+        #expect(notes.contains("total · card verification skipped"))
+        #expect(!notes.contains("verified on cards") && !notes.contains("not verified") && !notes.contains("unchecked"))
+
+        // A frame that has been seen on a card still counts as verified.
+        let seen = TimelineBuilder.build(project, seen: [unchecked[0]], exemptSessions: sessions)
+        #expect(seen.days[0].exempt == unchecked.count - 1)
+        #expect(WrapNotes.format(project: project, days: seen.days, gaps: [], resolutions: [:], backups: [])
+            .contains("1 verified on cards · card verification skipped"))
+
+        // Other sessions are unaffected.
+        #expect(TimelineBuilder.build(project, seen: [], exemptSessions: ["/Other"]).days == before.days)
+    }
+
+    @Test func cardVerificationChoicePersistsPerSession() throws {
+        let dir = try TempDir.make()
+        try IndexStore(directory: dir).setCardChecksSkipped(true, sessionIDs: ["/A", "/B"])
+        let reopened = try IndexStore(directory: dir)
+        #expect(reopened.cardCheckExemptSessions() == ["/A", "/B"])
+        reopened.setCardChecksSkipped(false, sessionIDs: ["/A"])
+        #expect(reopened.cardCheckExemptSessions() == ["/B"])
+        #expect(try IndexStore(directory: dir).cardCheckExemptSessions() == ["/B"])
+    }
+
     @Test func waivedResolutionsPersistAndRestore() throws {
         let dir = try TempDir.make()
         do {
@@ -484,6 +521,14 @@ import Testing
 
         let before = BackupVerifier.check(primary: project, destination: dest, store: store)
         #expect(before.isComplete && before.hashCheckedCount == 0)
+
+        // A copy cut off before its frame can be identified is damaged, not "not copied yet".
+        let cutOff = backupCapture.appendingPathComponent("B_0002.CR3")
+        try bCorrupt.prefix(64).write(to: cutOff)
+        let broken = BackupVerifier.check(primary: project, destination: dest, store: store)
+        #expect(broken.damagedCount == 1 && broken.missingCount == 0)
+        #expect(broken.frames.values.sorted() == [.copied, .problem])
+        try bCorrupt.write(to: cutOff)
         #expect(Set(before.frames.values) == [.copied])
 
         let hashed = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: true)

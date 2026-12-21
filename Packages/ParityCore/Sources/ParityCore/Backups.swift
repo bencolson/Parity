@@ -675,12 +675,19 @@ public enum BackupVerifier {
         var missing = 0
         var damaged = 0
 
+        // A copy damaged badly enough has no readable frame key: recognise it by its place in the session.
+        func relativePath(_ f: SessionFile) -> String { f.relativeFolder + "/" + f.url.lastPathComponent }
+        let unidentifiedDamage = Set(backupSnapshot.files
+            .filter { $0.key == nil && $0.health != nil && $0.health != .intact }
+            .map(relativePath))
+
         for (key, primaryFile) in primaryByKey {
             let candidates = backupSnapshot.byKey[key] ?? []
             if let intact = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
                 matchedPairs.append((key.description, primaryFile, intact))
                 frames[key.description] = .copied
-            } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated }) {
+            } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated })
+                        || unidentifiedDamage.contains(relativePath(primaryFile)) {
                 damaged += 1
                 frames[key.description] = .problem
             } else {
@@ -904,12 +911,20 @@ public enum WrapNotes {
         // Frame counts
         let totalFrames = days.reduce(0) { $0 + $1.frames }
         let waivedFrames = days.reduce(0) { $0 + $1.waived }
-        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies } - waivedFrames
+        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies + $1.exempt } - waivedFrames
+        let exemptFrames = days.reduce(0) { $0 + $1.exempt }
         let uncheckedFrames = days.reduce(0) { $0 + $1.unseen }
         let settledProxies = project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) > proxyGracePeriod }.count
         let trashedCount = project.files.filter { $0.bucket == .trash && $0.health == .intact }.count
 
-        var frameLine = "Frames: \(totalFrames.formatted()) total · \(verifiedFrames.formatted()) verified on cards"
+        var frameLine = "Frames: \(totalFrames.formatted()) total"
+        if verifiedFrames > 0 || exemptFrames == 0 { frameLine += " · \(verifiedFrames.formatted()) verified on cards" }
+        if exemptFrames > 0 {
+            // Name the count only when other sessions here are still being verified.
+            frameLine += uncheckedFrames + waivedFrames > 0
+                ? " · \(exemptFrames.formatted()) with card verification skipped"
+                : " · card verification skipped"
+        }
         if uncheckedFrames > 0 { frameLine += " · \(uncheckedFrames.formatted()) unchecked" }
         if waivedFrames > 0 { frameLine += " · \(waivedFrames.formatted()) not verified (card wiped)" }
         if trashedCount > 0 { frameLine += " · \(trashedCount.formatted()) in Trash" }

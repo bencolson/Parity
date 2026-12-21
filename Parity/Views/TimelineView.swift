@@ -20,7 +20,7 @@ struct DayTimelineView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                         .monospacedDigit()
-                } else if day.unseen == 0 && day.waived == 0 {
+                } else if day.unseen == 0 && day.waived == 0 && day.exempt == 0 {
                     Label("Verified", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
@@ -111,6 +111,7 @@ private extension Coverage {
         switch self {
         case .verified: return "verified"
         case .waived: return "skipped (card wiped)"
+        case .exempt: return "card verification skipped"
         case .unseen: return "unchecked"
         case .proxy: return "incomplete"
         }

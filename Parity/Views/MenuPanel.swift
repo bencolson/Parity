@@ -795,7 +795,10 @@ struct MenuPanel: View {
     private var requestList: some View {
         let visible = Array(model.requests.prefix(6))
         return VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "Cards Needed")
+            HStack(alignment: .firstTextBaseline) {
+                SectionHeader(title: "Cards Needed")
+                if hasSkippableRequests { skipCardChecksButton }
+            }
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, r in
                     if index > 0 { Divider().padding(.leading, 32) }
@@ -847,6 +850,15 @@ struct MenuPanel: View {
         }
     }
 
+    private var hasSkippableRequests: Bool { model.requests.contains { $0.unchecked > 0 } }
+
+    private var skipCardChecksButton: some View {
+        Button("Skip for This Session") { model.setCardChecksSkipped(true) }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .help("Skip card verification for this session. Parity stops asking for cards, and the timeline and wrap notes no longer list unverified frames. Incomplete files are still flagged.")
+    }
+
     private func skipMessage(_ r: CardRequest) -> String {
         var m = "Use this when the \(r.label) card for \(Fmt.range(r.start, r.end)) was formatted before Parity checked it. "
             + "These frames will no longer be requested and are marked as not verified in the timeline and wrap notes."
@@ -866,7 +878,20 @@ struct MenuPanel: View {
 
     private var timelineSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "Timeline")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                SectionHeader(title: "Timeline")
+                if model.cardChecksSkipped {
+                    Text("Card verification skipped")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Button("Turn On") { model.setCardChecksSkipped(false) }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .help("Check this session's frames against memory cards again")
+                } else if model.waivedFrameCount > 0 && !hasSkippableRequests {
+                    skipCardChecksButton
+                }
+            }
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(model.days.enumerated()), id: \.element.id) { index, day in
                     if index > 0 { Divider() }
@@ -880,7 +905,7 @@ struct MenuPanel: View {
     }
 
     private var legendItems: [(Coverage, String)] {
-        var items: [(Coverage, String)] = [(.verified, "Verified"), (.unseen, "Unchecked"), (.proxy, "Incomplete")]
+        var items: [(Coverage, String)] = [(.verified, "Verified"), (.unseen, model.cardChecksSkipped ? "Not checked" : "Unchecked"), (.proxy, "Incomplete")]
         if model.waivedFrameCount > 0 { items.insert((.waived, "Skipped"), at: 1) }
         return items
     }
