@@ -549,6 +549,8 @@ public struct BackupSyncResult: Sendable, Hashable {
     /// Files skipped because they changed on the primary while being copied. Not errors (the next
     /// pass picks them up), but reported so a run is never silently "up to date" while files lag.
     public var changedDuringCopy: [String] = []
+    /// nil on network shares (their writes land in memory first) and when too little was copied to tell.
+    public var writeSpeed: WriteSpeed?
     public var finishedAt: Date = Date()
 
     public init(destination: BackupDestination) {
@@ -1514,6 +1516,39 @@ public enum BackupSyncer {
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
+        let recorder = writeSpeedRecorder(for: inputPlan)
+        var result = run(
+            plan: inputPlan, store: store, audit: audit, allowBulkRemoval: allowBulkRemoval,
+            allowBackupOnlyArchive: allowBackupOnlyArchive, allowSubstantialChanges: allowSubstantialChanges,
+            approval: approval, gate: gate, shouldStop: shouldStop, writeSpeed: recorder,
+            throttleProgress: throttleProgress, progress: progress)
+        result.writeSpeed = recorder?.finish()
+        return result
+    }
+
+    /// nil for network shares: their writes land in memory first, so timing them says nothing about the drive.
+    private static func writeSpeedRecorder(for plan: BackupSyncPlan) -> WriteSpeedRecorder? {
+        guard plan.hasWork, plan.volumeProfile.tuningProfile(sourceWholeDiskID: plan.sourceProfile.wholeDiskID).largeFileUncached else { return nil }
+        // Plain free space: `availableCapacity` adds what macOS could reclaim, which the drive still sees as used.
+        let volume = BackupVolumeCheck.mountedVolume(for: plan.backupRoot)
+        let free = (try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+        return WriteSpeedRecorder(freeBytes: free.map { UInt64(max(0, $0)) })
+    }
+
+    private static func run(
+        plan inputPlan: BackupSyncPlan,
+        store: IndexStore?,
+        audit: AuditLog?,
+        allowBulkRemoval: Bool,
+        allowBackupOnlyArchive: Bool,
+        allowSubstantialChanges: Bool,
+        approval: BackupSyncApproval?,
+        gate: ExecutionGate?,
+        shouldStop: (@Sendable () -> Bool)?,
+        writeSpeed: WriteSpeedRecorder?,
+        throttleProgress: Bool,
+        progress: (@Sendable (BackupSyncProgress) -> Void)?
+    ) -> BackupSyncResult {
         let audit = logAudit(audit, for: inputPlan)
         var result = BackupSyncResult(destination: inputPlan.destination)
 
@@ -2106,6 +2141,7 @@ public enum BackupSyncer {
                             store: store,
                             gate: gate,
                             shouldStop: shouldStop,
+                            writeSpeed: writeSpeed,
                             onChunkBytes: { delta in
                                 addProgressBytes(delta, "Copying files", item.relativePath)
                             }
@@ -2388,6 +2424,8 @@ public enum BackupSyncer {
         let fm = FileManager.default
         let primaryGroups = Dictionary(grouping: runnable) { $0.primaryRoot.path }
         let fanoutBox = FanoutStateBox()
+        let fanoutSpeeds = Dictionary(runnable.map { ($0.destination.id, writeSpeedRecorder(for: $0)) }, uniquingKeysWith: { a, _ in a })
+            .compactMapValues { $0 }
 
         for (_, groupPlans) in primaryGroups where groupPlans.count > 1 {
             // Map relativePath -> [(plan, copyItem)]
@@ -2573,6 +2611,7 @@ public enum BackupSyncer {
                         }
                         let lane = healthy[idx - 1]
                         var written = 0
+                        let writeStart = WriteSpeedRecorder.now()
                         while written < slab.validLength {
                             let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
                             if w <= 0 {
@@ -2586,6 +2625,7 @@ public enum BackupSyncer {
                             }
                             written += w
                         }
+                        fanoutSpeeds[lane.plan.destination.id]?.add(bytes: written, since: writeStart)
                         if written > 0, let est = estimatorsSnapshot[lane.plan.destination.id] {
                             est.addBytes(UInt64(written))
                             if !throttleProgress { est.tick() }
@@ -2614,7 +2654,9 @@ public enum BackupSyncer {
                     if lane.fd >= 0 {
                         if !interrupted && !sourceMutated && lane.failedError == nil {
                             do {
+                                let flushStart = WriteSpeedRecorder.now()
                                 try PosixIOHints.flushDescriptor(lane.fd, strict: false)
+                                fanoutSpeeds[lane.plan.destination.id]?.add(bytes: 0, since: flushStart)
                             } catch {
                                 if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
                                     lane.disconnected = true
@@ -2763,6 +2805,7 @@ public enum BackupSyncer {
                     : BackupSyncResult(destination: p.destination)
             }
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
+            res.writeSpeed = WriteSpeed.joined(fanoutSpeeds[id]?.finish(), res.writeSpeed)
             if let tally {
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied
@@ -3115,6 +3158,7 @@ public enum BackupSyncer {
         store: IndexStore?,
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?,
+        writeSpeed: WriteSpeedRecorder?,
         onChunkBytes: (UInt64) -> Void
     ) throws -> StageOutcome {
         let fm = FileManager.default
@@ -3367,6 +3411,7 @@ public enum BackupSyncer {
                 hasher.update(rawPtr)
 
                 var written = 0
+                let writeStart = WriteSpeedRecorder.now()
                 while written < got {
                     let w = pwrite(outFD, buf + written, got - written, off_t(offset) + off_t(written))
                     if w < 0 {
@@ -3375,6 +3420,7 @@ public enum BackupSyncer {
                     }
                     written += w
                 }
+                writeSpeed?.add(bytes: written, since: writeStart)
 
                 if got >= tailBoundarySize {
                     tailWindow = Data(bytes: buf + (got - tailBoundarySize), count: tailBoundarySize)
@@ -3422,7 +3468,9 @@ public enum BackupSyncer {
             if outFD >= 0 {
                 // F_BARRIERFSYNC orders all F_NOCACHE writes strictly before read-back verify & atomic rename
                 // without draining the external SSD's full NVMe queue per file; Phase 4 fsyncs touched dirs with F_FULLFSYNC.
+                let flushStart = WriteSpeedRecorder.now()
                 try PosixIOHints.flushDescriptor(outFD, strict: false)
+                writeSpeed?.add(bytes: 0, since: flushStart)
                 close(outFD); outFD = -1
             }
         } catch {

@@ -55,6 +55,9 @@ struct BenchOptions {
     var jsonOutput: Bool = false
 }
 
+if CommandLine.arguments.dropFirst().first == "scan" {
+    ScanProfile.run(Array(CommandLine.arguments.dropFirst(2)))
+}
 if CommandLine.arguments.dropFirst().first == "gaps" {
     GapReport.run(Array(CommandLine.arguments.dropFirst(2)))
 }
@@ -249,6 +252,7 @@ do {
         Dest:               \(r.destination.volumeName) (\(r.succeeded ? "OK" : "FAILED"))
         Wall Time:          \(String(format: "%.2fs", execSeconds)) (plan: \(String(format: "%.2fs", planSeconds)))
         Copied:             \(r.copiedCount) files | \(formatBytes(r.bytesCopied)) | fanoutShared=\(r.fanoutSharedCount) | cloned=\(r.clonedCount)
+        Drive:              \(r.writeSpeed?.summary ?? "too little written to measure")
         Verified Rate:      \(String(format: "%.1f MB/s", verifiedMBs)) (est. media R+W: \(String(format: "%.1f MB/s", mediaIOEstMBs)) | peak EWMA: \(String(format: "%.1f MB/s", printer.peakEWMA / 1_000_000.0)))
         File Rate:          \(String(format: "%.1f files/s", filesPerSec))
         Peak RSS:           \(formatMiB(rss))

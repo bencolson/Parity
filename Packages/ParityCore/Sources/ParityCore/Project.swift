@@ -166,7 +166,8 @@ public struct ProjectSnapshot: Sendable {
             if f.bucket != .trash { byBody[k.body, default: []].append(f) }
         }
         for (b, list) in byBody {
-            byBody[b] = list.sorted { ($0.metadata?.cameraTime ?? 0) < ($1.metadata?.cameraTime ?? 0) }
+            // Sort on times read once: reading them in the comparator copies each file's metadata.
+            byBody[b] = list.map { ($0.metadata?.cameraTime ?? 0, $0) }.sorted { $0.0 < $1.0 }.map(\.1)
         }
         self.byKey = byKey
         self.byMoment = byMoment
@@ -236,8 +237,10 @@ public enum ProjectScanner {
             // One path form for every file, whether it came from the enumerator (which reports
             // /private/var/...) or from FSEvents, so full scans and incremental updates agree.
             let url = URL(fileURLWithPath: ProjectScanner.normalize(candidate.path))
+            // Read attributes from `candidate`: an enumerator's URL already holds them (fetched in bulk),
+            // while `url` is new and would cost another stat, a network round trip on a NAS.
             guard Noise.isRaw(url) || Noise.isCountedImage(url), !seen.contains(url.path),
-                  let rv = try? url.resourceValues(forKeys: Set(ProjectScanner.resourceKeys)), rv.isRegularFile == true else { return }
+                  let rv = try? candidate.resourceValues(forKeys: Set(ProjectScanner.resourceKeys)), rv.isRegularFile == true else { return }
             let dir = url.deletingLastPathComponent()
             let cacheKey = session.id + "\u{0}" + dir.path
             let info: (relative: String, bucket: Bucket)
@@ -390,6 +393,22 @@ public struct ClockModel: Sendable {
 
 // MARK: - Shoot window
 
+/// `Calendar.startOfDay` goes through ICU and dominated per-frame loops. A shoot spans a handful of
+/// days, so remember each day's interval once it's been looked up.
+struct DayCache {
+    let calendar: Calendar
+    private var days: [DateInterval] = []
+
+    init(_ calendar: Calendar = .current) { self.calendar = calendar }
+
+    mutating func startOfDay(for date: Date) -> Date {
+        for day in days where day.start <= date && date < day.end { return day.start }
+        guard let day = calendar.dateInterval(of: .day, for: date) else { return calendar.startOfDay(for: date) }
+        days.append(day)
+        return day.start
+    }
+}
+
 /// The days this project covers. Card files outside it (older shoots on reused cards) are ignored.
 public struct ShootWindow: Sendable {
     public var intervals: [ClosedRange<Date>]
@@ -404,11 +423,12 @@ public struct ShootWindow: Sendable {
 
     static func build(files: [SessionFile], clock: ClockModel, buffer: TimeInterval = 3 * 3600) -> ShootWindow {
         let cal = Calendar.current
+        var dayCache = DayCache(cal)
         var perDay: [Date: (Date, Date)] = [:]
         for f in files {
             guard let m = f.metadata, let t = m.cameraTime else { continue }
             let real = clock.realTime(cameraTime: t, body: m.bodyID)
-            let day = cal.startOfDay(for: real)
+            let day = dayCache.startOfDay(for: real)
             let cur = perDay[day] ?? (real, real)
             perDay[day] = (min(cur.0, real), max(cur.1, real))
         }

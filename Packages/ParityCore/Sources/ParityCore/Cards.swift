@@ -127,24 +127,46 @@ public enum CardScanner {
     }
 
     /// Reads header, Canon metadata and payload samples for every CR3 on the card. Read-only.
-    public static func scan(_ card: CardRef, progress: (@Sendable (Int, Int) -> Void)? = nil,
+    ///
+    /// `width` files are inspected at once. Each inspection is a few small scattered reads, so the
+    /// reader's latency rather than its bandwidth sets the pace, and keeping requests in flight hides it
+    /// (400 frames from a USB SSD: 1.25 s one at a time, 0.46 s four at a time).
+    public static func scan(_ card: CardRef, width: Int = 4, progress: (@Sendable (Int, Int) -> Void)? = nil,
                             isCancelled: (@Sendable () -> Bool)? = nil) -> [CardFile] {
         let urls = list(card)
-        var out: [CardFile] = []
-        out.reserveCapacity(urls.count)
-        for (i, url) in urls.enumerated() {
-            if isCancelled?() == true { break }
-            let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
-            var f = CardFile(url: url, relativePath: url.path.replacingOccurrences(of: card.volumeURL.path + "/", with: ""),
-                             size: UInt64(rv?.fileSize ?? 0), created: rv?.creationDate)
-            do {
-                f.inspection = try CR3Inspector.inspect(url: url, noCache: true)
-            } catch {
-                f.error = error.localizedDescription
-            }
-            out.append(f)
-            if i % 25 == 0 || i == urls.count - 1 { progress?(i + 1, urls.count) }
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var next = 0, done = 0
+            var results: [CardFile?]
+            init(_ n: Int) { results = Array(repeating: nil, count: n) }
         }
-        return out
+        let state = State(urls.count)
+        DispatchQueue.concurrentPerform(iterations: min(max(1, width), max(1, urls.count))) { _ in
+            while true {
+                state.lock.lock()
+                let i = state.next
+                state.next += 1
+                state.lock.unlock()
+                guard i < urls.count, isCancelled?() != true else { return }
+                let url = urls[i]
+                let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+                var f = CardFile(url: url, relativePath: url.path.replacingOccurrences(of: card.volumeURL.path + "/", with: ""),
+                                 size: UInt64(rv?.fileSize ?? 0), created: rv?.creationDate)
+                do {
+                    f.inspection = try CR3Inspector.inspect(url: url, noCache: true)
+                } catch {
+                    f.error = error.localizedDescription
+                }
+                state.lock.lock()
+                state.results[i] = f
+                state.done += 1
+                let d = state.done
+                // Reported under the lock so counts arrive in order.
+                if d % 25 == 1 || d == urls.count { progress?(d, urls.count) }
+                state.lock.unlock()
+            }
+        }
+        // A cancelled scan returns the files it finished, in card order.
+        return state.results.compactMap { $0 }
     }
 }
