@@ -64,8 +64,11 @@ final class AppModel {
     @ObservationIgnored private var lastBackupRefresh: Date?
     @ObservationIgnored private var isRefreshingBackups = false
     @ObservationIgnored private var lastBackupSessionIDs: Set<String> = []
-    /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap and when the watched
-    /// sessions change; otherwise at most this often, so spinning drives and NAS shares can idle.
+    /// Watches connected drives for a backup of an active session appearing.
+    @ObservationIgnored private var driveWatcher: FileWatcher?
+    @ObservationIgnored private var driveChangeTask: Task<Void, Never>?
+    /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap, when the watched sessions
+    /// change and when a copy of one appears on a drive; otherwise at most this often, so spinning drives and NAS shares can idle.
     static let backupRefreshInterval: TimeInterval = 10 * 60
     /// Background checksums start once no new frames have arrived for this long...
     static let autoVerifyIdleDelay: TimeInterval = {
@@ -238,6 +241,9 @@ final class AppModel {
         watcher = FileWatcher { [weak self] batch in
             Task { @MainActor [weak self] in self?.enqueue(batch) }
         }
+        driveWatcher = FileWatcher { [weak self] batch in
+            Task { @MainActor [weak self] in self?.drivesChanged(batch) }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.backgroundTick() }
         }
@@ -277,6 +283,22 @@ final class AppModel {
         }
         pendingChanges += batch
         if activeRescanTask == nil { Task { await runUpdates() } }
+    }
+
+    /// Looks for new backups shortly after a copy of an active session appears on a connected drive.
+    private func drivesChanged(_ batch: [FileChange]) {
+        guard driveChangeTask == nil else { return }
+        let existing = settings.backupDestinations
+        guard batch.contains(where: { BackupDiscovery.mayRevealBackup($0, of: sessions, existing: existing) }) else { return }
+        driveChangeTask = Task {
+            // A copy creates the session's folder first and its database a moment later.
+            try? await Task.sleep(for: .seconds(3))
+            driveChangeTask = nil
+            while isRefreshingBackups { try? await Task.sleep(for: .seconds(1)) }
+            isRefreshingBackups = true
+            await refreshBackups(verifyHash: false)
+            isRefreshingBackups = false
+        }
     }
 
     // MARK: Derived state
@@ -1339,7 +1361,10 @@ final class AppModel {
         let store = self.store
         let shouldStop: (@Sendable () -> Bool)? = stop.map { flag in { @Sendable in flag.isStopped } }
 
+        let driveWatcher = self.driveWatcher
+
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
+            driveWatcher?.watch(BackupDiscovery.externalVolumes().filter { FileWatcher.isReliable(for: $0) }.map(\.path))
             var discoveredMap: [String: BackupSuggestion] = [:]
             for s in BackupDiscovery.discover(for: sessions) {
                 let dest = BackupDestination(primarySessionID: s.primarySession.id, backupURL: s.backupSession.url, volumeName: s.volumeName)

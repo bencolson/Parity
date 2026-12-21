@@ -168,6 +168,12 @@ public final class ThroughputEstimator: @unchecked Sendable {
     /// over its bursts; before that only as far as the stretch that marked it slow, so the first estimate
     /// isn't inflated by the fast part of the copy.
     private var history: [(at: Date, bytes: UInt64)] = []
+    /// The time left as last worked out. It changes only every `timeLeftInterval`, so it can be read.
+    private var timeLeft: (seconds: Double, at: Date, slow: Bool)?
+    private var firstBytesAt: Date?
+    static let timeLeftInterval: TimeInterval = 10
+    /// The first few seconds are too uneven to judge from.
+    static let timeLeftDelay: TimeInterval = 3
     private var timer: DispatchSourceTimer?
 
     public init(
@@ -251,21 +257,24 @@ public final class ThroughputEstimator: @unchecked Sendable {
         if history.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { history.append((now, curBytes)) }
         let reach = slow == nil ? WriteSpeed.slowSeconds : 300
         history.removeAll { now.timeIntervalSince($0.at) > reach }
-        var rate = ewmaBytesPerSecond
-        // A drive with a full cache swings between bursts and near-stalls, and the time left would swing with it.
-        if slow != nil, let first = history.first, now.timeIntervalSince(first.at) >= 1 {
-            rate = Double(curBytes - min(curBytes, first.bytes)) / now.timeIntervalSince(first.at)
+        var steady: Double?
+        if let first = history.first, now.timeIntervalSince(first.at) >= 1 {
+            steady = Double(curBytes - min(curBytes, first.bytes)) / now.timeIntervalSince(first.at)
         }
-        lock.unlock()
-
+        // A drive with a full cache swings between bursts and near-stalls.
+        let rate = slow == nil ? ewmaBytesPerSecond : steady ?? ewmaBytesPerSecond
         let isVerifyingTail = (curPhase == Self.verifyingPhase) || (bytesTotal > 0 && curBytes >= bytesTotal)
         let reportedRate: Double? = isVerifyingTail ? nil : rate
-        let eta: Double?
-        if let r = reportedRate, r > 1024, bytesTotal > curBytes {
-            eta = Double(bytesTotal - curBytes) / r
-        } else {
-            eta = nil
+
+        if firstBytesAt == nil, curBytes > 0 { firstBytesAt = now }
+        if isVerifyingTail || bytesTotal <= curBytes {
+            timeLeft = nil
+        } else if let began = firstBytesAt, now.timeIntervalSince(began) >= Self.timeLeftDelay,
+                  timeLeft.map({ now.timeIntervalSince($0.at) >= Self.timeLeftInterval || $0.slow != (slow != nil) }) ?? true {
+            timeLeft = steady.flatMap { $0 > 1024 ? (Double(bytesTotal - curBytes) / $0, now, slow != nil) : nil }
         }
+        let eta = timeLeft?.seconds
+        lock.unlock()
 
         onSnapshot(BackupSyncProgress(
             destinationID: destinationID,
