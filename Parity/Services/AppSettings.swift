@@ -14,7 +14,7 @@ final class AppSettings {
     var followCaptureOne: Bool { didSet { d.set(followCaptureOne, forKey: "followCaptureOne") } }
     /// Seconds to wait before flagging an unreplaced proxy stub as an incomplete transfer.
     var proxyGracePeriod: Double { didSet { d.set(proxyGracePeriod, forKey: "proxyGracePeriod") } }
-    /// Warn about Canon MakerNote fileNumber gaps per body (frames that never transferred).
+    /// Warn about jumps in a camera's shot counter (frames that never transferred).
     var detectDroppedFrames: Bool { didSet { d.set(detectDroppedFrames, forKey: "detectDroppedFrames") } }
     /// Scan the entire card for non-CR3 media (MP4, CRM, JPG, HIF, WAV, etc.) and block Safe to Format until reviewed.
     var flagNonCR3Media: Bool { didSet { d.set(flagNonCR3Media, forKey: "flagNonCR3Media") } }

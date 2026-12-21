@@ -192,14 +192,15 @@ public enum TimelineBuilder {
     }
 }
 
-/// Detected gap in Canon's per-body sequential MakerNote FileNumber counter, suggesting one or more
-/// frames never arrived in Capture One (not even as a proxy or in Trash).
+/// A jump in one camera's shot counter: it counted frames that aren't in the session, not even as a proxy
+/// or in Trash.
 public struct FrameGap: Sendable, Identifiable, Hashable {
-    public var id: String { "\(body)|\(afterFileNumber)-\(beforeFileNumber)" }
+    public var id: String { "\(body)|\(afterCounter)-\(beforeCounter)" }
     public var body: String
     public var label: String
-    public var afterFileNumber: UInt32
-    public var beforeFileNumber: UInt32
+    /// Counter values either side, as stored in the files (see `ShotCounter.value`).
+    public var afterCounter: UInt32
+    public var beforeCounter: UInt32
     public var afterName: String
     public var beforeName: String
     public var startTime: Date
@@ -208,76 +209,63 @@ public struct FrameGap: Sendable, Identifiable, Hashable {
 }
 
 public enum GapDetector {
-    /// Converts Canon's folder*10000 + frame(1...9999) FileNumber into a continuous linear counter
-    /// so folder rollovers (e.g. 1009999 -> 1010001) don't look like dropped frames.
-    static func linearIndex(_ fileNumber: UInt32) -> Int64? {
-        guard fileNumber > 0 else { return nil }
-        let folder = Int64(fileNumber / 10_000)
-        let frame = Int64(fileNumber % 10_000)
-        guard frame >= 1, frame <= 9_999 else { return nil }
-        return folder * 9_999 + (frame - 1)
-    }
+    /// Longer jumps are a card swap, a counter reset or a stretch shot for something else.
+    static let longestGap = 200
 
-    /// Finds gaps in Canon MakerNote FileNumber per body across all session files (including Trash,
-    /// since trashed frames did arrive). Ignores gaps whose trailing frame arrived within `gracePeriod`
-    /// or that span more than 200 frames / different shoot days (camera counter resets or card swaps).
+    /// Finds jumps in each body's shot counter across all session files (including Trash, since trashed
+    /// frames did arrive). Ignores jumps whose trailing frame arrived within `gracePeriod`, that cross
+    /// shoot days, or that are longer than `longestGap`.
     public static func detect(_ project: ProjectSnapshot, gracePeriod: TimeInterval = 90) -> [FrameGap] {
         struct Entry {
-            var fileNumber: UInt32
-            var linear: Int64
+            var index: Int64
+            var counter: UInt32
             var name: String
             var realTime: Date
             var modified: Date
             var label: String
         }
+        struct Run: Hashable { var line: ShotSequence.Line; var group: UInt32 }
 
-        var byBody: [String: [UInt32: Entry]] = [:]
-        for f in project.files {
-            guard let m = f.metadata,
-                  let num = m.fileNumber,
-                  let lin = linearIndex(num),
-                  let t = m.cameraTime else { continue }
-            let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
-            if byBody[m.bodyID]?[num] == nil {
-                byBody[m.bodyID, default: [:]][num] = Entry(
-                    fileNumber: num,
-                    linear: lin,
-                    name: f.url.lastPathComponent,
-                    realTime: real,
-                    modified: f.modified,
-                    label: m.bodyLabel
-                )
+        let sources = [(project.files, project.clock), (project.otherImages, project.otherClock)]
+        let sequence = ShotSequence(sources.lazy.flatMap(\.0).compactMap(\.metadata))
+        var runs: [Run: [Int64: Entry]] = [:]
+        for (files, clock) in sources {
+            for f in files {
+                guard let m = f.metadata, let c = m.shotCounter, let t = m.cameraTime, let p = sequence.position(m) else { continue }
+                let run = Run(line: p.line, group: p.group)
+                guard runs[run]?[p.index] == nil else { continue }
+                runs[run, default: [:]][p.index] = Entry(
+                    index: p.index, counter: c.value, name: f.url.lastPathComponent,
+                    realTime: clock.realTime(cameraTime: t, body: m.bodyID), modified: f.modified, label: m.bodyLabel)
             }
         }
 
-        let cal = Calendar.current
-        var gaps: [FrameGap] = []
-        for (body, map) in byBody {
-            let sorted = map.values.sorted { $0.linear < $1.linear }
-            guard sorted.count >= 2 else { continue }
-            for i in 1..<sorted.count {
-                let prev = sorted[i - 1]
-                let curr = sorted[i]
-                let missing = Int(curr.linear - prev.linear - 1)
-                guard missing >= 1, missing <= 200 else { continue }
-                guard cal.isDate(prev.realTime, inSameDayAs: curr.realTime) else { continue }
-                guard curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
-                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod {
-                    continue
-                }
-                gaps.append(FrameGap(
-                    body: body,
-                    label: curr.label,
-                    afterFileNumber: prev.fileNumber,
-                    beforeFileNumber: curr.fileNumber,
-                    afterName: prev.name,
-                    beforeName: curr.name,
-                    startTime: prev.realTime,
-                    endTime: curr.realTime,
-                    missingCount: missing
-                ))
+        let calendar = Calendar.current
+        var found: [ShotSequence.Line: [FrameGap]] = [:]
+        var steps: [ShotSequence.Line: (single: Int, jumps: Int)] = [:]
+        for (run, map) in runs {
+            let sorted = map.values.sorted { $0.index < $1.index }
+            for (prev, curr) in zip(sorted, sorted.dropFirst()) {
+                let missing = Int(curr.index - prev.index - 1)
+                guard missing <= longestGap,
+                      calendar.isDate(prev.realTime, inSameDayAs: curr.realTime),
+                      curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
+                if missing == 0 { steps[run.line, default: (0, 0)].single += 1; continue }
+                steps[run.line, default: (0, 0)].jumps += 1
+                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod { continue }
+                found[run.line, default: []].append(FrameGap(
+                    body: run.line.body, label: curr.label,
+                    afterCounter: prev.counter, beforeCounter: curr.counter,
+                    afterName: prev.name, beforeName: curr.name,
+                    startTime: prev.realTime, endTime: curr.realTime, missingCount: missing))
             }
         }
-        return gaps.sorted { $0.startTime > $1.startTime }
+        return found.flatMap { line, gaps -> [FrameGap] in
+            // Canon's FileNumber is one per shot. The others are only trusted when that's what the frames
+            // show: on a model where the number means something else, or counts a RAW+JPEG pair twice,
+            // most steps wouldn't be one, and every frame would look like a drop.
+            let s = steps[line] ?? (0, 0)
+            return line.encoding == .canonFileNumber || s.single > s.jumps ? gaps : []
+        }.sorted { $0.startTime > $1.startTime }
     }
 }

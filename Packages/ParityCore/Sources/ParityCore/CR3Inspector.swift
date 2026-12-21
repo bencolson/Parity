@@ -168,8 +168,10 @@ public struct CaptureMetadata: Codable, Sendable, Hashable {
     public var exposureTime: Double?
     public var fNumber: Double?
     public var iso: Int?
-    /// Canon MakerNote FileNumber (camera's own frame counter), when present.
+    /// Canon MakerNote FileNumber (folder and frame number), when present. The EOS R5 and later don't write it.
     public var fileNumber: UInt32?
+    /// The camera's own count of exposures, whatever the make.
+    public var shotCounter: ShotCounter?
 
     public init() {}
 
@@ -249,6 +251,12 @@ public struct Inspection: Codable, Sendable, Hashable {
     public var structureOK: Bool
     public var zeroSamples: Int
     public var samples: Int
+    /// Which version of Parity's reader produced this. A cached inspection from an older one lacks values
+    /// added since, so the session scan reads that file again once.
+    public var revision: Int?
+
+    /// 1: shot counters.
+    static let currentRevision = 1
 
     public var health: FileHealth {
         switch header {
@@ -287,7 +295,8 @@ public enum CR3Inspector {
         let size = src.size
         let head = try src.read(at: 0, count: 12)
         let kind = size == 0 ? .empty : headerKind(head)
-        var result = Inspection(header: kind, size: size, metadata: nil, structureOK: false, zeroSamples: 0, samples: 0)
+        var result = Inspection(header: kind, size: size, metadata: nil, structureOK: false, zeroSamples: 0, samples: 0,
+                                revision: Inspection.currentRevision)
         guard kind == .cr3 || kind == .crxpStub else { return result }
 
         let walk = try ISOBMFF.walk(src, from: 0, to: size)
@@ -316,6 +325,7 @@ public enum CR3Inspector {
             let p = Int(box.payloadOffset)
             guard d.slice(p, 16) == canonUUID else { continue }
             var m = CaptureMetadata()
+            var imageID: Data?
             for child in ISOBMFF.children(d, from: p + 16, to: Int(box.end)) {
                 let tiff = d.slice(Int(child.payloadOffset), Int(child.payloadSize))
                 switch child.type {
@@ -337,8 +347,14 @@ public enum CR3Inspector {
                     let t = TIFF.parseIFD0(tiff)
                     m.fileNumber = t[0x0008]?.int
                     m.internalSerial = t[0x0096]?.string
+                    if case .bytes(let id) = t[0x0028] { imageID = id }
                 default: break
                 }
+            }
+            if let n = m.fileNumber, ShotCounter.linearFileNumber(n) != nil {
+                m.shotCounter = ShotCounter(encoding: .canonFileNumber, value: n)
+            } else if let imageID {
+                m.shotCounter = .canonImageID(imageID, cameraTime: m.cameraTime)
             }
             return m.dateTimeOriginal == nil && m.model == nil ? nil : m
         }

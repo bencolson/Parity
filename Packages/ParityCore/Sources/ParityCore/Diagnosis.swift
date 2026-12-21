@@ -77,9 +77,12 @@ public enum FrameDiagnostics {
 
         if let b, let a {
             var absent: Int64 = 1
-            if let n = number, let bn = b.fileNumber, let an = a.fileNumber, bn < n, n < an,
-               let bl = GapDetector.linearIndex(bn), let al = GapDetector.linearIndex(an) {
-                absent = al - bl - 1
+            if let meta, let bm = before?.metadata, let am = after?.metadata {
+                let sequence = ShotSequence(project.files.compactMap(\.metadata) + [meta])
+                if let toFrame = sequence.distance(from: bm, to: meta), toFrame > 0,
+                   let toAfter = sequence.distance(from: meta, to: am), toAfter > 0 {
+                    absent = toFrame + toAfter - 1
+                }
             }
             if absent > 1 {
                 findings.append("Capture One has no frames from \(label) between \(b.location.lastPathComponentOnly) and \(a.location.lastPathComponentOnly): "

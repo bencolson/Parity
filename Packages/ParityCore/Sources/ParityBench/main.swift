@@ -8,6 +8,7 @@ private func usageAndExit(_ message: String? = nil) -> Never {
     Usage:
       parity-bench --source <dir> --dest <scratch-dir> [--dest <scratch-dir-2> ...]
                    [--label <name>] [--incremental] [--keep] [--json]
+      parity-bench gaps <session-folder> [<session-folder> ...]
 
     Safety:
       --source is opened strictly read-only.
@@ -52,6 +53,10 @@ struct BenchOptions {
     var runIncremental: Bool = false
     var keepScratch: Bool = false
     var jsonOutput: Bool = false
+}
+
+if CommandLine.arguments.dropFirst().first == "gaps" {
+    GapReport.run(Array(CommandLine.arguments.dropFirst(2)))
 }
 
 var opts = BenchOptions()

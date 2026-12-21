@@ -64,7 +64,8 @@ extension ProjectScanner {
 
             if change.isDirectory {
                 if change.kind == .structural { dirs[path] = session }
-            } else if change.kind == .structural || change.kind == .contentModified, Noise.isRaw(URL(fileURLWithPath: path)) {
+            } else if change.kind == .structural || change.kind == .contentModified,
+                      Noise.isRaw(URL(fileURLWithPath: path)) || Noise.isCountedImage(URL(fileURLWithPath: path)) {
                 touched[path] = session
             }
         }
@@ -72,7 +73,8 @@ extension ProjectScanner {
         // FSEvents flags on a path stay set for a while after the change that caused them, so a later
         // xattr or Spotlight touch can still look like a write. Keep files whose size and modification
         // date are unchanged, unless they're proxy stubs (those are always re-read, as in `scan`).
-        let known = Dictionary(snapshot.files.map { (normalize($0.url.path), $0) }, uniquingKeysWith: { a, _ in a })
+        let tracked = snapshot.files + snapshot.otherImages
+        let known = Dictionary(tracked.map { (normalize($0.url.path), $0) }, uniquingKeysWith: { a, _ in a })
         for (path, _) in touched {
             guard let old = known[path], old.health != .proxyStub,
                   let rv = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
@@ -83,7 +85,7 @@ extension ProjectScanner {
         guard !touched.isEmpty || !dirs.isEmpty else { return .unchanged }
 
         let dirPrefixes = dirs.keys.map { $0 + "/" }
-        var files = snapshot.files.filter { f in
+        var files = tracked.filter { f in
             let p = normalize(f.url.path)
             return touched[p] == nil && dirs[p] == nil && !dirPrefixes.contains { p.hasPrefix($0) }
         }
@@ -102,7 +104,8 @@ extension ProjectScanner {
             collector.add(URL(fileURLWithPath: path), in: session)
         }
         files += process(collector.found, store: store, bypassCache: true)
-        return .updated(ProjectSnapshot(sessions: snapshot.sessions, files: files, scannedAt: now))
+        return .updated(ProjectSnapshot(sessions: snapshot.sessions, files: files.filter { Noise.isRaw($0.url) },
+                                        otherImages: files.filter { !Noise.isRaw($0.url) }, scannedAt: now))
     }
 
     /// Matches the form of `SessionRef` paths: FSEvents reports `/private/var/...`, while resolved
@@ -146,9 +149,10 @@ extension ProjectScanner {
 extension ProjectSnapshot {
     /// Path, health, bucket, folder, size and identity of every file, for comparing two snapshots.
     public var consistencySignature: Set<String> {
-        Set(files.map { f in
+        Set((files + otherImages).map { f in
             [ProjectScanner.normalize(f.url.path), f.health.map { "\($0)" } ?? "offline", "\(f.bucket)",
-             f.relativeFolder, "\(f.size)", f.key?.description ?? "-"].joined(separator: "|")
+             f.relativeFolder, "\(f.size)", f.key?.description ?? "-",
+             f.metadata?.shotCounter.map { "\($0.value)" } ?? "-"].joined(separator: "|")
         })
     }
 
@@ -158,9 +162,11 @@ extension ProjectSnapshot {
     public func nextGraceDeadline(after now: Date, gracePeriod: TimeInterval) -> Date? {
         let horizon = now.addingTimeInterval(-gracePeriod)
         var earliest: Date?
-        for f in files where f.modified > horizon {
-            let deadline = f.modified.addingTimeInterval(gracePeriod)
-            if earliest.map({ deadline < $0 }) ?? true { earliest = deadline }
+        for list in [files, otherImages] {
+            for f in list where f.modified > horizon {
+                let deadline = f.modified.addingTimeInterval(gracePeriod)
+                if earliest.map({ deadline < $0 }) ?? true { earliest = deadline }
+            }
         }
         return earliest
     }

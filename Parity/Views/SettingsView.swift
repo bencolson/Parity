@@ -204,7 +204,7 @@ struct VerificationSettingsView: View {
             } header: {
                 Text("Wireless Transfers")
             } footer: {
-                Text("Waits for the grace period before flagging unreplaced proxies, and checks Canon frame numbers per camera for frames that never arrived.")
+                Text("Waits for the grace period before flagging unreplaced proxies, and checks each camera's shot counter for frames that never arrived.")
             }
 
             Section {
