@@ -121,6 +121,7 @@ final class AppModel {
     var backupVerifyResultAt: Date?
     var backupVerifyPaused = false
     private var notifiedBackupMismatches = 0
+    private var slowDriveAlerts = SlowDriveAlerts()
     var backupVerifyProgress: (destinationID: String, volumeName: String, done: Int, total: Int)?
     /// The running checksum pass was started automatically while shooting was idle.
     var isAutoVerifying = false
@@ -1121,7 +1122,10 @@ final class AppModel {
         }
 
         let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
-            Task { @MainActor in self.backupSyncProgressByDestination[p.destinationID] = p }
+            Task { @MainActor in
+                self.backupSyncProgressByDestination[p.destinationID] = p
+                self.notifySlowDrive(p)
+            }
         }
 
         let (plans, results, validatedApprovals) = await Task.detached(priority: auto ? .utility : .userInitiated) {
@@ -1452,6 +1456,11 @@ final class AppModel {
                 await runBackupSync(auto: false, approvals: [:])
             }
         }
+    }
+
+    private func notifySlowDrive(_ p: BackupSyncProgress) {
+        guard settings.notify, let alert = slowDriveAlerts.alert(for: p) else { return }
+        Notifier.post(alert.title, alert.body, id: "parity.slow-drive.\(p.destinationID)")
     }
 
     /// Active backup sync progresses ordered to match `backupStatuses`.
