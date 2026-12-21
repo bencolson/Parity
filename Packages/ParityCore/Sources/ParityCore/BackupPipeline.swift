@@ -153,6 +153,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
     private let filesTotal: Int
     private let bytesTotal: UInt64
     private let alpha: Double = 0.25
+    private let slowedTo: @Sendable () -> Int?
     private let onSnapshot: @Sendable (BackupSyncProgress) -> Void
 
     private let lock = NSLock()
@@ -163,6 +164,10 @@ public final class ThroughputEstimator: @unchecked Sendable {
     private var lastSampledBytes: UInt64 = 0
     private var lastSampledAt = Date()
     private var ewmaBytesPerSecond: Double?
+    /// (time, bytes done) about once a second. While the drive is slow this reaches back 5 minutes, to average
+    /// over its bursts; before that only as far as the stretch that marked it slow, so the first estimate
+    /// isn't inflated by the fast part of the copy.
+    private var history: [(at: Date, bytes: UInt64)] = []
     private var timer: DispatchSourceTimer?
 
     public init(
@@ -170,12 +175,14 @@ public final class ThroughputEstimator: @unchecked Sendable {
         volumeName: String,
         filesTotal: Int,
         bytesTotal: UInt64,
+        slowedTo: @escaping @Sendable () -> Int? = { nil },
         onSnapshot: @escaping @Sendable (BackupSyncProgress) -> Void
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
         self.filesTotal = filesTotal
         self.bytesTotal = bytesTotal
+        self.slowedTo = slowedTo
         self.onSnapshot = onSnapshot
     }
 
@@ -220,8 +227,10 @@ public final class ThroughputEstimator: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func tick() {
-        let now = Date()
+    public func tick() { tick(now: Date()) }
+
+    func tick(now: Date) {
+        let slow = slowedTo()
         lock.lock()
         let dt = now.timeIntervalSince(lastSampledAt)
         let curBytes = bytesDone
@@ -239,7 +248,14 @@ public final class ThroughputEstimator: @unchecked Sendable {
             lastSampledBytes = curBytes
             lastSampledAt = now
         }
-        let rate = ewmaBytesPerSecond
+        if history.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { history.append((now, curBytes)) }
+        let reach = slow == nil ? WriteSpeed.slowSeconds : 300
+        history.removeAll { now.timeIntervalSince($0.at) > reach }
+        var rate = ewmaBytesPerSecond
+        // A drive with a full cache swings between bursts and near-stalls, and the time left would swing with it.
+        if slow != nil, let first = history.first, now.timeIntervalSince(first.at) >= 1 {
+            rate = Double(curBytes - min(curBytes, first.bytes)) / now.timeIntervalSince(first.at)
+        }
         lock.unlock()
 
         let isVerifyingTail = (curPhase == Self.verifyingPhase) || (bytesTotal > 0 && curBytes >= bytesTotal)
@@ -261,7 +277,8 @@ public final class ThroughputEstimator: @unchecked Sendable {
             bytesTotal: bytesTotal,
             currentFile: curFile,
             bytesPerSecond: reportedRate,
-            estimatedSecondsRemaining: eta
+            estimatedSecondsRemaining: eta,
+            slowedTo: isVerifyingTail ? nil : slow
         ))
     }
 }

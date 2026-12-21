@@ -665,6 +665,13 @@ struct MenuPanel: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let speed = p.slowedTo {
+                Label("Drive slowed to \(speed) MB/s. Its write cache is probably full, so keep it plugged in.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

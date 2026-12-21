@@ -495,6 +495,8 @@ public struct BackupSyncProgress: Sendable, Hashable {
     public var currentFile: String?
     public var bytesPerSecond: Double?
     public var estimatedSecondsRemaining: Double?
+    /// MB/s the drive has dropped to, while it's writing far below its normal speed.
+    public var slowedTo: Int?
 
     public init(
         destinationID: String,
@@ -506,7 +508,8 @@ public struct BackupSyncProgress: Sendable, Hashable {
         bytesTotal: UInt64,
         currentFile: String? = nil,
         bytesPerSecond: Double? = nil,
-        estimatedSecondsRemaining: Double? = nil
+        estimatedSecondsRemaining: Double? = nil,
+        slowedTo: Int? = nil
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
@@ -518,6 +521,7 @@ public struct BackupSyncProgress: Sendable, Hashable {
         self.currentFile = currentFile
         self.bytesPerSecond = bytesPerSecond
         self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.slowedTo = slowedTo
     }
 }
 
@@ -603,13 +607,13 @@ enum BackupVolumeCheck {
 
     static func availableCapacity(at url: URL) -> UInt64? {
         let rv = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        if let important = rv?.volumeAvailableCapacityForImportantUsage, important >= 0 {
-            return UInt64(important)
-        }
-        if let cap = rv?.volumeAvailableCapacity, cap >= 0 {
-            return UInt64(cap)
-        }
-        return nil
+        return availableCapacity(important: rv?.volumeAvailableCapacityForImportantUsage, plain: rv?.volumeAvailableCapacity)
+    }
+
+    /// `important` adds what macOS could reclaim to the plain free space, so it should never be the smaller one.
+    /// It sometimes reads 0 on a drive with plenty free, which would refuse a backup that fits.
+    static func availableCapacity(important: Int64?, plain: Int?) -> UInt64? {
+        [important, plain.map(Int64.init)].compactMap { $0 }.filter { $0 >= 0 }.max().map(UInt64.init)
     }
 }
 
@@ -1633,6 +1637,7 @@ public enum BackupSyncer {
                 volumeName: plan.destination.volumeName,
                 filesTotal: totalFiles,
                 bytesTotal: totalBytes,
+                slowedTo: { writeSpeed?.slowedTo },
                 onSnapshot: cb
             )
         }
@@ -2424,6 +2429,7 @@ public enum BackupSyncer {
         let fm = FileManager.default
         let primaryGroups = Dictionary(grouping: runnable) { $0.primaryRoot.path }
         let fanoutBox = FanoutStateBox()
+        // One recorder per drive for the whole run: shared files first, then the drive's own.
         let fanoutSpeeds = Dictionary(runnable.map { ($0.destination.id, writeSpeedRecorder(for: $0)) }, uniquingKeysWith: { a, _ in a })
             .compactMapValues { $0 }
 
@@ -2458,11 +2464,13 @@ public enum BackupSyncer {
             var fanoutEstimators: [String: ThroughputEstimator] = [:]
             if let progress {
                 for p in groupPlans {
+                    let speed = fanoutSpeeds[p.destination.id]
                     let est = ThroughputEstimator(
                         destinationID: p.destination.id,
                         volumeName: p.destination.volumeName,
                         filesTotal: p.moves.count + p.copies.count + p.archives.count,
                         bytesTotal: p.totalBytesToCopy,
+                        slowedTo: { speed?.slowedTo },
                         onSnapshot: progress
                     )
                     if throttleProgress { est.start() }
@@ -2793,19 +2801,19 @@ public enum BackupSyncer {
                     p.totalBytesToCopy = p.copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
                 }
                 res = p.hasWork
-                    ? execute(
+                    ? run(
                         plan: p, store: store, audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(id),
                         allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(id),
                         allowSubstantialChanges: allowSubstantialChangesFor.contains(id),
                         approval: approvalsByDestination[id],
-                        gate: gate, shouldStop: shouldStop,
+                        gate: gate, shouldStop: shouldStop, writeSpeed: fanoutSpeeds[id],
                         throttleProgress: throttleProgress, progress: progress
                     )
                     : BackupSyncResult(destination: p.destination)
             }
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
-            res.writeSpeed = WriteSpeed.joined(fanoutSpeeds[id]?.finish(), res.writeSpeed)
+            res.writeSpeed = fanoutSpeeds[id]?.finish()
             if let tally {
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied

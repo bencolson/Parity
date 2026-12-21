@@ -7,6 +7,7 @@ public struct WriteSpeed: Codable, Sendable, Hashable {
     public static let sampleSeconds = 5.0
     /// A stretch slower than half the drive's normal speed is worth noting once it has lasted this long.
     static let slowSeconds = 30.0
+    static let slowSamples = Int(slowSeconds / sampleSeconds)
 
     /// Average MB/s over each `sampleSeconds` of writing, in order.
     public var samples: [Int]
@@ -26,7 +27,7 @@ public struct WriteSpeed: Codable, Sendable, Hashable {
     /// The best speed the drive held for `slowSeconds`. Not the average or median: once a drive has spent
     /// most of a long copy slowed down, those are the slow speed.
     public var normal: Int {
-        let width = min(samples.count, Int(Self.slowSeconds / Self.sampleSeconds))
+        let width = min(samples.count, Self.slowSamples)
         guard width > 0 else { return 0 }
         return (0...samples.count - width).map { samples[$0..<$0 + width].reduce(0, +) / width }.max() ?? 0
     }
@@ -59,12 +60,6 @@ public struct WriteSpeed: Codable, Sendable, Hashable {
         if let freeBytes { text += "; \(ByteCountFormatter.string(fromByteCount: Int64(clamping: freeBytes), countStyle: .file)) free at start" }
         return text
     }
-
-    /// A fan-out sync writes shared files first, then each drive's own; together they're one run.
-    static func joined(_ a: WriteSpeed?, _ b: WriteSpeed?) -> WriteSpeed? {
-        guard let a, let b else { return a ?? b }
-        return WriteSpeed(samples: a.samples + b.samples, freeBytes: a.freeBytes ?? b.freeBytes)
-    }
 }
 
 /// Collects `WriteSpeed` samples for one drive. Counts only time spent inside write calls, so a slow
@@ -76,6 +71,7 @@ final class WriteSpeedRecorder: @unchecked Sendable {
     private var samples: [Int] = []
     private var bytes: UInt64 = 0
     private var seconds = 0.0
+    private var slowSpeed: Int?
 
     init(freeBytes: UInt64? = nil) { self.freeBytes = freeBytes }
 
@@ -92,9 +88,25 @@ final class WriteSpeedRecorder: @unchecked Sendable {
         if seconds >= WriteSpeed.sampleSeconds { closeSample() }
     }
 
+    /// The drive's recent slow speed in MB/s, or nil while it writes normally. Starts once the drive has been
+    /// below half its normal speed for `slowSeconds` and ends only when it has been faster for as long:
+    /// a drive with a full cache alternates between short fast bursts and long slow stretches.
+    var slowedTo: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return slowSpeed
+    }
+
     private func closeSample() {
         samples.append(Int((Double(bytes) / 1_000_000 / seconds).rounded()))
         bytes = 0; seconds = 0
+        let normal = WriteSpeed(samples: samples).normal
+        let recent = samples.suffix(WriteSpeed.slowSamples)
+        guard recent.count == WriteSpeed.slowSamples else { return }
+        let slowNow = recent.filter { $0 * 2 < normal }.count
+        if slowNow == 0 { slowSpeed = nil; return }
+        guard slowSpeed != nil || slowNow == recent.count else { return }
+        let slow = samples.filter { $0 * 2 < normal }.suffix(WriteSpeed.slowSamples)
+        slowSpeed = slow.reduce(0, +) / slow.count
     }
 
     /// nil when too little was written to say anything.
@@ -102,5 +114,41 @@ final class WriteSpeedRecorder: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if seconds >= WriteSpeed.sampleSeconds / 2 { closeSample() }
         return samples.isEmpty ? nil : WriteSpeed(samples: samples, freeBytes: freeBytes)
+    }
+}
+
+/// Decides when a slowed backup drive is worth a notification.
+public struct SlowDriveAlerts: Sendable {
+    public struct Alert: Sendable, Hashable {
+        public var title: String
+        public var body: String
+    }
+
+    /// Less than this left and the backup is done before the news is any use.
+    static let minimumSecondsLeft = 120.0
+    /// Automatic backups stop and start with shooting; one long copy shouldn't alert on every restart.
+    static let repeatInterval: TimeInterval = 3600
+
+    private var alertedAt: [String: Date] = [:]
+
+    public init() {}
+
+    public mutating func alert(for p: BackupSyncProgress, now: Date = Date()) -> Alert? {
+        guard let speed = p.slowedTo, let left = p.estimatedSecondsRemaining, left >= Self.minimumSecondsLeft else { return nil }
+        if let last = alertedAt[p.destinationID], now.timeIntervalSince(last) < Self.repeatInterval { return nil }
+        alertedAt[p.destinationID] = now
+        return Alert(title: "\(p.volumeName) Has Slowed Down",
+                     body: "It's now writing at \(speed) MB/s, probably because its write cache is full. "
+                        + "The backup is still running, with about \(Self.duration(left)) left. Keep the drive plugged in.")
+    }
+
+    /// Rounded to 5 minutes past the first 10: the estimate is no better than that.
+    static func duration(_ seconds: Double) -> String {
+        let step = seconds > 600 ? 300.0 : 60.0
+        let f = DateComponentsFormatter()
+        f.unitsStyle = .full
+        f.allowedUnits = [.day, .hour, .minute]
+        f.maximumUnitCount = 2
+        return f.string(from: (seconds / step).rounded() * step) ?? "\(Int(seconds / 60)) minutes"
     }
 }
