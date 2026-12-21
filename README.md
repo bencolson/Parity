@@ -19,7 +19,7 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 ### Wireless Tether & Card Verification
 
 - **Detects incomplete and dropped transfers.** Watches active Capture One sessions (or added project folders) for unreplaced `crxp` proxies and jumps in each camera's shot counter, and notifies you which camera card is needed. The counter check covers Canon CR3 and also reads Nikon NEF, Sony ARW, Fujifilm RAF, Phase One IIQ, and camera JPEGs in the session; the card, repair, and Safe to Format checks below are for CR3 only.
-- **Shows card coverage.** Tracks verified, skipped, unchecked, and incomplete frames on a per-day, per-camera timeline and lists the time ranges still needing cards.
+- **Shows card coverage.** Tracks verified, skipped, unchecked, and incomplete frames on a per-day, per-camera timeline and lists the time ranges still needing cards. Card verification can be skipped for a whole session.
 - **Matches cards automatically.** Scans any mounted SD or CFexpress card with a `DCIM/` folder and matches frames by capture identity (timestamp, body serial, and exact size)—unaffected by Capture One renaming or misconfigured camera clocks.
 - **Repairs proxies in place.** Replaces incomplete files under their existing Capture One filenames so `.cos` edits, ratings, and crops stay intact, then clears stale preview caches after Capture One quits.
 - **Recovers missing frames.** Lets you review thumbnails of frames that never transferred, skip test shots, and copy the rest into `Capture/Recovered` or the neighboring Capture folder.

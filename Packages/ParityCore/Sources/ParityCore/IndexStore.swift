@@ -155,6 +155,7 @@ public final class IndexStore: @unchecked Sendable {
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupFileCheckCache: [String: [String: BackupHashRecord]] = [:]
     private var clockDismissalCache: [String: [String: Double]] = [:]
+    private var cardCheckExemptionCache = Set<String>()
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
     private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
     private var backupStrideCache: [String: [String: [BackupStrideRecord]]] = [:]
@@ -185,6 +186,7 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
             CREATE TABLE IF NOT EXISTS clock_dismissals(session_id TEXT, body TEXT, offset REAL, at REAL, PRIMARY KEY(session_id, body));
+            CREATE TABLE IF NOT EXISTS card_check_exemptions(session_id TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_file_checks(dest_id TEXT, rel_path TEXT, primary_mtime REAL, backup_mtime REAL, primary_ctime REAL, backup_ctime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
@@ -199,6 +201,7 @@ public final class IndexStore: @unchecked Sendable {
         loadBackupHashes()
         loadBackupFileChecks()
         loadClockDismissals()
+        loadCardCheckExemptions()
         loadBackupManifest()
         loadBackupPartials()
         loadBackupStrides()
@@ -439,6 +442,34 @@ public final class IndexStore: @unchecked Sendable {
         for id in sessionIDs {
             run("DELETE FROM clock_dismissals WHERE session_id=?", [.text(id)])
             clockDismissalCache[id] = nil
+        }
+    }
+
+    // MARK: card verification per session
+
+    private func loadCardCheckExemptions() {
+        query("SELECT session_id FROM card_check_exemptions") { s in
+            if let id = sqlite3_column_text(s, 0) { cardCheckExemptionCache.insert(String(cString: id)) }
+        }
+    }
+
+    /// Sessions whose frames aren't checked against memory cards.
+    public func cardCheckExemptSessions() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return cardCheckExemptionCache
+    }
+
+    public func setCardChecksSkipped(_ skipped: Bool, sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let t = now().timeIntervalSince1970
+        for id in sessionIDs {
+            if skipped {
+                run("INSERT OR REPLACE INTO card_check_exemptions VALUES(?,?)", [.text(id), .real(t)])
+                cardCheckExemptionCache.insert(id)
+            } else {
+                run("DELETE FROM card_check_exemptions WHERE session_id=?", [.text(id)])
+                cardCheckExemptionCache.remove(id)
+            }
         }
     }
 
