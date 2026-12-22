@@ -2542,7 +2542,7 @@ public enum BackupSyncer {
             // Verify and commit file N on a background thread while file N+1 streams to the drives, as
             // the single-drive path does. Spinning disks keep it in step to avoid seeking between the two.
             let pipelineCommits = groupPlans.allSatisfy {
-                $0.volumeProfile.tuningProfile(sourceWholeDiskID: $0.sourceProfile.wholeDiskID).pipelineVerification
+                $0.tuning.pipelineVerification
             }
             let commitThread = SerialJobThread(name: "com.bencolson.parity.fanout-verify", maxQueued: 2)
             // Declared after the estimators' defer so it runs first: commits still report into them.
@@ -2711,6 +2711,8 @@ public enum BackupSyncer {
                     || postStat.st_ctimespec.tv_nsec != preStat.st_ctimespec.tv_nsec
                     || offset != srcSize
 
+                // A source that changed or failed to read mid-copy is recorded on no lane here: it stays out
+                // of `handledByFanout`, so each destination's own pass below retries it and reports it.
                 let expectedHash = readState.hasher.digest()
                 var commitLanes: [LaneState] = []
 
@@ -3403,6 +3405,7 @@ public enum BackupSyncer {
         var offset = resumeOffset
         var copiedThisPass: UInt64 = 0
         var interrupted = false
+        var pauseFlushed = true
 
         // Hash and stride state describing exactly the bytes written so far. The reader advances its
         // own copy and hands a snapshot over with each chunk; the writer adopts it once that chunk is on
@@ -3511,9 +3514,13 @@ public enum BackupSyncer {
             }
 
             if outFD >= 0 {
-                // No flush here: `verifyAndCommit` issues the F_BARRIERFSYNC that orders these writes before
-                // the read-back and the rename, on the verifier thread, so this thread can start the next
-                // file while the drive drains. (Phase 4 still fsyncs touched directories with F_FULLFSYNC.)
+                // A finished file isn't flushed here: `verifyAndCommit` issues the F_BARRIERFSYNC that orders
+                // these writes before the read-back and the rename, on the verifier thread, so this thread can
+                // start the next file while the drive drains. (Phase 4 still fsyncs touched directories with
+                // F_FULLFSYNC.) A paused file is flushed now, because its checkpoint below claims a clean flush.
+                if interrupted {
+                    pauseFlushed = (try? PosixIOHints.flushDescriptor(outFD, strict: false)) != nil
+                }
                 close(outFD); outFD = -1
             }
         } catch {
@@ -3550,7 +3557,7 @@ public enum BackupSyncer {
                     sourceMtime: readMtime,
                     bytesWritten: offset,
                     prefixXXH64: hasher.digest().hex16,
-                    cleanFlush: true,
+                    cleanFlush: pauseFlushed,
                     hashState: hasher.serializeState(),
                     tailXXH64: tailDigest
                 ))

@@ -655,6 +655,9 @@ final class PipelinedVerifier: @unchecked Sendable {
                 resumeModeWasStride: job.resumeModeWasStride
             ))
         } catch {
+            // A uniquely named scratch file is never reused, so don't leave it behind. A resumable
+            // `.parity-part` stays: the next run truncates or resumes it under the same name.
+            if tmpURL.lastPathComponent.hasSuffix(".parity-tmp") { unlink(tmpURL.path) }
             return .failure(error)
         }
     }
@@ -869,6 +872,13 @@ final class SerialJobThread: @unchecked Sendable {
 
     func submit(_ job: @escaping () -> Void) {
         condition.lock()
+        // After `waitAll()` the worker has exited (or is about to), so run late jobs here rather than
+        // queueing them where nothing would ever pick them up.
+        if finishing {
+            condition.unlock()
+            job()
+            return
+        }
         if !started {
             started = true
             let thread = Thread { [self] in runLoop() }
@@ -882,7 +892,7 @@ final class SerialJobThread: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Waits until every submitted job has run. No more jobs may be submitted afterwards.
+    /// Waits until every submitted job has run. Jobs submitted afterwards run on the caller's thread.
     func waitAll() {
         condition.lock()
         finishing = true

@@ -251,16 +251,17 @@ do {
 
     print("\n--- Results: \(runLabel) ---")
     for r in results {
-        let verifiedMBs = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
+        let copyMBs = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
         // 1x write, plus 1x uncached F_NOCACHE read-back when verifying
-        let mediaIOEstMBs = verifiedMBs * (opts.skipVerification ? 1.0 : 2.0)
+        let mediaIOEstMBs = copyMBs * (opts.skipVerification ? 1.0 : 2.0)
+        let mediaIOLabel = opts.skipVerification ? "est. media W" : "est. media R+W"
         let filesPerSec = execSeconds > 0 ? Double(r.copiedCount) / execSeconds : 0
         print("""
         Dest:               \(r.destination.volumeName) (\(r.succeeded ? "OK" : "FAILED"))
         Wall Time:          \(String(format: "%.2fs", execSeconds)) (plan: \(String(format: "%.2fs", planSeconds)))
         Copied:             \(r.copiedCount) files | \(formatBytes(r.bytesCopied)) | fanoutShared=\(r.fanoutSharedCount) | cloned=\(r.clonedCount)
         Drive:              \(r.writeSpeed?.summary ?? "too little written to measure")
-        \(opts.skipVerification ? "Unverified Rate:" : "Verified Rate:  ")    \(String(format: "%.1f MB/s", verifiedMBs)) (est. media R+W: \(String(format: "%.1f MB/s", mediaIOEstMBs)) | peak EWMA: \(String(format: "%.1f MB/s", printer.peakEWMA / 1_000_000.0)))
+        \(opts.skipVerification ? "Unverified Rate:" : "Verified Rate:  ")    \(String(format: "%.1f MB/s", copyMBs)) (\(mediaIOLabel): \(String(format: "%.1f MB/s", mediaIOEstMBs)) | peak EWMA: \(String(format: "%.1f MB/s", printer.peakEWMA / 1_000_000.0)))
         File Rate:          \(String(format: "%.1f files/s", filesPerSec))
         Peak RSS:           \(formatMiB(rss))
         Metadata:           datesPreserved=\(!r.datesNotPreserved) | metadataDegraded=\(r.metadataDegraded) | errors=\(r.errors.count)
@@ -283,18 +284,22 @@ do {
             "incrementalPlanSeconds": incrementalPlanSeconds as Any,
             "incrementalCopies": incrementalCopies as Any,
             "results": results.map { r -> [String: Any] in
-                [
+                let copyMBps = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
+                var entry: [String: Any] = [
                     "volume": r.destination.volumeName,
                     "succeeded": r.succeeded,
                     "copiedCount": r.copiedCount,
                     "bytesCopied": r.bytesCopied,
                     "fanoutSharedCount": r.fanoutSharedCount,
-                    "verifiedMBps": execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0,
+                    "copyMBps": copyMBps,
                     "peakEWMAMBps": printer.peakEWMA / 1_000_000.0,
                     "datesNotPreserved": r.datesNotPreserved,
                     "metadataDegraded": r.metadataDegraded,
                     "errorCount": r.errors.count,
                 ]
+                // Kept for comparisons with older runs, and only when the copies really were verified.
+                if !opts.skipVerification { entry["verifiedMBps"] = copyMBps }
+                return entry
             },
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
