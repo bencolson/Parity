@@ -1462,23 +1462,28 @@ final class AppModel {
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {
-        if suggestion.isNewFolderSuggestion {
-            try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
-        }
-        let dest = BackupDestination(
-            primarySessionID: suggestion.primarySession.id,
-            backupURL: suggestion.backupSession.url,
-            volumeName: suggestion.volumeName,
-            volumeUUID: suggestion.volumeUUID,
-            syncMode: suggestion.isNewFolderSuggestion ? .sync : .verifyOnly
-        )
-        if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
-            settings.backupDestinations.append(dest)
-        }
-        backupSuggestions.removeAll { $0.id == suggestion.id }
         Task {
+            let isNew = suggestion.isNewFolderSuggestion
+            guard let mode = await confirmNewBackup(
+                at: suggestion.backupSession.url, volumeName: suggestion.volumeName,
+                for: suggestion.primarySession, isNew: isNew
+            ) else { return }
+            if isNew {
+                try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+            }
+            let dest = BackupDestination(
+                primarySessionID: suggestion.primarySession.id,
+                backupURL: suggestion.backupSession.url,
+                volumeName: suggestion.volumeName,
+                volumeUUID: suggestion.volumeUUID,
+                syncMode: mode
+            )
+            if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
+                settings.backupDestinations.append(dest)
+            }
+            backupSuggestions.removeAll { $0.id == suggestion.id }
             await refreshBackups(verifyHash: false)
-            if suggestion.isNewFolderSuggestion {
+            if isNew && mode == .sync {
                 await runBackupSync(auto: false, approvals: [:])
             }
         }
@@ -1534,6 +1539,8 @@ final class AppModel {
             return
         }
         let isNew = !FileManager.default.fileExists(atPath: target.path)
+        let volumeName = (try? chosen.resourceValues(forKeys: [.volumeNameKey]))?.volumeName ?? chosen.lastPathComponent
+        guard let mode = await confirmNewBackup(at: target, volumeName: volumeName, for: session, isNew: isNew) else { return }
         if isNew {
             do {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
@@ -1548,15 +1555,57 @@ final class AppModel {
             backupURL: target,
             volumeName: rv?.volumeName ?? target.lastPathComponent,
             volumeUUID: rv?.volumeUUIDString,
-            // There is nothing to verify in a folder that was just created.
-            syncMode: isNew ? .sync : .verifyOnly
+            syncMode: mode
         )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         await refreshBackups(verifyHash: false)
-        if isNew { await previewBackupSync() }
+        if isNew && mode == .sync { await previewBackupSync() }
+    }
+
+    /// Before a backup is added: warns if it's on the same drive as the session, then asks whether to
+    /// sync it or only verify it, unless a choice for new backups is saved. Nil when the user cancels.
+    private func confirmNewBackup(at target: URL, volumeName: String, for session: SessionRef, isNew: Bool) async -> BackupSyncMode? {
+        let sessionURL = session.url
+        let sameDrive = await Task.detached(priority: .userInitiated) {
+            BackupDiscovery.isOnSameDrive(target, as: sessionURL)
+        }.value
+        if sameDrive {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "This backup is on the same drive as \(session.name)"
+            alert.informativeText = "It protects against files being changed or deleted by mistake, but not against the drive failing, being lost or being damaged. For a real backup, use a separate drive."
+            alert.addButton(withTitle: "Add Anyway")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        }
+        if let mode = settings.defaultNewBackupMode { return mode }
+
+        let alert = NSAlert()
+        alert.messageText = "Sync or verify the backup on “\(volumeName)”?"
+        alert.informativeText = isNew
+            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive. The folder is new, so there’s nothing to check until you copy the session there yourself."
+            : "Sync keeps this copy up to date with \(session.name). It copies new and changed files and moves files you’ve removed into _Parity. Verify Only checks the copy and never writes to the drive."
+        let sync = alert.addButton(withTitle: "Sync")
+        let verify = alert.addButton(withTitle: "Verify Only")
+        alert.addButton(withTitle: "Cancel")
+        // Return picks what used to happen without asking: sync a new folder, only verify an existing copy.
+        if !isNew {
+            sync.keyEquivalent = ""
+            verify.keyEquivalent = "\r"
+        }
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Use this for new backup drives"
+        let mode: BackupSyncMode
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: mode = .sync
+        case .alertSecondButtonReturn: mode = .verifyOnly
+        default: return nil
+        }
+        if alert.suppressionButton?.state == .on { settings.newBackupMode = mode.rawValue }
+        return mode
     }
 
     private static func showBackupAlert(_ title: String, _ text: String) {

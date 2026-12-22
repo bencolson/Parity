@@ -319,6 +319,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isConnected: Bool
     /// The backup is set to a whole drive rather than a folder for the session, so it's never synced to.
     public var isWholeDrive = false
+    /// The backup is on the same drive as the session, so it won't survive that drive failing.
+    public var isOnSessionDrive = false
     public var primaryCR3Count: Int
     public var matchedCount: Int
     public var missingCount: Int
@@ -524,6 +526,30 @@ public enum BackupDiscovery {
     /// True when `url` is the top level of a mounted volume rather than a folder on it.
     public static func isVolumeRoot(_ url: URL) -> Bool {
         (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+    }
+
+    /// True when `backup` is stored on the same drive as `session`: the same volume, or another APFS
+    /// volume in the same container. Such a copy guards against files being changed or deleted by
+    /// mistake, but not against that drive failing or being lost. Either path may not exist yet; the
+    /// nearest folder above it that does is used.
+    public static func isOnSameDrive(_ backup: URL, as session: URL) -> Bool {
+        guard let b = nearestExisting(backup), let s = nearestExisting(session) else { return false }
+        var bs = stat(), ss = stat()
+        guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
+        if bs.st_dev == ss.st_dev { return true }
+        let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
+        guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
+        return bd == sd
+    }
+
+    private static func nearestExisting(_ url: URL) -> URL? {
+        var u = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: u.path) {
+            let parent = u.deletingLastPathComponent()
+            if parent.path == u.path { return nil }
+            u = parent
+        }
+        return u.resolvingSymlinksInPath()
     }
 
     /// The folder that should hold the backup of `session` when the user picks `chosen`. Capture One keeps a
@@ -840,6 +866,9 @@ public enum BackupVerifier {
             hashReadErrorCount: readErrors
         )
         status.isWholeDrive = isWholeDrive
+        status.isOnSessionDrive = BackupDiscovery.isOnSameDrive(
+            destination.backupURL, as: URL(fileURLWithPath: destination.primarySessionID)
+        )
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow
@@ -1004,6 +1033,9 @@ public enum WrapNotes {
         if !backups.isEmpty {
             lines.append("Backups (CR3):")
             for b in backups {
+                defer {
+                    if b.isConnected && b.isOnSessionDrive { lines[lines.count - 1] += " — same drive as the session" }
+                }
                 if !b.isConnected {
                     lines.append("  • \(b.destination.volumeName): not connected")
                 } else if b.isHashVerified && !b.hasBackupOnlyCaptures {
