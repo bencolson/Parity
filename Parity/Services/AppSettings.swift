@@ -35,6 +35,12 @@ final class AppSettings {
     var keepTransferLogsOnBackups: Bool { didSet { d.set(keepTransferLogsOnBackups, forKey: "keepTransferLogsOnBackups") } }
     /// Suggest creating matching session folders under the same parent directory on known backup drives.
     var suggestPatternBackups: Bool { didSet { d.set(suggestPatternBackups, forKey: "suggestPatternBackups") } }
+    /// Offer a drive that was just formatted (and is at least `freshDriveMinimumGB`) as a backup.
+    var offerFreshDrives: Bool { didSet { d.set(offerFreshDrives, forKey: "offerFreshDrives") } }
+    var freshDriveMinimumGB: Int { didSet { d.set(freshDriveMinimumGB, forKey: "freshDriveMinimumGB") } }
+    /// The smallest freshly formatted drive offered, in bytes. Drives sold as "1 TB" format to a little
+    /// less, so the nominal size is relaxed by 10%.
+    var freshDriveMinimumBytes: Int64 { Int64(freshDriveMinimumGB) * 900_000_000 }
     /// Offer to delete verified frames from the card.
     var allowCardDeletion: Bool { didSet { d.set(allowCardDeletion, forKey: "allowCardDeletion") } }
     /// xxHash64 card vs session before every card deletion.
@@ -104,6 +110,8 @@ final class AppSettings {
             "syncBackupsSimultaneously": false,
             "keepTransferLogsOnBackups": true,
             "suggestPatternBackups": true,
+            "offerFreshDrives": true,
+            "freshDriveMinimumGB": 1000,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
             "regeneratePreviews": true,
@@ -124,6 +132,8 @@ final class AppSettings {
         syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
         keepTransferLogsOnBackups = d.bool(forKey: "keepTransferLogsOnBackups")
         suggestPatternBackups = d.bool(forKey: "suggestPatternBackups")
+        offerFreshDrives = d.bool(forKey: "offerFreshDrives")
+        freshDriveMinimumGB = d.integer(forKey: "freshDriveMinimumGB")
         allowCardDeletion = d.bool(forKey: "allowCardDeletion")
         hashBeforeDelete = d.bool(forKey: "hashBeforeDelete")
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")

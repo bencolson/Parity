@@ -95,6 +95,7 @@ public enum TransferLog {
         case "backup-held": return "Backup held for confirmation"
         case "backup-approved": return "Trial Sync approved"
         case "checksum-run": return "Checksum check"
+        case "fresh-drive": return "Newly formatted drive"
         case "checksum-mismatch": return "CHECKSUM MISMATCH"
         case "repair": return "Repaired from card"
         case "recover": return "Recovered from card"

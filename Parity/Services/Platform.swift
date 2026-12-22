@@ -134,15 +134,32 @@ enum LaunchAtLogin {
 // MARK: - Notifications
 
 enum Notifier {
+    /// A freshly formatted drive offered as a backup; has a "Use as Backup…" button.
+    static let freshDriveCategory = "parity.fresh-drive"
+    static let useAsBackupAction = "parity.use-as-backup"
+    /// `userInfo` key holding the `BackupSuggestion.id` the notification offers.
+    static let suggestionIDKey = "suggestionID"
+
     static func requestAuthorization() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        let center = UNUserNotificationCenter.current()
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: freshDriveCategory,
+                actions: [UNNotificationAction(identifier: useAsBackupAction, title: "Use as Backup…", options: [.foreground])],
+                intentIdentifiers: []
+            ),
+        ])
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    static func post(_ title: String, _ body: String, id: String = UUID().uuidString) {
+    static func post(_ title: String, _ body: String, id: String = UUID().uuidString,
+                     category: String? = nil, userInfo: [String: String] = [:]) {
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
         c.sound = .default
+        if let category { c.categoryIdentifier = category }
+        c.userInfo = userInfo
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 }

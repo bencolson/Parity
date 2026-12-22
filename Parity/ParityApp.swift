@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SwiftUI
+import UserNotifications
 import ParityCore
 
 @main
@@ -20,6 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let delegate = AppDelegate()
         app.delegate = delegate
         app.run()
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Set before launch finishes so a click on a notification that launched Parity is delivered.
+        UNUserNotificationCenter.current().delegate = self
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -184,20 +190,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover(_ sender: Any?) {
-        guard let button = statusItem?.button else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            if let view = popover.contentViewController?.view {
-                view.layoutSubtreeIfNeeded()
-                let size = view.fittingSize
-                if size.width > 0, size.height > 0 {
-                    popover.contentSize = size
-                }
-            }
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button, !popover.isShown else {
             NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            return
+        }
+        if let view = popover.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            let size = view.fittingSize
+            if size.width > 0, size.height > 0 {
+                popover.contentSize = size
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    /// A click on a notification opens the menu panel; "Use as Backup…" goes straight to adding it.
+    fileprivate func handleNotification(action: String, suggestionID: String?) {
+        if action == Notifier.useAsBackupAction, let suggestionID {
+            model.acceptBackupSuggestion(id: suggestionID)
+        } else if action == UNNotificationDefaultActionIdentifier {
+            showPopover()
         }
     }
 
@@ -386,5 +408,22 @@ private final class StatusDotView: NSView {
         guard let color else { return }
         color.setFill()
         NSBezierPath(ovalIn: bounds).fill()
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// Shows banners even while Parity is the active app (its panel is open, say).
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let action = response.actionIdentifier
+        let suggestionID = response.notification.request.content.userInfo[Notifier.suggestionIDKey] as? String
+        await MainActor.run { handleNotification(action: action, suggestionID: suggestionID) }
     }
 }
