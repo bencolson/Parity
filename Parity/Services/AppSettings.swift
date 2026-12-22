@@ -14,7 +14,7 @@ final class AppSettings {
     var followCaptureOne: Bool { didSet { d.set(followCaptureOne, forKey: "followCaptureOne") } }
     /// Seconds to wait before flagging an unreplaced proxy stub as an incomplete transfer.
     var proxyGracePeriod: Double { didSet { d.set(proxyGracePeriod, forKey: "proxyGracePeriod") } }
-    /// Warn about Canon MakerNote fileNumber gaps per body (frames that never transferred).
+    /// Warn about jumps in a camera's shot counter (frames that never transferred).
     var detectDroppedFrames: Bool { didSet { d.set(detectDroppedFrames, forKey: "detectDroppedFrames") } }
     /// Scan the entire card for non-CR3 media (MP4, CRM, JPG, HIF, WAV, etc.) and block Safe to Format until reviewed.
     var flagNonCR3Media: Bool { didSet { d.set(flagNonCR3Media, forKey: "flagNonCR3Media") } }
@@ -43,6 +43,33 @@ final class AppSettings {
     var regeneratePreviews: Bool { didSet { d.set(regeneratePreviews, forKey: "regeneratePreviews") } }
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
+
+    // Advanced sync tuning. 0 means automatic: chosen for each drive.
+    var smallFileLimitKB: Int { didSet { d.set(smallFileLimitKB, forKey: "smallFileLimitKB") } }
+    var smallFileWorkers: Int { didSet { d.set(smallFileWorkers, forKey: "smallFileWorkers") } }
+    var smallFileBatch: Int { didSet { d.set(smallFileBatch, forKey: "smallFileBatch") } }
+    var largeFileBlockMB: Int { didSet { d.set(largeFileBlockMB, forKey: "largeFileBlockMB") } }
+    /// 0 automatic, 1 verify while the next file copies, 2 verify before the next file starts.
+    var largeFileVerifyOrder: Int { didSet { d.set(largeFileVerifyOrder, forKey: "largeFileVerifyOrder") } }
+
+    var syncTuning: IoTuningOverrides {
+        func chosen(_ v: Int) -> Int? { v > 0 ? v : nil }
+        return IoTuningOverrides(
+            smallFileThresholdBytes: chosen(smallFileLimitKB).map { UInt64($0) << 10 },
+            smallFileWorkers: chosen(smallFileWorkers),
+            smallFileFlushBatch: chosen(smallFileBatch),
+            slabBytes: chosen(largeFileBlockMB).map { $0 << 20 },
+            pipelineVerification: chosen(largeFileVerifyOrder).map { $0 == 1 }
+        )
+    }
+
+    func resetSyncTuning() {
+        smallFileLimitKB = 0
+        smallFileWorkers = 0
+        smallFileBatch = 0
+        largeFileBlockMB = 0
+        largeFileVerifyOrder = 0
+    }
 
     /// External backup session destinations configured by the user.
     var backupDestinations: [BackupDestination] {
@@ -98,6 +125,11 @@ final class AppSettings {
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")
+        smallFileWorkers = d.integer(forKey: "smallFileWorkers")
+        smallFileBatch = d.integer(forKey: "smallFileBatch")
+        largeFileBlockMB = d.integer(forKey: "largeFileBlockMB")
+        largeFileVerifyOrder = d.integer(forKey: "largeFileVerifyOrder")
         if let data = d.data(forKey: "backupDestinations"),
            let decoded = try? JSONDecoder().decode([BackupDestination].self, from: data) {
             backupDestinations = decoded.uniquedByID()

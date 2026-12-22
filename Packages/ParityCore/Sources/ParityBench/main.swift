@@ -7,12 +7,14 @@ private func usageAndExit(_ message: String? = nil) -> Never {
     fputs("""
     Usage:
       parity-bench --source <dir> --dest <scratch-dir> [--dest <scratch-dir-2> ...]
-                   [--label <name>] [--incremental] [--keep] [--json]
+                   [--label <name>] [--incremental] [--keep] [--json] [--no-verify]
+      parity-bench gaps <session-folder> [<session-folder> ...]
 
     Safety:
       --source is opened strictly read-only.
       Every --dest path MUST contain "_ParityBench" so real archives can never be modified.
       By default scratch destinations are removed after completion unless --keep is passed.
+      --no-verify skips the read-back checksum and CR3 checks, to measure what verification costs.
 
     """, stderr)
     exit(message == nil ? 0 : 2)
@@ -52,6 +54,14 @@ struct BenchOptions {
     var runIncremental: Bool = false
     var keepScratch: Bool = false
     var jsonOutput: Bool = false
+    var skipVerification: Bool = false
+}
+
+if CommandLine.arguments.dropFirst().first == "scan" {
+    ScanProfile.run(Array(CommandLine.arguments.dropFirst(2)))
+}
+if CommandLine.arguments.dropFirst().first == "gaps" {
+    GapReport.run(Array(CommandLine.arguments.dropFirst(2)))
 }
 
 var opts = BenchOptions()
@@ -77,6 +87,8 @@ while i < args.count {
         opts.keepScratch = true
     case "--json":
         opts.jsonOutput = true
+    case "--no-verify":
+        opts.skipVerification = true
     case "--help", "-h":
         usageAndExit()
     default:
@@ -135,12 +147,14 @@ do {
 
     let planStart = Date()
     let plans = dests.map { dest in
-        BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        var plan = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        plan.volumeProfile.benchmarkSkipsVerification = opts.skipVerification
+        return plan
     }
     let planSeconds = Date().timeIntervalSince(planStart)
 
     for (idx, p) in plans.enumerated() {
-        let tuning = p.volumeProfile.tuningProfile(sourceWholeDiskID: p.sourceProfile.wholeDiskID)
+        let tuning = p.tuning
         let smallCount = p.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize < tuning.smallFileThresholdBytes }.count
         let largeCount = p.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize >= tuning.smallFileThresholdBytes }.count
         let sqliteCount = p.copies.filter(\.isSQLiteSessionDB).count
@@ -151,7 +165,7 @@ do {
                   fs=\(sourceProfile.filesystemType) disk=\(sourceProfile.wholeDiskID ?? "none") rotational=\(sourceProfile.isRotational) local=\(sourceProfile.isLocal)
         Dest:     \(p.backupRoot.path) (\(p.destination.volumeName))
                   fs=\(p.volumeProfile.filesystemType) disk=\(p.volumeProfile.wholeDiskID ?? "none") rotational=\(p.volumeProfile.isRotational) local=\(p.volumeProfile.isLocal)
-        Tuning:   slab=\(tuning.slabBytes >> 20) MiB | smallWorkers=\(tuning.smallFileWorkers) | uncached=\(tuning.largeFileUncached) | prealloc=\(tuning.usePreallocate) | pipelineVerify=\(tuning.pipelineVerification)
+        Tuning:   slab=\(tuning.slabBytes >> 20) MiB | smallWorkers=\(tuning.smallFileWorkers) | uncached=\(tuning.largeFileUncached) | prealloc=\(tuning.usePreallocate) | pipelineVerify=\(tuning.pipelineVerification) | verify=\(!tuning.skipsVerification)
         Planned:  \(p.copies.count) files (large=\(largeCount), small=\(smallCount), sqlite=\(sqliteCount)) | \(formatBytes(p.totalBytesToCopy)) | plan=\(String(format: "%.2fs", planSeconds))
         """)
         if let issue = p.preflightIssue {
@@ -237,14 +251,17 @@ do {
 
     print("\n--- Results: \(runLabel) ---")
     for r in results {
-        let verifiedMBs = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
-        let mediaIOEstMBs = verifiedMBs * 2.0 // 1x write + 1x uncached F_NOCACHE read-back verify
+        let copyMBs = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
+        // 1x write, plus 1x uncached F_NOCACHE read-back when verifying
+        let mediaIOEstMBs = copyMBs * (opts.skipVerification ? 1.0 : 2.0)
+        let mediaIOLabel = opts.skipVerification ? "est. media W" : "est. media R+W"
         let filesPerSec = execSeconds > 0 ? Double(r.copiedCount) / execSeconds : 0
         print("""
         Dest:               \(r.destination.volumeName) (\(r.succeeded ? "OK" : "FAILED"))
         Wall Time:          \(String(format: "%.2fs", execSeconds)) (plan: \(String(format: "%.2fs", planSeconds)))
         Copied:             \(r.copiedCount) files | \(formatBytes(r.bytesCopied)) | fanoutShared=\(r.fanoutSharedCount) | cloned=\(r.clonedCount)
-        Verified Rate:      \(String(format: "%.1f MB/s", verifiedMBs)) (est. media R+W: \(String(format: "%.1f MB/s", mediaIOEstMBs)) | peak EWMA: \(String(format: "%.1f MB/s", printer.peakEWMA / 1_000_000.0)))
+        Drive:              \(r.writeSpeed?.summary ?? "too little written to measure")
+        \(opts.skipVerification ? "Unverified Rate:" : "Verified Rate:  ")    \(String(format: "%.1f MB/s", copyMBs)) (\(mediaIOLabel): \(String(format: "%.1f MB/s", mediaIOEstMBs)) | peak EWMA: \(String(format: "%.1f MB/s", printer.peakEWMA / 1_000_000.0)))
         File Rate:          \(String(format: "%.1f files/s", filesPerSec))
         Peak RSS:           \(formatMiB(rss))
         Metadata:           datesPreserved=\(!r.datesNotPreserved) | metadataDegraded=\(r.metadataDegraded) | errors=\(r.errors.count)
@@ -262,22 +279,27 @@ do {
             "host": sysctlString("hw.model"),
             "planSeconds": planSeconds,
             "execSeconds": execSeconds,
+            "verified": !opts.skipVerification,
             "peakRSSBytes": rss,
             "incrementalPlanSeconds": incrementalPlanSeconds as Any,
             "incrementalCopies": incrementalCopies as Any,
             "results": results.map { r -> [String: Any] in
-                [
+                let copyMBps = execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0
+                var entry: [String: Any] = [
                     "volume": r.destination.volumeName,
                     "succeeded": r.succeeded,
                     "copiedCount": r.copiedCount,
                     "bytesCopied": r.bytesCopied,
                     "fanoutSharedCount": r.fanoutSharedCount,
-                    "verifiedMBps": execSeconds > 0 ? (Double(r.bytesCopied) / 1_000_000.0) / execSeconds : 0,
+                    "copyMBps": copyMBps,
                     "peakEWMAMBps": printer.peakEWMA / 1_000_000.0,
                     "datesNotPreserved": r.datesNotPreserved,
                     "metadataDegraded": r.metadataDegraded,
                     "errorCount": r.errors.count,
                 ]
+                // Kept for comparisons with older runs, and only when the copies really were verified.
+                if !opts.skipVerification { entry["verifiedMBps"] = copyMBps }
+                return entry
             },
         ]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),

@@ -132,6 +132,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Also write the human-readable transfer log into `<BackupSession>/_Parity/Logs/yyyy-MM-dd/`, so the
     /// record of what was copied travels with the drive.
     public var writesLogsToBackup: Bool = true
+    /// Copy settings chosen by the user in place of the automatic ones.
+    public var tuning = IoTuningOverrides()
 
     public init(
         archiveRemovedFiles: Bool = true,
@@ -175,6 +177,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
 public enum BackupPreflightIssue: Sendable, Hashable {
     case driveNotConnected
     case destinationFolderMissing
+    /// The backup is set to a whole drive, so everything else on it would count as removed from the session.
+    case destinationIsWholeDrive
     case volumeUUIDMismatch(expected: String, actual: String)
     case destinationOpenInCaptureOne
     case permissionDenied(String)
@@ -188,6 +192,8 @@ public enum BackupPreflightIssue: Sendable, Hashable {
             return "Backup drive is not connected."
         case .destinationFolderMissing:
             return "Backup folder is missing on the mounted drive (it may have been moved or renamed)."
+        case .destinationIsWholeDrive:
+            return "This backup is set to the whole drive, so Parity won't sync to it. Remove it in Settings › Backups and add the drive again to use a folder for this session."
         case .volumeUUIDMismatch:
             return "A different drive with the same name is mounted. Reconnect the original backup drive."
         case .destinationOpenInCaptureOne:
@@ -495,6 +501,8 @@ public struct BackupSyncProgress: Sendable, Hashable {
     public var currentFile: String?
     public var bytesPerSecond: Double?
     public var estimatedSecondsRemaining: Double?
+    /// Set while the drive is writing far below its normal speed.
+    public var slowDrive: SlowDrive?
 
     public init(
         destinationID: String,
@@ -506,7 +514,8 @@ public struct BackupSyncProgress: Sendable, Hashable {
         bytesTotal: UInt64,
         currentFile: String? = nil,
         bytesPerSecond: Double? = nil,
-        estimatedSecondsRemaining: Double? = nil
+        estimatedSecondsRemaining: Double? = nil,
+        slowDrive: SlowDrive? = nil
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
@@ -518,6 +527,37 @@ public struct BackupSyncProgress: Sendable, Hashable {
         self.currentFile = currentFile
         self.bytesPerSecond = bytesPerSecond
         self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.slowDrive = slowDrive
+    }
+}
+
+/// One entry of `BackupSyncResult.errors`, split up for display.
+public struct BackupIssue: Sendable, Hashable {
+    public var volumeName: String
+    /// File name, or nil when the problem isn't about one file.
+    public var file: String?
+    /// The file's folder within the session; nil at its top level.
+    public var folder: String?
+    public var reason: String
+
+    /// `error` is "relative/path: reason". Anything else is shown whole.
+    public init(volumeName: String, error: String) {
+        self.volumeName = volumeName
+        guard let split = error.range(of: ": ") else { reason = error; return }
+        let path = String(error[..<split.lowerBound])
+        guard !path.isEmpty, path.contains("/") || !(path as NSString).pathExtension.isEmpty else { reason = error; return }
+        file = (path as NSString).lastPathComponent
+        let parent = (path as NSString).deletingLastPathComponent
+        folder = parent.isEmpty ? nil : parent
+        reason = String(error[split.upperBound...])
+    }
+
+    /// Plain text, for the clipboard.
+    public static func text(_ issues: [BackupIssue]) -> String {
+        issues.map { i in
+            let path = [i.folder, i.file].compactMap { $0 }.joined(separator: "/")
+            return "\(i.volumeName): " + (path.isEmpty ? i.reason : "\(path)\n  \(i.reason)")
+        }.joined(separator: "\n")
     }
 }
 
@@ -549,6 +589,8 @@ public struct BackupSyncResult: Sendable, Hashable {
     /// Files skipped because they changed on the primary while being copied. Not errors (the next
     /// pass picks them up), but reported so a run is never silently "up to date" while files lag.
     public var changedDuringCopy: [String] = []
+    /// nil on network shares (their writes land in memory first) and when too little was copied to tell.
+    public var writeSpeed: WriteSpeed?
     public var finishedAt: Date = Date()
 
     public init(destination: BackupDestination) {
@@ -601,13 +643,13 @@ enum BackupVolumeCheck {
 
     static func availableCapacity(at url: URL) -> UInt64? {
         let rv = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        if let important = rv?.volumeAvailableCapacityForImportantUsage, important >= 0 {
-            return UInt64(important)
-        }
-        if let cap = rv?.volumeAvailableCapacity, cap >= 0 {
-            return UInt64(cap)
-        }
-        return nil
+        return availableCapacity(important: rv?.volumeAvailableCapacityForImportantUsage, plain: rv?.volumeAvailableCapacity)
+    }
+
+    /// `important` adds what macOS could reclaim to the plain free space, so it should never be the smaller one.
+    /// It sometimes reads 0 on a drive with plenty free, which would refuse a backup that fits.
+    static func availableCapacity(important: Int64?, plain: Int?) -> UInt64? {
+        [important, plain.map(Int64.init)].compactMap { $0 }.filter { $0 >= 0 }.max().map(UInt64.init)
     }
 }
 
@@ -695,6 +737,11 @@ public enum BackupPlanner {
         }
 
         let backupRoot = dstExists ? rawBackupRoot.resolvingSymlinksInPath() : rawBackupRoot
+
+        // A sync mirrors the session, archiving whatever else is there: never point that at a whole drive.
+        if BackupDiscovery.isVolumeRoot(backupRoot) {
+            return fail(.destinationIsWholeDrive)
+        }
 
         // 5. Refuse to write into a backup session currently open in Capture One.
         if let openURL = openCaptureOneSessionURL?.standardizedFileURL.resolvingSymlinksInPath(),
@@ -1514,6 +1561,61 @@ public enum BackupSyncer {
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
+        let recorder = writeSpeedRecorder(for: inputPlan, store: store)
+        var result = run(
+            plan: inputPlan, store: store, audit: audit, allowBulkRemoval: allowBulkRemoval,
+            allowBackupOnlyArchive: allowBackupOnlyArchive, allowSubstantialChanges: allowSubstantialChanges,
+            approval: approval, gate: gate, shouldStop: shouldStop, writeSpeed: recorder,
+            throttleProgress: throttleProgress, progress: progress)
+        result.writeSpeed = finish(recorder, store: store)
+        return result
+    }
+
+    /// nil for network shares: their writes land in memory first, so timing them says nothing about the drive.
+    private static func writeSpeedRecorder(for plan: BackupSyncPlan, store: IndexStore?) -> WriteSpeedRecorder? {
+        guard plan.hasWork, plan.tuning.largeFileUncached else { return nil }
+        // Plain free space: `availableCapacity` adds what macOS could reclaim, which the drive still sees as used.
+        let volume = BackupVolumeCheck.mountedVolume(for: plan.backupRoot)
+        let values = try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey])
+        // The volume's own ID, so one drive is recognised across sessions, renames and ports.
+        let driveID = values?.volumeUUIDString ?? plan.destination.volumeUUID
+        return WriteSpeedRecorder(freeBytes: values?.volumeAvailableCapacity.map { UInt64(max(0, $0)) },
+                                  driveID: driveID, usual: driveID.flatMap { store?.usualWriteSpeed(driveID: $0) })
+    }
+
+    /// Ends the recording, remembering the drive's speed once enough was written to trust it.
+    private static func finish(_ recorder: WriteSpeedRecorder?, store: IndexStore?) -> WriteSpeed? {
+        guard let recorder, let speed = recorder.finish() else { return nil }
+        if let id = recorder.driveID, speed.samples.count >= WriteSpeed.slowSamples {
+            store?.recordWriteSpeed(driveID: id, speed.normal)
+        }
+        return speed
+    }
+
+    /// Logs a file that couldn't be backed up and describes it as "relative/path: reason" (see `BackupIssue`).
+    private static func failure(_ item: BackupSyncPlan.CopyItem, _ error: Error, plan: BackupSyncPlan, audit: AuditLog?) -> String {
+        var reason = error.localizedDescription
+        if case .sourceIO(_, ENOENT)? = error as? ParityError, FileManager.default.fileExists(atPath: plan.primaryRoot.path) {
+            reason = "Moved, renamed or deleted in the session while the backup was running. The next backup will pick up the change."
+        }
+        audit?.append(.init(action: "backup-error", source: item.sourceURL.path, destination: item.destinationURL.path, note: reason))
+        return "\(item.relativePath): \(reason)"
+    }
+
+    private static func run(
+        plan inputPlan: BackupSyncPlan,
+        store: IndexStore?,
+        audit: AuditLog?,
+        allowBulkRemoval: Bool,
+        allowBackupOnlyArchive: Bool,
+        allowSubstantialChanges: Bool,
+        approval: BackupSyncApproval?,
+        gate: ExecutionGate?,
+        shouldStop: (@Sendable () -> Bool)?,
+        writeSpeed: WriteSpeedRecorder?,
+        throttleProgress: Bool,
+        progress: (@Sendable (BackupSyncProgress) -> Void)?
+    ) -> BackupSyncResult {
         let audit = logAudit(audit, for: inputPlan)
         var result = BackupSyncResult(destination: inputPlan.destination)
 
@@ -1572,7 +1674,7 @@ public enum BackupSyncer {
 
         let fm = FileManager.default
         let backupRoot = plan.backupRoot
-        let tuning = plan.volumeProfile.tuningProfile(sourceWholeDiskID: plan.sourceProfile.wholeDiskID)
+        let tuning = plan.tuning
 
         // Ensure backup root exists (for newly approved folder suggestions).
         if !fm.fileExists(atPath: backupRoot.path) {
@@ -1598,6 +1700,7 @@ public enum BackupSyncer {
                 volumeName: plan.destination.volumeName,
                 filesTotal: totalFiles,
                 bytesTotal: totalBytes,
+                slowDrive: { writeSpeed?.slowDrive },
                 onSnapshot: cb
             )
         }
@@ -1702,7 +1805,7 @@ public enum BackupSyncer {
                         stagedPaths[i] = stageURL
                     } catch {
                         if checkDisconnected(error) { result.disconnected = true; result.finishedAt = Date(); return result }
-                        result.errors.append("Rename \(m.fromRelativePath): \(error.localizedDescription)")
+                        result.errors.append("\(m.fromRelativePath): Couldn't rename the backup copy. \(error.localizedDescription)")
                     }
                 }
             }
@@ -1740,7 +1843,7 @@ public enum BackupSyncer {
                         try? fm.moveItem(at: staged, to: m.fromDestinationURL)
                     }
                     if checkDisconnected(error) { result.disconnected = true; break }
-                    result.errors.append("Move \(m.fromRelativePath) → \(m.toRelativePath): \(error.localizedDescription)")
+                    result.errors.append("\(m.fromRelativePath): Couldn't move the backup copy to \(m.toRelativePath). \(error.localizedDescription)")
                 }
             }
             store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: manifestRemoves)
@@ -1784,7 +1887,7 @@ public enum BackupSyncer {
                 relativePath: c.item.relativePath, size: c.item.sourceSize, mtime: c.item.sourceMtime,
                 xxh64: c.hash.hex16, primaryInode: c.item.sourceInode, frameKey: c.item.frameKey
             ))
-            if let record = verifiedCopyRecord(for: c.item) {
+            if !tuning.skipsVerification, let record = verifiedCopyRecord(for: c.item) {
                 if c.item.isCR3, let fk = c.item.frameKey {
                     hashBatch[fk] = record
                 } else {
@@ -1858,9 +1961,7 @@ public enum BackupSyncer {
                                     note: "dest=\(plan.destination.volumeName)"))
             } catch {
                 if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                    destination: item.destinationURL.path, note: error.localizedDescription))
+                result.errors.append(failure(item, error, plan: plan, audit: audit))
             }
         }
         flushStoreBatches()
@@ -1944,7 +2045,7 @@ public enum BackupSyncer {
                             let disc = checkDisconnected(error)
                             box.lock.lock()
                             if disc { box.disconnected = true }
-                            else { box.errors.append("\(item.relativePath): \(error.localizedDescription)") }
+                            else { box.errors.append(failure(item, error, plan: plan, audit: audit)) }
                             box.lock.unlock()
                         }
                     }
@@ -2005,7 +2106,7 @@ public enum BackupSyncer {
                                 let disc = checkDisconnected(error)
                                 cbox.lock.lock()
                                 if disc { cbox.disconnected = true }
-                                else { cbox.errors.append("\(entry.item.relativePath): \(error.localizedDescription)") }
+                                else { cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit)) }
                                 cbox.lock.unlock()
                             }
                         }
@@ -2106,6 +2207,7 @@ public enum BackupSyncer {
                             store: store,
                             gate: gate,
                             shouldStop: shouldStop,
+                            writeSpeed: writeSpeed,
                             onChunkBytes: { delta in
                                 addProgressBytes(delta, "Copying files", item.relativePath)
                             }
@@ -2163,9 +2265,7 @@ public enum BackupSyncer {
                             }
                             continue
                         }
-                        result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                        audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                            destination: item.destinationURL.path, note: error.localizedDescription))
+                        result.errors.append(failure(item, error, plan: plan, audit: audit))
                         break
                     }
                 }
@@ -2184,9 +2284,7 @@ public enum BackupSyncer {
                 if checkDisconnected(error) {
                     result.disconnected = true
                 } else {
-                    result.errors.append("\(item.relativePath): \(error.localizedDescription)")
-                    audit?.append(.init(action: "backup-error", source: item.sourceURL.path,
-                                        destination: item.destinationURL.path, note: error.localizedDescription))
+                    result.errors.append(failure(item, error, plan: plan, audit: audit))
                 }
             }
             flushStoreBatches()
@@ -2222,7 +2320,7 @@ public enum BackupSyncer {
                 addProgressFiles(1)
             } catch {
                 if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append("Archive \(item.relativePath): \(error.localizedDescription)")
+                result.errors.append("\(item.relativePath): Couldn't archive the backup copy. \(error.localizedDescription)")
             }
         }
         store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: removedManifestPaths)
@@ -2388,12 +2486,15 @@ public enum BackupSyncer {
         let fm = FileManager.default
         let primaryGroups = Dictionary(grouping: runnable) { $0.primaryRoot.path }
         let fanoutBox = FanoutStateBox()
+        // One recorder per drive for the whole run: shared files first, then the drive's own.
+        let fanoutSpeeds = Dictionary(runnable.map { ($0.destination.id, writeSpeedRecorder(for: $0, store: store)) }, uniquingKeysWith: { a, _ in a })
+            .compactMapValues { $0 }
 
         for (_, groupPlans) in primaryGroups where groupPlans.count > 1 {
             // Map relativePath -> [(plan, copyItem)]
             var byRelPath: [String: [(plan: BackupSyncPlan, item: BackupSyncPlan.CopyItem)]] = [:]
             for p in groupPlans {
-                let tuning = p.volumeProfile.tuningProfile(sourceWholeDiskID: p.sourceProfile.wholeDiskID)
+                let tuning = p.tuning
                 for c in p.copies where !c.isSQLiteSessionDB
                     && c.sourceSize >= tuning.smallFileThresholdBytes
                     && c.bytesRemaining == c.sourceSize {
@@ -2407,7 +2508,7 @@ public enum BackupSyncer {
 
             guard !sharedEntries.isEmpty else { continue }
 
-            let slabBytes = groupPlans.map { $0.volumeProfile.tuningProfile(sourceWholeDiskID: $0.sourceProfile.wholeDiskID).slabBytes }.min() ?? (4 << 20)
+            let slabBytes = groupPlans.map { $0.tuning.slabBytes }.min() ?? (4 << 20)
             let maxSharedSize = sharedEntries.compactMap { $0.value.first?.item.sourceSize }.max() ?? 0
             let activeSlab = maxSharedSize >= (32 << 20) ? slabBytes : min(slabBytes, 4 << 20)
             let slabPool = AlignedSlabPool(slabBytes: activeSlab, slabCount: 4)
@@ -2420,11 +2521,13 @@ public enum BackupSyncer {
             var fanoutEstimators: [String: ThroughputEstimator] = [:]
             if let progress {
                 for p in groupPlans {
+                    let speed = fanoutSpeeds[p.destination.id]
                     let est = ThroughputEstimator(
                         destinationID: p.destination.id,
                         volumeName: p.destination.volumeName,
                         filesTotal: p.moves.count + p.copies.count + p.archives.count,
                         bytesTotal: p.totalBytesToCopy,
+                        slowDrive: { speed?.slowDrive },
                         onSnapshot: progress
                     )
                     if throttleProgress { est.start() }
@@ -2435,6 +2538,15 @@ public enum BackupSyncer {
                 for est in fanoutEstimators.values { est.stop(emitFinal: false) }
             }
             let estimatorsSnapshot = fanoutEstimators
+
+            // Verify and commit file N on a background thread while file N+1 streams to the drives, as
+            // the single-drive path does. Spinning disks keep it in step to avoid seeking between the two.
+            let pipelineCommits = groupPlans.allSatisfy {
+                $0.tuning.pipelineVerification
+            }
+            let commitThread = SerialJobThread(name: "com.bencolson.parity.fanout-verify", maxQueued: 2)
+            // Declared after the estimators' defer so it runs first: commits still report into them.
+            defer { commitThread.waitAll() }
 
             for (relPath, targets) in sharedEntries {
                 if let gate, !gate.waitIfPaused() {
@@ -2500,7 +2612,7 @@ public enum BackupSyncer {
 
                 var lanes: [LaneState] = []
                 for t in liveTargets {
-                    let tuning = t.plan.volumeProfile.tuningProfile(sourceWholeDiskID: t.plan.sourceProfile.wholeDiskID)
+                    let tuning = t.plan.tuning
                     let tmpURL = t.item.destinationURL.deletingLastPathComponent()
                         .appendingPathComponent(".\(t.item.destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
                     let lane = LaneState(plan: t.plan, item: t.item, tuning: tuning, tmpURL: tmpURL)
@@ -2524,57 +2636,45 @@ public enum BackupSyncer {
                     }
                 }
 
-                // Single-source-read fan-out loop: read each slab ONCE, write concurrently to all healthy lanes + hash inline.
-                final class HasherBox: @unchecked Sendable {
-                    var hasher = XXHash64()
-                }
-                let hasherBox = HasherBox()
+                // Single-source-read fan-out loop: a reader thread reads and hashes each slab ONCE, up to the
+                // pool's depth ahead, while this thread writes each slab to every healthy lane concurrently.
                 var offset: UInt64 = 0
                 var interrupted = false
-                var readFailed = false
-
-                while offset < srcSize {
-                    if let gate, !gate.waitIfPaused() { interrupted = true; break }
-                    if shouldStop?() == true { interrupted = true; break }
+                var readState = LargeReadState(
+                    hasher: XXHash64(), strideIndex: 0, strideStart: 0, strideProgress: 0,
+                    strideHasher: XXHash64(), strideAligned: true
+                )
+                let burst = LargeReadBurst(
+                    fd: srcFD, from: 0, size: srcSize, chunkSize: slabPool.slabBytes, state: readState,
+                    strideSize: 0, relativePath: relPath,
+                    readAhead: liveTargets[0].plan.sourceProfile.isLocal,
+                    pool: slabPool, sourceName: relPath
+                )
+                burst.start()
+                var stopWriting = false
+                while let chunk = burst.next() {
+                    defer { chunk.slab.release() }
+                    // After a stop, chunks already read are released unwritten; the burst ends shortly.
+                    if stopWriting { continue }
+                    if let gate, !gate.waitIfPaused() { interrupted = true }
+                    else if shouldStop?() == true { interrupted = true }
                     let healthy = lanes.filter { $0.fd >= 0 && $0.failedError == nil }
-                    if healthy.isEmpty { break }
-
-                    guard let slab = slabPool.acquire(initialRefCount: 1) else { interrupted = true; break }
-                    let toRead = Int(min(UInt64(slab.capacity), srcSize - offset))
-                    if liveTargets[0].plan.sourceProfile.isLocal && offset + UInt64(toRead) < srcSize {
-                        PosixIOHints.adviseRead(fd: srcFD, offset: offset + UInt64(toRead), length: slab.capacity)
+                    if interrupted || healthy.isEmpty {
+                        stopWriting = true
+                        burst.requestStop()
+                        continue
                     }
 
-                    var got = 0
-                    while got < toRead {
-                        let r = pread(srcFD, slab.pointer + got, toRead - got, off_t(offset) + off_t(got))
-                        if r < 0 {
-                            if errno == EINTR { continue }
-                            readFailed = true
-                            break
-                        }
-                        if r == 0 { break }
-                        got += r
-                    }
-                    if readFailed || got == 0 {
-                        slab.release()
-                        break
-                    }
-                    slab.validLength = got
-                    slab.fileOffset = offset
-
-                    // Run inline XXH64 (idx == 0) concurrently with all target lane writes (idx 1...N).
+                    let slab = chunk.slab
+                    let count = chunk.count
+                    let fileOffset = off_t(offset)
                     // concurrentPerform includes the calling thread, preventing cooperative-pool starvation.
-                    let slabBytesCount = got
-                    DispatchQueue.concurrentPerform(iterations: healthy.count + 1) { idx in
-                        if idx == 0 {
-                            hasherBox.hasher.update(UnsafeRawBufferPointer(start: slab.pointer, count: slabBytesCount))
-                            return
-                        }
-                        let lane = healthy[idx - 1]
+                    DispatchQueue.concurrentPerform(iterations: healthy.count) { idx in
+                        let lane = healthy[idx]
                         var written = 0
-                        while written < slab.validLength {
-                            let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
+                        let writeStart = WriteSpeedRecorder.now()
+                        while written < count {
+                            let w = pwrite(lane.fd, slab.pointer + written, count - written, fileOffset + off_t(written))
                             if w <= 0 {
                                 if w < 0 && errno == EINTR { continue }
                                 let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
@@ -2586,17 +2686,21 @@ public enum BackupSyncer {
                             }
                             written += w
                         }
+                        fanoutSpeeds[lane.plan.destination.id]?.add(bytes: written, since: writeStart)
                         if written > 0, let est = estimatorsSnapshot[lane.plan.destination.id] {
                             est.addBytes(UInt64(written))
                             if !throttleProgress { est.tick() }
                         }
                     }
-                    slab.release()
-
-                    offset &+= UInt64(got)
+                    readState = chunk.stateAfter
+                    offset &+= UInt64(count)
                 }
+                burst.join()
+                let readFailed = burst.readError != nil
+                if burst.poolClosed { interrupted = true }
 
-                // Close & flush all lane staging descriptors, check source mutation, verify & commit per lane.
+                // Close lane staging descriptors, check source mutation, verify & commit per lane. The commit
+                // flushes each staging file itself, so there is no flush here.
                 var postStat = stat()
                 let sourceMutated = readFailed
                     || fstat(srcFD, &postStat) != 0
@@ -2607,23 +2711,13 @@ public enum BackupSyncer {
                     || postStat.st_ctimespec.tv_nsec != preStat.st_ctimespec.tv_nsec
                     || offset != srcSize
 
-                let expectedHash = hasherBox.hasher.digest()
+                // A source that changed or failed to read mid-copy is recorded on no lane here: it stays out
+                // of `handledByFanout`, so each destination's own pass below retries it and reports it.
+                let expectedHash = readState.hasher.digest()
                 var commitLanes: [LaneState] = []
 
                 for lane in lanes {
-                    if lane.fd >= 0 {
-                        if !interrupted && !sourceMutated && lane.failedError == nil {
-                            do {
-                                try PosixIOHints.flushDescriptor(lane.fd, strict: false)
-                            } catch {
-                                if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
-                                    lane.disconnected = true
-                                }
-                                lane.failedError = error
-                            }
-                        }
-                        close(lane.fd); lane.fd = -1
-                    }
+                    if lane.fd >= 0 { close(lane.fd); lane.fd = -1 }
                     if interrupted || sourceMutated || lane.failedError != nil {
                         unlink(lane.tmpURL.path)
                         fanoutBox.lock.lock()
@@ -2634,7 +2728,8 @@ public enum BackupSyncer {
                         } else if interrupted {
                             fanoutBox.tallies[id, default: FanoutTally()].interrupted = true
                         } else if let err = lane.failedError {
-                            fanoutBox.tallies[id, default: FanoutTally()].errors.append("\(relPath): \(err.localizedDescription)")
+                            fanoutBox.tallies[id, default: FanoutTally()].errors.append(
+                                failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                             fanoutBox.handledByFanout[id, default: []].insert(relPath)
                         }
                         fanoutBox.lock.unlock()
@@ -2645,81 +2740,84 @@ public enum BackupSyncer {
 
                 let lanesToCommit = commitLanes
                 if !lanesToCommit.isEmpty {
-                    DispatchQueue.concurrentPerform(iterations: lanesToCommit.count) { laneIdx in
-                        let lane = lanesToCommit[laneIdx]
-                        let runArchiveRoot = lane.plan.backupRoot
-                            .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
-                            .appendingPathComponent(runStamp, isDirectory: true)
-                        let job = PipelinedVerifier.PendingCommit(
-                            item: lane.item,
-                            tmpURL: lane.tmpURL,
-                            expectedHash: expectedHash,
-                            copiedBytes: srcSize,
-                            resumeModeWasZeroReread: false,
-                            resumeModeWasStride: false,
-                            sourceMtime: readMtime,
-                            archiveExisting: { existingURL in
-                                if lane.plan.policy.archiveReplacedFiles {
-                                    let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
-                                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                                    try FileManager.default.moveItem(at: existingURL, to: target)
+                    let commitAll = {
+                        DispatchQueue.concurrentPerform(iterations: lanesToCommit.count) { laneIdx in
+                            let lane = lanesToCommit[laneIdx]
+                            let runArchiveRoot = lane.plan.backupRoot
+                                .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+                                .appendingPathComponent(runStamp, isDirectory: true)
+                            let job = PipelinedVerifier.PendingCommit(
+                                item: lane.item,
+                                tmpURL: lane.tmpURL,
+                                expectedHash: expectedHash,
+                                copiedBytes: srcSize,
+                                resumeModeWasZeroReread: false,
+                                resumeModeWasStride: false,
+                                sourceMtime: readMtime,
+                                archiveExisting: { existingURL in
+                                    if lane.plan.policy.archiveReplacedFiles {
+                                        let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
+                                        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                                        try FileManager.default.moveItem(at: existingURL, to: target)
+                                    }
                                 }
-                            }
-                        )
-                        let outcome = PipelinedVerifier.verifyAndCommit(
-                            job, profile: lane.plan.volumeProfile, tuning: lane.tuning,
-                            destinationID: lane.plan.destination.id, store: store
-                        )
-                        fanoutBox.lock.lock()
-                        let id = lane.plan.destination.id
-                        switch outcome {
-                        case .success(let committed):
-                            var t = fanoutBox.tallies[id, default: FanoutTally()]
-                            t.copied += 1
-                            if lane.item.isRepair { t.repaired += 1 }
-                            t.bytes &+= srcSize
-                            t.shared += 1
-                            if !committed.datesPreserved { t.datesNotPreserved = true }
-                            if committed.metadataDegraded { t.metadataDegraded = true }
-                            fanoutBox.tallies[id] = t
-                            fanoutBox.handledByFanout[id, default: []].insert(relPath)
-                            fanoutBox.lock.unlock()
-                            if let est = estimatorsSnapshot[id] {
-                                est.addFiles(1)
-                                if !throttleProgress { est.tick() }
-                            }
-
-                            store?.recordBackupManifest(destinationID: id, [BackupManifestRecord(
-                                relativePath: relPath, size: srcSize, mtime: srcMtime,
-                                xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
-                            )])
-                            if let record = verifiedCopyRecord(for: lane.item) {
-                                if lane.item.isCR3, let fk = lane.item.frameKey {
-                                    store?.recordBackupHashes(destinationID: id, [fk: record])
-                                } else {
-                                    store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
-                                }
-                            }
-                            logAudit(audit, for: lane.plan)?.append(.init(
-                                action: lane.item.isRepair ? "backup-repair" : "backup-fanout-copy", source: srcURL.path,
-                                destination: lane.item.destinationURL.path, frameKey: lane.item.frameKey,
-                                xxh64: expectedHash.hex16,
-                                note: lane.item.isRepair ? "previous copy failed its checksum" : "read once for all drives",
-                                bytes: srcSize
-                            ))
-                        case .failure(let err):
-                            var t = fanoutBox.tallies[id, default: FanoutTally()]
-                            if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
-                                t.disconnected = true
-                                fanoutBox.deadLanes.insert(id)
-                            } else {
-                                t.errors.append("\(relPath): \(err.localizedDescription)")
+                            )
+                            let outcome = PipelinedVerifier.verifyAndCommit(
+                                job, profile: lane.plan.volumeProfile, tuning: lane.tuning,
+                                destinationID: lane.plan.destination.id, store: store
+                            )
+                            fanoutBox.lock.lock()
+                            let id = lane.plan.destination.id
+                            switch outcome {
+                            case .success(let committed):
+                                var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                t.copied += 1
+                                if lane.item.isRepair { t.repaired += 1 }
+                                t.bytes &+= srcSize
+                                t.shared += 1
+                                if !committed.datesPreserved { t.datesNotPreserved = true }
+                                if committed.metadataDegraded { t.metadataDegraded = true }
+                                fanoutBox.tallies[id] = t
                                 fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                fanoutBox.lock.unlock()
+                                if let est = estimatorsSnapshot[id] {
+                                    est.addFiles(1)
+                                    if !throttleProgress { est.tick() }
+                                }
+
+                                store?.recordBackupManifest(destinationID: id, [BackupManifestRecord(
+                                    relativePath: relPath, size: srcSize, mtime: srcMtime,
+                                    xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
+                                )])
+                                if !lane.tuning.skipsVerification, let record = verifiedCopyRecord(for: lane.item) {
+                                    if lane.item.isCR3, let fk = lane.item.frameKey {
+                                        store?.recordBackupHashes(destinationID: id, [fk: record])
+                                    } else {
+                                        store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
+                                    }
+                                }
+                                logAudit(audit, for: lane.plan)?.append(.init(
+                                    action: lane.item.isRepair ? "backup-repair" : "backup-fanout-copy", source: srcURL.path,
+                                    destination: lane.item.destinationURL.path, frameKey: lane.item.frameKey,
+                                    xxh64: expectedHash.hex16,
+                                    note: lane.item.isRepair ? "previous copy failed its checksum" : "read once for all drives",
+                                    bytes: srcSize
+                                ))
+                            case .failure(let err):
+                                var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                    t.disconnected = true
+                                    fanoutBox.deadLanes.insert(id)
+                                } else {
+                                    t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
+                                    fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                }
+                                fanoutBox.tallies[id] = t
+                                fanoutBox.lock.unlock()
                             }
-                            fanoutBox.tallies[id] = t
-                            fanoutBox.lock.unlock()
                         }
                     }
+                    if pipelineCommits { commitThread.submit(commitAll) } else { commitAll() }
                 }
             }
         }
@@ -2751,18 +2849,19 @@ public enum BackupSyncer {
                     p.totalBytesToCopy = p.copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
                 }
                 res = p.hasWork
-                    ? execute(
+                    ? run(
                         plan: p, store: store, audit: audit,
                         allowBulkRemoval: allowBulkRemovalFor.contains(id),
                         allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(id),
                         allowSubstantialChanges: allowSubstantialChangesFor.contains(id),
                         approval: approvalsByDestination[id],
-                        gate: gate, shouldStop: shouldStop,
+                        gate: gate, shouldStop: shouldStop, writeSpeed: fanoutSpeeds[id],
                         throttleProgress: throttleProgress, progress: progress
                     )
                     : BackupSyncResult(destination: p.destination)
             }
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
+            res.writeSpeed = finish(fanoutSpeeds[id], store: store)
             if let tally {
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied
@@ -3115,6 +3214,7 @@ public enum BackupSyncer {
         store: IndexStore?,
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?,
+        writeSpeed: WriteSpeedRecorder?,
         onChunkBytes: (UInt64) -> Void
     ) throws -> StageOutcome {
         let fm = FileManager.default
@@ -3300,30 +3400,31 @@ public enum BackupSyncer {
             }
         }
 
-        guard let slab = slabPool.acquire(initialRefCount: 1) else {
-            close(outFD); outFD = -1
-            return .interrupted(bytesCopied: 0)
-        }
-        defer { slab.release() }
-
-        let chunkSize = slab.capacity
-        let buf = slab.pointer
+        let chunkSize = slabPool.slabBytes
 
         var offset = resumeOffset
         var copiedThisPass: UInt64 = 0
         var interrupted = false
+        var pauseFlushed = true
 
-        var strideIndex = Int(offset / strideSize)
-        var strideStart = UInt64(strideIndex) * strideSize
-        var strideProgress = offset - strideStart
-        var strideHasher = XXHash64()
-        var strideAligned = (strideProgress == 0)
+        // Hash and stride state describing exactly the bytes written so far. The reader advances its
+        // own copy and hands a snapshot over with each chunk; the writer adopts it once that chunk is on
+        // the drive, so a pause, stop or error always records state that matches the partial file.
+        var readState = LargeReadState(
+            hasher: hasher,
+            strideIndex: Int(offset / strideSize),
+            strideStart: UInt64(Int(offset / strideSize)) * strideSize,
+            strideProgress: offset - UInt64(Int(offset / strideSize)) * strideSize,
+            strideHasher: XXHash64(),
+            strideAligned: (offset % strideSize) == 0
+        )
 
         var tailWindow = Data()
         tailWindow.reserveCapacity(tailBoundarySize)
 
         do {
             while offset < item.sourceSize {
+                // No reader is running here, so the idle release may close both descriptors.
                 if let gate {
                     let keepGoing = gate.waitIfPaused(idleReleaseDelay: 5.0) {
                         if outFD >= 0 {
@@ -3346,83 +3447,80 @@ public enum BackupSyncer {
                     break
                 }
 
-                let toRead = Int(min(UInt64(chunkSize), item.sourceSize - offset))
-                if tuning.useReadAhead && (offset + UInt64(toRead) < item.sourceSize) {
-                    PosixIOHints.adviseRead(fd: srcFD, offset: offset + UInt64(toRead), length: chunkSize)
-                }
-
-                var got = 0
-                while got < toRead {
-                    let r = pread(srcFD, buf + got, toRead - got, off_t(offset) + off_t(got))
-                    if r < 0 {
-                        if errno == EINTR { continue }
-                        throw ParityError.sourceIO("Read \(item.sourceURL.lastPathComponent)", errno)
-                    }
-                    if r == 0 { break }
-                    got += r
-                }
-                if got == 0 { break }
-
-                let rawPtr = UnsafeRawBufferPointer(start: buf, count: got)
-                hasher.update(rawPtr)
-
-                var written = 0
-                while written < got {
-                    let w = pwrite(outFD, buf + written, got - written, off_t(offset) + off_t(written))
-                    if w < 0 {
-                        if errno == EINTR { continue }
-                        throw ParityError.io("Write \(item.sourceURL.lastPathComponent)", errno)
-                    }
-                    written += w
-                }
-
-                if got >= tailBoundarySize {
-                    tailWindow = Data(bytes: buf + (got - tailBoundarySize), count: tailBoundarySize)
-                } else {
-                    tailWindow.append(Data(bytes: buf, count: got))
-                    if tailWindow.count > tailBoundarySize {
-                        tailWindow.removeFirst(tailWindow.count - tailBoundarySize)
-                    }
-                }
-
-                if useResumable {
-                    var posInChunk = 0
-                    while posInChunk < got {
-                        let roomInStride = Int(strideSize - strideProgress)
-                        let take = min(got - posInChunk, roomInStride)
-                        if strideAligned {
-                            strideHasher.update(UnsafeRawBufferPointer(start: buf + posInChunk, count: take))
+                // One burst: a reader thread reads and hashes ahead into the slab ring while this thread
+                // writes, so the source read and the hashing overlap the destination write. A pause or stop
+                // ends the burst at the next chunk boundary; chunks read ahead are dropped and re-read later.
+                let burst = LargeReadBurst(
+                    fd: srcFD, from: offset, size: item.sourceSize, chunkSize: chunkSize,
+                    state: readState, strideSize: useResumable ? strideSize : 0,
+                    relativePath: item.relativePath, readAhead: tuning.useReadAhead,
+                    pool: slabPool, sourceName: item.sourceURL.lastPathComponent
+                )
+                burst.start()
+                var writeError: Error?
+                var stopWriting = false
+                while let chunk = burst.next() {
+                    defer { chunk.slab.release() }
+                    // After an error, pause or stop, chunks already read ahead are dropped unwritten; the
+                    // next burst re-reads them from `offset`, which still matches the partial file.
+                    if writeError != nil || stopWriting { continue }
+                    let buf = chunk.slab.pointer
+                    let got = chunk.count
+                    var written = 0
+                    let writeStart = WriteSpeedRecorder.now()
+                    while written < got {
+                        let w = pwrite(outFD, buf + written, got - written, off_t(offset) + off_t(written))
+                        if w < 0 {
+                            if errno == EINTR { continue }
+                            writeError = ParityError.io("Write \(item.sourceURL.lastPathComponent)", errno)
+                            break
                         }
-                        strideProgress &+= UInt64(take)
-                        posInChunk += take
-                        if strideProgress == strideSize {
-                            if strideAligned {
-                                store?.recordBackupStride(destinationID: destinationID, BackupStrideRecord(
-                                    relativePath: item.relativePath,
-                                    strideIndex: strideIndex,
-                                    strideOffset: strideStart,
-                                    strideLength: strideSize,
-                                    xxh64: strideHasher.digest().hex16
-                                ))
-                            }
-                            strideIndex += 1
-                            strideStart &+= strideSize
-                            strideProgress = 0
-                            strideHasher = XXHash64()
-                            strideAligned = true
+                        written += w
+                    }
+                    if writeError != nil { burst.requestStop(); continue }
+                    writeSpeed?.add(bytes: written, since: writeStart)
+
+                    // Stride checkpoints are recorded only once their bytes are written.
+                    for stride in chunk.strides {
+                        store?.recordBackupStride(destinationID: destinationID, stride)
+                    }
+                    if got >= tailBoundarySize {
+                        tailWindow = Data(bytes: buf + (got - tailBoundarySize), count: tailBoundarySize)
+                    } else {
+                        tailWindow.append(Data(bytes: buf, count: got))
+                        if tailWindow.count > tailBoundarySize {
+                            tailWindow.removeFirst(tailWindow.count - tailBoundarySize)
                         }
                     }
-                }
+                    readState = chunk.stateAfter
+                    hasher = readState.hasher
+                    offset &+= UInt64(got)
+                    copiedThisPass &+= UInt64(got)
+                    onChunkBytes(UInt64(got))
 
-                offset &+= UInt64(got)
-                copiedThisPass &+= UInt64(got)
-                onChunkBytes(UInt64(got))
+                    if gate?.state ?? .running != .running || shouldStop?() == true {
+                        stopWriting = true
+                        burst.requestStop()
+                    }
+                }
+                burst.join()
+                if let writeError { throw writeError }
+                if let readError = burst.readError { throw readError }
+                if burst.reachedEOF { break }
+                if burst.poolClosed {
+                    interrupted = true
+                    break
+                }
             }
 
             if outFD >= 0 {
-                // F_BARRIERFSYNC orders all F_NOCACHE writes strictly before read-back verify & atomic rename
-                // without draining the external SSD's full NVMe queue per file; Phase 4 fsyncs touched dirs with F_FULLFSYNC.
-                try PosixIOHints.flushDescriptor(outFD, strict: false)
+                // A finished file isn't flushed here: `verifyAndCommit` issues the F_BARRIERFSYNC that orders
+                // these writes before the read-back and the rename, on the verifier thread, so this thread can
+                // start the next file while the drive drains. (Phase 4 still fsyncs touched directories with
+                // F_FULLFSYNC.) A paused file is flushed now, because its checkpoint below claims a clean flush.
+                if interrupted {
+                    pauseFlushed = (try? PosixIOHints.flushDescriptor(outFD, strict: false)) != nil
+                }
                 close(outFD); outFD = -1
             }
         } catch {
@@ -3459,7 +3557,7 @@ public enum BackupSyncer {
                     sourceMtime: readMtime,
                     bytesWritten: offset,
                     prefixXXH64: hasher.digest().hex16,
-                    cleanFlush: true,
+                    cleanFlush: pauseFlushed,
                     hashState: hasher.serializeState(),
                     tailXXH64: tailDigest
                 ))

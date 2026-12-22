@@ -273,6 +273,43 @@ import Testing
         #expect(proxy.revealTarget?.folder.lastPathComponent == "StudioA")
     }
 
+    @Test func sessionWithoutCardVerificationAsksOnlyForIncompleteFrames() throws {
+        let fx = try fixture(cameraSkewDays: 0)
+        let project = ProjectScanner.scan(sessions: SessionLocator.sessions(under: [fx.root]), store: nil)
+        let before = TimelineBuilder.build(project, seen: [])
+        let unchecked = before.requests.flatMap(\.uncheckedKeys)
+        let sessions = Set(project.sessions.map(\.id))
+
+        // Applies over ranges already skipped one by one.
+        let after = TimelineBuilder.build(project, seen: [], waived: [unchecked[0]], exemptSessions: sessions)
+        #expect(after.days[0].unseen == 0 && after.days[0].waived == 0)
+        #expect(after.days[0].exempt == unchecked.count)
+        #expect(after.days[0].proxies == before.days[0].proxies)
+        #expect(after.requests.reduce(0) { $0 + $1.frames } == before.days[0].proxies)
+        let notes = WrapNotes.format(project: project, days: after.days, gaps: [], resolutions: [:], backups: [])
+        #expect(notes.contains("total · card verification skipped"))
+        #expect(!notes.contains("verified on cards") && !notes.contains("not verified") && !notes.contains("unchecked"))
+
+        // A frame that has been seen on a card still counts as verified.
+        let seen = TimelineBuilder.build(project, seen: [unchecked[0]], exemptSessions: sessions)
+        #expect(seen.days[0].exempt == unchecked.count - 1)
+        #expect(WrapNotes.format(project: project, days: seen.days, gaps: [], resolutions: [:], backups: [])
+            .contains("1 verified on cards · card verification skipped"))
+
+        // Other sessions are unaffected.
+        #expect(TimelineBuilder.build(project, seen: [], exemptSessions: ["/Other"]).days == before.days)
+    }
+
+    @Test func cardVerificationChoicePersistsPerSession() throws {
+        let dir = try TempDir.make()
+        try IndexStore(directory: dir).setCardChecksSkipped(true, sessionIDs: ["/A", "/B"])
+        let reopened = try IndexStore(directory: dir)
+        #expect(reopened.cardCheckExemptSessions() == ["/A", "/B"])
+        reopened.setCardChecksSkipped(false, sessionIDs: ["/A"])
+        #expect(reopened.cardCheckExemptSessions() == ["/B"])
+        #expect(try IndexStore(directory: dir).cardCheckExemptSessions() == ["/B"])
+    }
+
     @Test func waivedResolutionsPersistAndRestore() throws {
         let dir = try TempDir.make()
         do {
@@ -401,8 +438,8 @@ import Testing
         let gaps = GapDetector.detect(afterGrace, gracePeriod: 90)
         #expect(gaps.count == 1)
         #expect(gaps[0].missingCount == 2)
-        #expect(gaps[0].afterFileNumber == 1_010_002)
-        #expect(gaps[0].beforeFileNumber == 1_010_005)
+        #expect(gaps[0].afterCounter == 1_010_002)
+        #expect(gaps[0].beforeCounter == 1_010_005)
 
         // Within grace period -> suppressed.
         let duringGrace = ProjectSnapshot(sessions: raw.sessions, files: raw.files, scannedAt: base.addingTimeInterval(40))
@@ -439,6 +476,8 @@ import Testing
         #expect(partial.primaryCR3Count == 2)
         #expect(partial.matchedCount == 1)
         #expect(partial.missingCount == 1)
+        #expect(partial.frames.values.filter { $0 == .notCopied }.count == 1)
+        #expect(!partial.frames.values.contains(.problem)) // not copied yet isn't damage
         #expect(!partial.isComplete)
 
         // Copy second file -> complete & xxHash64 verified.
@@ -482,6 +521,22 @@ import Testing
 
         let before = BackupVerifier.check(primary: project, destination: dest, store: store)
         #expect(before.isComplete && before.hashCheckedCount == 0)
+
+        // A cut-off copy is damaged, not "not copied yet": whether or not its header survived, and if renamed.
+        let cutOff = backupCapture.appendingPathComponent("B_0002.CR3")
+        let renamed = backupCapture.appendingPathComponent("Renamed.CR3")
+        for (length, url) in [(64, cutOff), (600_000, cutOff), (600_000, renamed)] {
+            try? FileManager.default.removeItem(at: cutOff)
+            try bCorrupt.prefix(length).write(to: url)
+            let arriving = BackupVerifier.check(primary: project, destination: dest, store: store)
+            #expect(arriving.damagedCount == 0 && arriving.missingCount == 1) // may still be being written
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: url.path)
+            let broken = BackupVerifier.check(primary: project, destination: dest, store: store)
+            #expect(broken.damagedCount == 1 && broken.missingCount == 0)
+            #expect(broken.frames.values.sorted() == [.copied, .problem])
+        }
+        try FileManager.default.removeItem(at: renamed)
+        try bCorrupt.write(to: cutOff)
         #expect(Set(before.frames.values) == [.copied])
 
         let hashed = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: true)

@@ -158,32 +158,67 @@ public enum FileHealth: String, Codable, Sendable {
 
 public struct CaptureMetadata: Codable, Sendable, Hashable {
     public var make: String?
-    public var model: String?
-    public var dateTimeOriginal: String?
-    public var subSecTimeOriginal: String?
+    public var model: String? { didSet { deriveBodyID() } }
+    public var dateTimeOriginal: String? { didSet { deriveCameraTime() } }
+    public var subSecTimeOriginal: String? { didSet { deriveCameraTime() } }
     public var offsetTimeOriginal: String?
-    public var bodySerial: String?
-    public var internalSerial: String?
+    public var bodySerial: String? { didSet { deriveBodyID() } }
+    public var internalSerial: String? { didSet { deriveBodyID() } }
     public var lensModel: String?
     public var exposureTime: Double?
     public var fNumber: Double?
     public var iso: Int?
-    /// Canon MakerNote FileNumber (camera's own frame counter), when present.
+    /// Canon MakerNote FileNumber (folder and frame number), when present. The EOS R5 and later don't write it.
     public var fileNumber: UInt32?
+    /// The camera's own count of exposures, whatever the make.
+    public var shotCounter: ShotCounter?
+
+    /// Camera wall-clock time as naive seconds since 1970 (no timezone applied), with sub-seconds.
+    /// Derived from the date fields when they're set: it's read in sorts and per-frame loops, where
+    /// parsing the date string on every read dominated snapshot building.
+    public private(set) var cameraTime: Double?
+    /// Stable identity of the camera body, derived when the serial or model fields are set.
+    public private(set) var bodyID = "Unknown camera"
 
     public init() {}
 
-    /// Camera wall-clock time as naive seconds since 1970 (no timezone applied), with sub-seconds.
-    public var cameraTime: Double? {
-        guard let dto = dateTimeOriginal else { return nil }
-        return Self.naiveSeconds(dto, subSec: subSecTimeOriginal)
+    private mutating func deriveCameraTime() {
+        cameraTime = dateTimeOriginal.flatMap { Self.naiveSeconds($0, subSec: subSecTimeOriginal) }
     }
 
-    /// Stable identity of the camera body.
-    public var bodyID: String {
-        if let s = bodySerial, !s.isEmpty, s.trimmingCharacters(in: CharacterSet(charactersIn: "0")) != "" { return s }
-        if let s = internalSerial, !s.isEmpty { return "\(model ?? "Camera")#\(s)" }
-        return model ?? "Unknown camera"
+    private mutating func deriveBodyID() {
+        if let s = bodySerial, !s.isEmpty, s.trimmingCharacters(in: CharacterSet(charactersIn: "0")) != "" {
+            bodyID = s
+        } else if let s = internalSerial, !s.isEmpty {
+            bodyID = "\(model ?? "Camera")#\(s)"
+        } else {
+            bodyID = model ?? "Unknown camera"
+        }
+    }
+
+    // The derived values aren't stored: older caches don't have them, and they're recomputed on decode.
+    private enum CodingKeys: String, CodingKey {
+        case make, model, dateTimeOriginal, subSecTimeOriginal, offsetTimeOriginal, bodySerial, internalSerial
+        case lensModel, exposureTime, fNumber, iso, fileNumber, shotCounter
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        make = try c.decodeIfPresent(String.self, forKey: .make)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        dateTimeOriginal = try c.decodeIfPresent(String.self, forKey: .dateTimeOriginal)
+        subSecTimeOriginal = try c.decodeIfPresent(String.self, forKey: .subSecTimeOriginal)
+        offsetTimeOriginal = try c.decodeIfPresent(String.self, forKey: .offsetTimeOriginal)
+        bodySerial = try c.decodeIfPresent(String.self, forKey: .bodySerial)
+        internalSerial = try c.decodeIfPresent(String.self, forKey: .internalSerial)
+        lensModel = try c.decodeIfPresent(String.self, forKey: .lensModel)
+        exposureTime = try c.decodeIfPresent(Double.self, forKey: .exposureTime)
+        fNumber = try c.decodeIfPresent(Double.self, forKey: .fNumber)
+        iso = try c.decodeIfPresent(Int.self, forKey: .iso)
+        fileNumber = try c.decodeIfPresent(UInt32.self, forKey: .fileNumber)
+        shotCounter = try c.decodeIfPresent(ShotCounter.self, forKey: .shotCounter)
+        deriveCameraTime()
+        deriveBodyID()
     }
 
     public var bodyLabel: String {
@@ -249,6 +284,12 @@ public struct Inspection: Codable, Sendable, Hashable {
     public var structureOK: Bool
     public var zeroSamples: Int
     public var samples: Int
+    /// Which version of Parity's reader produced this. A cached inspection from an older one lacks values
+    /// added since, so the session scan reads that file again once.
+    public var revision: Int?
+
+    /// 1: shot counters.
+    static let currentRevision = 1
 
     public var health: FileHealth {
         switch header {
@@ -279,15 +320,21 @@ public enum CR3Inspector {
         return .unknown
     }
 
+    /// How much of a file to read up front. A CR3's `ftyp`, `moov` and box headers up to `mdat` sit in
+    /// roughly its first 220 KB: one read instead of eight separate small ones, each of which costs a
+    /// full command on a card reader.
+    static let headPrefetch = 256 << 10
+
     public static func inspect(url: URL, noCache: Bool = false) throws -> Inspection {
-        try inspect(FileReader(url: url, noCache: noCache))
+        try inspect(HeadPrefetchedSource(FileReader(url: url, noCache: noCache), count: headPrefetch))
     }
 
     public static func inspect(_ src: ByteSource) throws -> Inspection {
         let size = src.size
         let head = try src.read(at: 0, count: 12)
         let kind = size == 0 ? .empty : headerKind(head)
-        var result = Inspection(header: kind, size: size, metadata: nil, structureOK: false, zeroSamples: 0, samples: 0)
+        var result = Inspection(header: kind, size: size, metadata: nil, structureOK: false, zeroSamples: 0, samples: 0,
+                                revision: Inspection.currentRevision)
         guard kind == .cr3 || kind == .crxpStub else { return result }
 
         let walk = try ISOBMFF.walk(src, from: 0, to: size)
@@ -316,6 +363,7 @@ public enum CR3Inspector {
             let p = Int(box.payloadOffset)
             guard d.slice(p, 16) == canonUUID else { continue }
             var m = CaptureMetadata()
+            var imageID: Data?
             for child in ISOBMFF.children(d, from: p + 16, to: Int(box.end)) {
                 let tiff = d.slice(Int(child.payloadOffset), Int(child.payloadSize))
                 switch child.type {
@@ -337,8 +385,14 @@ public enum CR3Inspector {
                     let t = TIFF.parseIFD0(tiff)
                     m.fileNumber = t[0x0008]?.int
                     m.internalSerial = t[0x0096]?.string
+                    if case .bytes(let id) = t[0x0028] { imageID = id }
                 default: break
                 }
+            }
+            if let n = m.fileNumber, ShotCounter.linearFileNumber(n) != nil {
+                m.shotCounter = ShotCounter(encoding: .canonFileNumber, value: n)
+            } else if let imageID {
+                m.shotCounter = .canonImageID(imageID, cameraTime: m.cameraTime)
             }
             return m.dateTimeOriginal == nil && m.model == nil ? nil : m
         }

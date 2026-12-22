@@ -23,6 +23,7 @@ struct MenuPanel: View {
     }
     @State private var contentHeight: CGFloat = 0
     @State private var skipRequest: CardRequest?
+    @State private var showBackupIssues = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -66,6 +67,13 @@ struct MenuPanel: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Parity")
                     .font(.headline)
+                if let session = model.activeSession {
+                    Text(session.name)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(model.sessions.map(\.name).joined(separator: "\n"))
+                }
                 Text(statusLine)
                     .font(.caption)
                     .foregroundStyle(model.storeError != nil ? .red : .secondary)
@@ -125,18 +133,17 @@ struct MenuPanel: View {
 
     private var footer: some View {
         VStack(spacing: 1) {
-            if !model.sessions.isEmpty {
-                MenuFooterRow(
-                    title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
-                    shortcut: "⇧⌘C"
-                ) {
-                    model.copyWrapNotes()
-                }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
-
-                Divider()
-                    .padding(.vertical, 3)
+            MenuFooterRow(
+                title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                shortcut: "⇧⌘C"
+            ) {
+                model.copyWrapNotes()
             }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(!model.canCopyWrapNotes)
+
+            Divider()
+                .padding(.vertical, 3)
 
             MenuFooterRow(title: "Settings…", shortcut: "⌘,") {
                 model.showSettings()
@@ -478,37 +485,35 @@ struct MenuPanel: View {
                                         .background(.quaternary, in: Capsule())
                                 }
                             }
-                            Text(backupDetail(status))
+                            Text(model.isSyncingBackups && working ? "Backing up now" : backupDetail(status))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
-                            if let plan {
-                                if let issue = plan.preflightIssue {
-                                    Text(issue.message)
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if !plan.isEmpty || plan.requiresConfirmation {
-                                    Button {
-                                        model.showTrialSync(for: status.destination.id)
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Text("Preview: \(plan.summaryLine)")
-                                                .monospacedDigit()
-                                            Text("· Trial Sync…")
-                                                .fontWeight(.medium)
-                                        }
-                                        .font(.caption2)
-                                        .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                            if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
+                                Text(issue.message)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if let plan, !plan.isEmpty || plan.requiresConfirmation {
+                                Button {
+                                    model.showTrialSync(for: status.destination.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text("Preview: \(plan.summaryLine)")
+                                            .monospacedDigit()
+                                        Text("· Trial Sync…")
+                                            .fontWeight(.medium)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Inspect every planned operation in Trial Sync")
-                                } else {
-                                    Text("Preview: \(plan.summaryLine)")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.secondary)
-                                        .monospacedDigit()
+                                    .font(.caption2)
+                                    .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
                                 }
+                                .buttonStyle(.plain)
+                                .help("Inspect every planned operation in Trial Sync")
+                            } else if let plan {
+                                Text("Preview: \(plan.summaryLine)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                    .monospacedDigit()
                             }
                         }
                         Spacer(minLength: 4)
@@ -542,9 +547,9 @@ struct MenuPanel: View {
                     Divider()
                     syncNoticeRow(syncNotice)
                 }
-                if !model.isVerifyingBackups, !model.isSyncingBackups, model.backupVerifyResult != nil {
+                if !model.isVerifyingBackups, !model.isSyncingBackups, let result = model.backupVerifyResult {
                     Divider()
-                    verifyResultRow
+                    verifyResultRow(result)
                 }
                 if model.isSyncingBackups {
                     Divider()
@@ -666,10 +671,34 @@ struct MenuPanel: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let slow = p.slowDrive {
+                Label(slow.summary, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
+    @ViewBuilder
     private func syncNoticeRow(_ text: String) -> some View {
+        if model.backupSyncIssues.isEmpty {
+            syncNoticeLabel(text, hasDetails: false)
+        } else {
+            Button { showBackupIssues = true } label: {
+                syncNoticeLabel(text, hasDetails: true)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Show what went wrong")
+            .popover(isPresented: $showBackupIssues, arrowEdge: .trailing) {
+                BackupIssueList(issues: model.backupSyncIssues)
+                    .environment(model)
+            }
+        }
+    }
+
+    private func syncNoticeLabel(_ text: String, hasDetails: Bool) -> some View {
         let warn = model.backupSyncNoticeIsWarning
         let paused = !warn && model.backupSyncPaused
         return HStack(spacing: 6) {
@@ -682,6 +711,11 @@ struct MenuPanel: View {
                 Text(Fmt.time.string(from: at))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+            }
+            if hasDetails {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
         }
         .font(.caption)
@@ -726,7 +760,7 @@ struct MenuPanel: View {
         guard s.isConnected else { return "Not connected" }
         var issues: [String] = []
         if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
-        if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) missing") }
+        if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) not copied yet") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
         if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
@@ -743,13 +777,13 @@ struct MenuPanel: View {
         return line
     }
 
-    private var verifyResultRow: some View {
-        let ok = model.backupStatuses.filter(\.isConnected).allSatisfy { $0.checksumMismatchCount == 0 && $0.hashReadErrorCount == 0 && $0.missingCount == 0 && $0.damagedCount == 0 }
-        let paused = ok && model.backupVerifyPaused
+    private func verifyResultRow(_ result: BackupChecksumSummary) -> some View {
+        let ok = !result.isProblem
+        let paused = result.kind == .paused
         return HStack(spacing: 6) {
             Image(systemName: paused ? "pause.circle.fill" : ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(paused ? Color.secondary : ok ? Color.green : Color.orange)
-            Text(model.backupVerifyResult ?? "")
+            Text(result.text)
                 .foregroundStyle(ok ? Color.primary : Color.orange)
             Spacer(minLength: 0)
             if let at = model.backupVerifyResultAt {
@@ -766,7 +800,10 @@ struct MenuPanel: View {
     private var requestList: some View {
         let visible = Array(model.requests.prefix(6))
         return VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "Cards Needed")
+            HStack(alignment: .firstTextBaseline) {
+                SectionHeader(title: "Cards Needed")
+                if hasSkippableRequests { skipCardChecksButton }
+            }
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, r in
                     if index > 0 { Divider().padding(.leading, 32) }
@@ -818,6 +855,15 @@ struct MenuPanel: View {
         }
     }
 
+    private var hasSkippableRequests: Bool { model.requests.contains { $0.unchecked > 0 } }
+
+    private var skipCardChecksButton: some View {
+        Button("Skip for This Session") { model.setCardChecksSkipped(true) }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .help("Skip card verification for this session. Parity stops asking for cards, and the timeline and wrap notes no longer list unverified frames. Incomplete files are still flagged.")
+    }
+
     private func skipMessage(_ r: CardRequest) -> String {
         var m = "Use this when the \(r.label) card for \(Fmt.range(r.start, r.end)) was formatted before Parity checked it. "
             + "These frames will no longer be requested and are marked as not verified in the timeline and wrap notes."
@@ -837,7 +883,20 @@ struct MenuPanel: View {
 
     private var timelineSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "Timeline")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                SectionHeader(title: "Timeline")
+                if model.cardChecksSkipped {
+                    Text("Card verification skipped")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Button("Turn On") { model.setCardChecksSkipped(false) }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .help("Check this session's frames against memory cards again")
+                } else if model.waivedFrameCount > 0 && !hasSkippableRequests {
+                    skipCardChecksButton
+                }
+            }
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(model.days.enumerated()), id: \.element.id) { index, day in
                     if index > 0 { Divider() }
@@ -851,45 +910,66 @@ struct MenuPanel: View {
     }
 
     private var legendItems: [(Coverage, String)] {
-        var items: [(Coverage, String)] = [(.verified, "Verified"), (.unseen, "Unchecked"), (.proxy, "Incomplete")]
+        var items: [(Coverage, String)] = [(.verified, "Verified"), (.unseen, model.cardChecksSkipped ? "Not checked" : "Unchecked"), (.proxy, "Incomplete")]
         if model.waivedFrameCount > 0 { items.insert((.waived, "Skipped"), at: 1) }
         return items
     }
 
+    /// One row per bar in a lane: the thick bar is the session's own files, the thin one its backup.
     private var legend: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            cardLegend
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            sessionLegend
             if model.days.contains(where: \.hasBackups) { backupLegend }
         }
+        .font(.system(size: 10))
+        .foregroundStyle(.secondary)
+    }
+
+    private var backupLegendItems: [(BackupFrameState, String)] {
+        let shown = Set(model.days.flatMap(\.lanes).flatMap(\.backupCounts.keys))
+        var items: [(BackupFrameState, String)] = [(.checksumVerified, "Checksum OK"), (.copied, "Copied")]
+        if shown.contains(.notOnEveryDrive) { items.append((.notOnEveryDrive, "Some drives")) }
+        // Listed by default; drops out only when "Some drives" covers every frame still to copy.
+        if shown.contains(.notCopied) || !shown.contains(.notOnEveryDrive) { items.append((.notCopied, "Not copied")) }
+        if shown.contains(.problem) { items.append((.problem, "Problem")) }
+        return items
     }
 
     private var backupLegend: some View {
-        HStack(spacing: 8) {
-            Text("Backup:")
-            ForEach([(BackupFrameState.checksumVerified, "Checksum OK"), (.copied, "Copied"), (.problem, "Missing")], id: \.1) { st, t in
-                HStack(spacing: 4) {
-                    Capsule().fill(st.color).frame(width: 7, height: 3)
-                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+        let items = backupLegendItems
+        // Three fit on one line at the menu's width.
+        let rows = stride(from: 0, to: items.count, by: 3).map { Array(items[$0..<min($0 + 3, items.count)]) }
+        return GridRow(alignment: .top) {
+            Text("Backup:").fixedSize()
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(rows, id: \.first!.1) { row in
+                    HStack(spacing: 8) {
+                        ForEach(row, id: \.1) { st, t in
+                            HStack(spacing: 4) {
+                                Capsule().fill(st.color).frame(width: 7, height: 3)
+                                Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                    }
                 }
             }
         }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
     }
 
-    private var cardLegend: some View {
-        HStack(spacing: 8) {
-            ForEach(legendItems, id: \.1) { c, t in
-                HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                        .fill(c.color)
-                        .frame(width: 7, height: 7)
-                    Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+    private var sessionLegend: some View {
+        GridRow {
+            Text("Session:").fixedSize()
+            HStack(spacing: 8) {
+                ForEach(legendItems, id: \.1) { c, t in
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(c.color)
+                            .frame(width: 7, height: 7)
+                        Text(t).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
                 }
             }
         }
-        .font(.system(size: 10))
-        .foregroundStyle(.secondary)
     }
 }
 

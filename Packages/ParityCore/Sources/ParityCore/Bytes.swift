@@ -38,6 +38,31 @@ public struct DataSource: ByteSource {
     }
 }
 
+/// Reads the first `count` bytes of `inner` once and serves reads that fall inside them from memory.
+/// Reads that reach past them go to `inner`, so results are the same as reading `inner` directly.
+public struct HeadPrefetchedSource: ByteSource {
+    public let inner: ByteSource
+    private let head: Data
+
+    public init(_ inner: ByteSource, count: Int) throws {
+        self.inner = inner
+        self.head = try inner.read(at: 0, count: count)
+    }
+
+    public var size: UInt64 { inner.size }
+
+    public func read(at offset: UInt64, count: Int) throws -> Data {
+        guard count > 0, offset < size else { return Data() }
+        let headEnd = UInt64(head.count)
+        // Inside the head, or the head holds the whole file (a read past the end stops at it either way).
+        if offset + UInt64(count) <= headEnd || (headEnd == size && offset < headEnd) {
+            let start = head.startIndex + Int(offset)
+            return head.subdata(in: start..<min(head.endIndex, start + count))
+        }
+        return try inner.read(at: offset, count: count)
+    }
+}
+
 /// POSIX file reader using pread. `noCache` sets F_NOCACHE so verification reads hit the device,
 /// and so large card scans don't evict the user's working set from the page cache.
 public final class FileReader: ByteSource, @unchecked Sendable {

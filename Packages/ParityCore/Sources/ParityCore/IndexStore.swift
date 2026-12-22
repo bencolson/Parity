@@ -142,6 +142,7 @@ public struct Resolution: Codable, Sendable, Hashable {
 /// - pending_purges: Capture One preview caches to clear once Capture One quits.
 /// - backup_hashes: xxHash64 comparison of each frame's session and backup copies (match or mismatch),
 ///   with both files' modification times so a later change invalidates the result.
+/// - drive_speeds: each backup drive's best sustained write speed per day.
 public final class IndexStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSLock()
@@ -154,6 +155,7 @@ public final class IndexStore: @unchecked Sendable {
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupFileCheckCache: [String: [String: BackupHashRecord]] = [:]
     private var clockDismissalCache: [String: [String: Double]] = [:]
+    private var cardCheckExemptionCache = Set<String>()
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
     private var backupPartialCache: [String: [String: BackupPartialRecord]] = [:]
     private var backupStrideCache: [String: [String: [BackupStrideRecord]]] = [:]
@@ -184,10 +186,12 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS pending_purges(path TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_hashes(dest_id TEXT, frame_key TEXT, primary_mtime REAL, backup_mtime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, frame_key));
             CREATE TABLE IF NOT EXISTS clock_dismissals(session_id TEXT, body TEXT, offset REAL, at REAL, PRIMARY KEY(session_id, body));
+            CREATE TABLE IF NOT EXISTS card_check_exemptions(session_id TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_file_checks(dest_id TEXT, rel_path TEXT, primary_mtime REAL, backup_mtime REAL, primary_ctime REAL, backup_ctime REAL, at REAL, matched INTEGER, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_strides(dest_id TEXT, rel_path TEXT, stride_index INTEGER, stride_offset INTEGER, stride_len INTEGER, stride_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path, stride_index));
+            CREATE TABLE IF NOT EXISTS drive_speeds(drive_id TEXT, day INTEGER, speed INTEGER, PRIMARY KEY(drive_id, day));
             """)
         try migrate()
         pruneFileCache()
@@ -197,6 +201,7 @@ public final class IndexStore: @unchecked Sendable {
         loadBackupHashes()
         loadBackupFileChecks()
         loadClockDismissals()
+        loadCardCheckExemptions()
         loadBackupManifest()
         loadBackupPartials()
         loadBackupStrides()
@@ -245,6 +250,30 @@ public final class IndexStore: @unchecked Sendable {
     }
 
     deinit { sqlite3_close(db) }
+
+    // MARK: backup drive speeds
+
+    /// Days of backups each drive's usual speed is drawn from.
+    private static let speedDays: Int64 = 5
+
+    /// Keeps the best speed (MB/s) of each day, so backups that ran with a full cache don't count against it.
+    public func recordWriteSpeed(driveID: String, _ speed: Int) {
+        guard speed > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        run("INSERT INTO drive_speeds VALUES(?,?,?) ON CONFLICT(drive_id, day) DO UPDATE SET speed=max(speed, excluded.speed)",
+            [.text(driveID), .int(Int64(now().timeIntervalSince1970 / 86_400)), .int(Int64(speed))])
+        run("DELETE FROM drive_speeds WHERE drive_id=? AND day NOT IN (SELECT day FROM drive_speeds WHERE drive_id=? ORDER BY day DESC LIMIT ?)",
+            [.text(driveID), .text(driveID), .int(Self.speedDays)])
+    }
+
+    /// The drive's normal write speed (MB/s): the median of its last days' best, so one slow day doesn't lower
+    /// it, while a lasting change such as a slower cable is accepted after a few days.
+    public func usualWriteSpeed(driveID: String) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        var speeds: [Int] = []
+        query("SELECT speed FROM drive_speeds WHERE drive_id=? ORDER BY speed", [.text(driveID)]) { speeds.append(Int(sqlite3_column_int64($0, 0))) }
+        return speeds.isEmpty ? nil : speeds[speeds.count / 2]
+    }
 
     // MARK: file cache
 
@@ -413,6 +442,34 @@ public final class IndexStore: @unchecked Sendable {
         for id in sessionIDs {
             run("DELETE FROM clock_dismissals WHERE session_id=?", [.text(id)])
             clockDismissalCache[id] = nil
+        }
+    }
+
+    // MARK: card verification per session
+
+    private func loadCardCheckExemptions() {
+        query("SELECT session_id FROM card_check_exemptions") { s in
+            if let id = sqlite3_column_text(s, 0) { cardCheckExemptionCache.insert(String(cString: id)) }
+        }
+    }
+
+    /// Sessions whose frames aren't checked against memory cards.
+    public func cardCheckExemptSessions() -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return cardCheckExemptionCache
+    }
+
+    public func setCardChecksSkipped(_ skipped: Bool, sessionIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let t = now().timeIntervalSince1970
+        for id in sessionIDs {
+            if skipped {
+                run("INSERT OR REPLACE INTO card_check_exemptions VALUES(?,?)", [.text(id), .real(t)])
+                cardCheckExemptionCache.insert(id)
+            } else {
+                run("DELETE FROM card_check_exemptions WHERE session_id=?", [.text(id)])
+                cardCheckExemptionCache.remove(id)
+            }
         }
     }
 
@@ -739,13 +796,15 @@ public final class AuditLog: @unchecked Sendable {
         public var note: String?
         /// Bytes written, where the operation copied data.
         public var bytes: UInt64?
+        /// Finished backup runs only.
+        public var writeSpeed: WriteSpeed?
 
         public init(at: Date = Date(), action: String, cardID: String? = nil, source: String? = nil,
                     destination: String? = nil, frameKey: String? = nil, xxh64: String? = nil, note: String? = nil,
-                    bytes: UInt64? = nil) {
+                    bytes: UInt64? = nil, writeSpeed: WriteSpeed? = nil) {
             self.at = at; self.action = action; self.cardID = cardID; self.source = source
             self.destination = destination; self.frameKey = frameKey; self.xxh64 = xxh64; self.note = note
-            self.bytes = bytes
+            self.bytes = bytes; self.writeSpeed = writeSpeed
         }
     }
 

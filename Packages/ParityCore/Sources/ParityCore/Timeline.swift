@@ -6,6 +6,9 @@ public enum Coverage: Int, Sendable, Comparable {
     /// Session copy is intact, but the card that held it was wiped before Parity saw it and the
     /// operator chose to skip verification.
     case waived
+    /// Session copy is intact and hasn't been seen on a card, in a session whose card verification is
+    /// turned off.
+    case exempt
     /// Session copy is intact but no scanned card has held this frame yet.
     case unseen
     /// Session only holds a crxp proxy (or a damaged copy).
@@ -47,6 +50,7 @@ public struct BodyLane: Sendable, Identifiable, Hashable {
     public var proxies: Int
     public var unseen: Int
     public var waived: Int
+    public var exempt = 0
     /// Backup state of this lane's frames; empty when none of them belongs to a session with a
     /// connected backup.
     public var backupSegments: [BackupSegment] = []
@@ -63,6 +67,7 @@ public struct DayTimeline: Sendable, Identifiable, Hashable {
     public var proxies: Int { lanes.reduce(0) { $0 + $1.proxies } }
     public var unseen: Int { lanes.reduce(0) { $0 + $1.unseen } }
     public var waived: Int { lanes.reduce(0) { $0 + $1.waived } }
+    public var exempt: Int { lanes.reduce(0) { $0 + $1.exempt } }
     public var hasBackups: Bool { lanes.contains { !$0.backupSegments.isEmpty } }
 }
 
@@ -88,20 +93,25 @@ public enum TimelineBuilder {
     /// - seen: frame keys found on any card scanned so far.
     /// - available: frame keys on cards mounted right now (never requested — they're actionable already).
     /// - waived: frame keys whose card was wiped unverified; they stop being requested.
+    /// - exemptSessions: sessions with card verification turned off. Their intact frames are never requested;
+    ///   incomplete ones still are.
     /// - backup: each frame's weakest state across connected backups (see `BackupVerifier.combinedFrames`).
     /// - proxyGracePeriod: ignore proxy stubs modified more recently than this (transfers still in flight).
     public static func build(_ project: ProjectSnapshot, seen: Set<String>, available: Set<String> = [],
-                             waived: Set<String> = [], backup: [String: BackupFrameState] = [:],
+                             waived: Set<String> = [], exemptSessions: Set<String> = [], backup: [String: BackupFrameState] = [:],
                              proxyGracePeriod: TimeInterval = 0) -> (days: [DayTimeline], requests: [CardRequest]) {
         struct Frame { var time: Date; var coverage: Coverage; var available: Bool; var key: String; var url: URL }
-        let cal = Calendar.current
+        var dayCache = DayCache()
         var grouped: [Date: [String: [Frame]]] = [:]
         var labels: [String: String] = [:]
         var dedupe = Set<FrameKey>()
 
-        // One entry per unique frame; prefer the healthiest session copy.
-        let ordered = project.files.sorted { rank($0) < rank($1) }
-        for f in ordered {
+        // One entry per unique frame; prefer the healthiest session copy. Bucketed by rank (a stable
+        // order) rather than sorted, because each comparison would copy the files' inspections.
+        var byRank: [[Int]] = Array(repeating: [], count: 4)
+        for (i, f) in project.files.enumerated() { byRank[rank(f)].append(i) }
+        for i in byRank.joined() {
+            let f = project.files[i]
             guard let k = f.key, let m = f.metadata, let t = m.cameraTime, dedupe.insert(k).inserted else { continue }
             let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
             let isInFlightProxy = f.health == .proxyStub && proxyGracePeriod > 0
@@ -109,12 +119,15 @@ public enum TimelineBuilder {
             let cov: Coverage
             if f.health == .intact || isInFlightProxy {
                 let id = k.description
-                cov = seen.contains(id) ? .verified : waived.contains(id) ? .waived : .unseen
+                cov = seen.contains(id) ? .verified
+                    : exemptSessions.contains(f.session.id) ? .exempt
+                    : waived.contains(id) ? .waived : .unseen
             } else {
                 cov = .proxy
             }
-            grouped[cal.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(k.description), key: k.description, url: f.url))
-            labels[m.bodyID] = m.bodyLabel
+            let id = k.description
+            grouped[dayCache.startOfDay(for: real), default: [:]][m.bodyID, default: []].append(Frame(time: real, coverage: cov, available: available.contains(id), key: id, url: f.url))
+            if labels[m.bodyID] == nil { labels[m.bodyID] = m.bodyLabel }
         }
 
         var days: [DayTimeline] = []
@@ -126,9 +139,10 @@ public enum TimelineBuilder {
                 let frames = framesUnsorted.sorted { $0.time < $1.time }
                 var segs: [TimelineSegment] = []
                 for fr in frames {
-                    if var last = segs.last, last.coverage == fr.coverage, fr.time.timeIntervalSince(last.end) < breakGap {
-                        last.end = fr.time; last.frames += 1; last.files.append(fr.url)
-                        segs[segs.count - 1] = last
+                    // Extend the last segment in place: copying it out and back would copy its `files` on
+                    // every frame.
+                    if let i = segs.indices.last, segs[i].coverage == fr.coverage, fr.time.timeIntervalSince(segs[i].end) < breakGap {
+                        segs[i].end = fr.time; segs[i].frames += 1; segs[i].files.append(fr.url)
                     } else {
                         segs.append(TimelineSegment(start: fr.time, end: fr.time, coverage: fr.coverage, frames: 1, files: [fr.url]))
                     }
@@ -141,9 +155,9 @@ public enum TimelineBuilder {
                     for fr in frames {
                         guard let state = backup[fr.key] else { continue }
                         backupCounts[state, default: 0] += 1
-                        if var last = backupSegs.last, last.state == state, fr.time.timeIntervalSince(last.end) < breakGap {
-                            last.end = fr.time; last.frames += 1
-                            backupSegs[backupSegs.count - 1] = last
+                        if let i = backupSegs.indices.last, backupSegs[i].state == state,
+                           fr.time.timeIntervalSince(backupSegs[i].end) < breakGap {
+                            backupSegs[i].end = fr.time; backupSegs[i].frames += 1
                         } else {
                             backupSegs.append(BackupSegment(start: fr.time, end: fr.time, state: state, frames: 1))
                         }
@@ -153,6 +167,7 @@ public enum TimelineBuilder {
                                     proxies: frames.filter { $0.coverage == .proxy }.count,
                                     unseen: frames.filter { $0.coverage == .unseen }.count,
                                     waived: frames.filter { $0.coverage == .waived }.count)
+                lane.exempt = frames.filter { $0.coverage == .exempt }.count
                 lane.backupSegments = backupSegs
                 lane.backupCounts = backupCounts
                 lanes.append(lane)
@@ -160,19 +175,19 @@ public enum TimelineBuilder {
                 // Merge consecutive frames still needing a card into one request.
                 var current: CardRequest?
                 for fr in frames {
-                    let settled = fr.coverage == .verified || fr.coverage == .waived
+                    let settled = fr.coverage == .verified || fr.coverage == .waived || fr.coverage == .exempt
                     if settled || fr.available {
                         if settled, let c = current { requests.append(c); current = nil }
                         continue
                     }
                     let proxy = fr.coverage == .proxy ? 1 : 0
-                    let keys = fr.coverage == .unseen ? [fr.key] : []
-                    if var c = current {
-                        c.end = fr.time; c.frames += 1; c.proxies += proxy; c.uncheckedKeys += keys
-                        current = c
+                    if current != nil {
+                        // Mutated in place so `uncheckedKeys` isn't copied on every frame.
+                        current!.end = fr.time; current!.frames += 1; current!.proxies += proxy
+                        if fr.coverage == .unseen { current!.uncheckedKeys.append(fr.key) }
                     } else {
                         current = CardRequest(body: body, label: lane.label, start: fr.time, end: fr.time,
-                                              frames: 1, proxies: proxy, uncheckedKeys: keys)
+                                              frames: 1, proxies: proxy, uncheckedKeys: fr.coverage == .unseen ? [fr.key] : [])
                     }
                 }
                 if let c = current { requests.append(c) }
@@ -192,14 +207,15 @@ public enum TimelineBuilder {
     }
 }
 
-/// Detected gap in Canon's per-body sequential MakerNote FileNumber counter, suggesting one or more
-/// frames never arrived in Capture One (not even as a proxy or in Trash).
+/// A jump in one camera's shot counter: it counted frames that aren't in the session, not even as a proxy
+/// or in Trash.
 public struct FrameGap: Sendable, Identifiable, Hashable {
-    public var id: String { "\(body)|\(afterFileNumber)-\(beforeFileNumber)" }
+    public var id: String { "\(body)|\(afterCounter)-\(beforeCounter)" }
     public var body: String
     public var label: String
-    public var afterFileNumber: UInt32
-    public var beforeFileNumber: UInt32
+    /// Counter values either side, as stored in the files (see `ShotCounter.value`).
+    public var afterCounter: UInt32
+    public var beforeCounter: UInt32
     public var afterName: String
     public var beforeName: String
     public var startTime: Date
@@ -208,76 +224,63 @@ public struct FrameGap: Sendable, Identifiable, Hashable {
 }
 
 public enum GapDetector {
-    /// Converts Canon's folder*10000 + frame(1...9999) FileNumber into a continuous linear counter
-    /// so folder rollovers (e.g. 1009999 -> 1010001) don't look like dropped frames.
-    static func linearIndex(_ fileNumber: UInt32) -> Int64? {
-        guard fileNumber > 0 else { return nil }
-        let folder = Int64(fileNumber / 10_000)
-        let frame = Int64(fileNumber % 10_000)
-        guard frame >= 1, frame <= 9_999 else { return nil }
-        return folder * 9_999 + (frame - 1)
-    }
+    /// Longer jumps are a card swap, a counter reset or a stretch shot for something else.
+    static let longestGap = 200
 
-    /// Finds gaps in Canon MakerNote FileNumber per body across all session files (including Trash,
-    /// since trashed frames did arrive). Ignores gaps whose trailing frame arrived within `gracePeriod`
-    /// or that span more than 200 frames / different shoot days (camera counter resets or card swaps).
+    /// Finds jumps in each body's shot counter across all session files (including Trash, since trashed
+    /// frames did arrive). Ignores jumps whose trailing frame arrived within `gracePeriod`, that cross
+    /// shoot days, or that are longer than `longestGap`.
     public static func detect(_ project: ProjectSnapshot, gracePeriod: TimeInterval = 90) -> [FrameGap] {
         struct Entry {
-            var fileNumber: UInt32
-            var linear: Int64
+            var index: Int64
+            var counter: UInt32
             var name: String
             var realTime: Date
             var modified: Date
             var label: String
         }
+        struct Run: Hashable { var line: ShotSequence.Line; var group: UInt32 }
 
-        var byBody: [String: [UInt32: Entry]] = [:]
-        for f in project.files {
-            guard let m = f.metadata,
-                  let num = m.fileNumber,
-                  let lin = linearIndex(num),
-                  let t = m.cameraTime else { continue }
-            let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
-            if byBody[m.bodyID]?[num] == nil {
-                byBody[m.bodyID, default: [:]][num] = Entry(
-                    fileNumber: num,
-                    linear: lin,
-                    name: f.url.lastPathComponent,
-                    realTime: real,
-                    modified: f.modified,
-                    label: m.bodyLabel
-                )
+        let sources = [(project.files, project.clock), (project.otherImages, project.otherClock)]
+        let sequence = ShotSequence(sources.lazy.flatMap(\.0).compactMap(\.metadata))
+        var runs: [Run: [Int64: Entry]] = [:]
+        for (files, clock) in sources {
+            for f in files {
+                guard let m = f.metadata, let c = m.shotCounter, let t = m.cameraTime, let p = sequence.position(m) else { continue }
+                let run = Run(line: p.line, group: p.group)
+                guard runs[run]?[p.index] == nil else { continue }
+                runs[run, default: [:]][p.index] = Entry(
+                    index: p.index, counter: c.value, name: f.url.lastPathComponent,
+                    realTime: clock.realTime(cameraTime: t, body: m.bodyID), modified: f.modified, label: m.bodyLabel)
             }
         }
 
-        let cal = Calendar.current
-        var gaps: [FrameGap] = []
-        for (body, map) in byBody {
-            let sorted = map.values.sorted { $0.linear < $1.linear }
-            guard sorted.count >= 2 else { continue }
-            for i in 1..<sorted.count {
-                let prev = sorted[i - 1]
-                let curr = sorted[i]
-                let missing = Int(curr.linear - prev.linear - 1)
-                guard missing >= 1, missing <= 200 else { continue }
-                guard cal.isDate(prev.realTime, inSameDayAs: curr.realTime) else { continue }
-                guard curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
-                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod {
-                    continue
-                }
-                gaps.append(FrameGap(
-                    body: body,
-                    label: curr.label,
-                    afterFileNumber: prev.fileNumber,
-                    beforeFileNumber: curr.fileNumber,
-                    afterName: prev.name,
-                    beforeName: curr.name,
-                    startTime: prev.realTime,
-                    endTime: curr.realTime,
-                    missingCount: missing
-                ))
+        var days = DayCache()
+        var found: [ShotSequence.Line: [FrameGap]] = [:]
+        var steps: [ShotSequence.Line: (single: Int, jumps: Int)] = [:]
+        for (run, map) in runs {
+            let sorted = map.values.sorted { $0.index < $1.index }
+            for (prev, curr) in zip(sorted, sorted.dropFirst()) {
+                let missing = Int(curr.index - prev.index - 1)
+                guard missing <= longestGap,
+                      days.startOfDay(for: prev.realTime) == days.startOfDay(for: curr.realTime),
+                      curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
+                if missing == 0 { steps[run.line, default: (0, 0)].single += 1; continue }
+                steps[run.line, default: (0, 0)].jumps += 1
+                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod { continue }
+                found[run.line, default: []].append(FrameGap(
+                    body: run.line.body, label: curr.label,
+                    afterCounter: prev.counter, beforeCounter: curr.counter,
+                    afterName: prev.name, beforeName: curr.name,
+                    startTime: prev.realTime, endTime: curr.realTime, missingCount: missing))
             }
         }
-        return gaps.sorted { $0.startTime > $1.startTime }
+        return found.flatMap { line, gaps -> [FrameGap] in
+            // Canon's FileNumber is one per shot. The others are only trusted when that's what the frames
+            // show: on a model where the number means something else, or counts a RAW+JPEG pair twice,
+            // most steps wouldn't be one, and every frame would look like a drop.
+            let s = steps[line] ?? (0, 0)
+            return line.encoding == .canonFileNumber || s.single > s.jumps ? gaps : []
+        }.sorted { $0.startTime > $1.startTime }
     }
 }

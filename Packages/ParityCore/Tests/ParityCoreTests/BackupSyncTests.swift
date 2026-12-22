@@ -804,15 +804,73 @@ struct BackupSyncTests {
         let est = ThroughputEstimator(destinationID: "d", volumeName: "V", filesTotal: 2, bytesTotal: 20 << 20) { snap in
             box.lock.lock(); box.snapshots.append(snap); box.lock.unlock()
         }
+        let start = Date() + 1
+        est.tick(now: start)
         est.addBytes(10 << 20)
-        Thread.sleep(forTimeInterval: 0.06)
-        est.tick()
+        est.tick(now: start + 1)
+        est.tick(now: start + 5)
         est.stop(emitFinal: false)
         box.lock.lock()
         let last = box.snapshots.last
         box.lock.unlock()
         #expect((last?.bytesPerSecond ?? 0) > 0)
         #expect((last?.estimatedSecondsRemaining ?? 0) > 0)
+    }
+
+    @Test func timeLeftWaitsForASteadyRateThenChangesEveryTenSeconds() throws {
+        final class Box: @unchecked Sendable { var left: Double?; var speed: Double? }
+        let box = Box()
+        let est = ThroughputEstimator(destinationID: "d", volumeName: "V", filesTotal: 1, bytesTotal: 100_000_000_000) {
+            box.left = $0.estimatedSecondsRemaining; box.speed = $0.bytesPerSecond
+        }
+        // Speed swings between 200 and 600 MB/s every second.
+        let start = Date() + 1
+        var shown: [(at: Double, left: Double?)] = [], speeds = Set<Int>()
+        for i in 1...600 {
+            est.addBytes((i / 10) % 2 == 0 ? 20_000_000 : 60_000_000)
+            est.tick(now: start + Double(i) / 10)
+            if shown.isEmpty || shown.last?.left != box.left { shown.append((Double(i) / 10, box.left)) }
+            speeds.insert(Int((box.speed ?? 0) / 1_000_000))
+        }
+        #expect(shown.first?.left == nil)
+        let updates = shown.dropFirst()
+        #expect(updates.count == 6)
+        #expect((updates.first?.at ?? 0) >= 3)
+        #expect(zip(updates, updates.dropFirst()).allSatisfy { $1.at - $0.at >= 9.9 })
+        #expect(zip(updates, updates.dropFirst()).allSatisfy { ($1.left ?? 0) < ($0.left ?? 0) })
+        // The speed itself stays live.
+        #expect((speeds.min() ?? 0) < 250 && (speeds.max() ?? 0) > 550)
+
+        est.addBytes(100_000_000_000)
+        est.tick(now: start + 60.1)
+        #expect(box.left == nil)
+    }
+
+    @Test func aSessionCopiedToADriveIsNoticedButOrdinaryChangesAreNot() {
+        let session = SessionRef(url: URL(fileURLWithPath: "/Users/x/Pictures/Shoot A"))
+        let existing = [BackupDestination(primarySessionID: session.id, backupURL: URL(fileURLWithPath: "/Volumes/Old/Shoot A"), volumeName: "Old")]
+        func noticed(_ path: String, _ kind: FileChange.Kind = .structural) -> Bool {
+            BackupDiscovery.mayRevealBackup(FileChange(path: path, isDirectory: false, kind: kind), of: [session], existing: existing)
+        }
+        #expect(noticed("/Volumes/New/Shoot A"))
+        #expect(noticed("/Volumes/New/Jobs/shoot a/Shoot A.cosessiondb"))
+        #expect(noticed("/Volumes/New/Copy of job/Shoot A.cosessiondb"))
+        #expect(!noticed("/Volumes/New/Shoot A/Capture/IMG_0001.CR3"))
+        #expect(!noticed("/Volumes/New/Shoot A/Shoot A.cosessiondb", .contentModified))
+        #expect(!noticed("/Volumes/New/Shoot B/Shoot B.cosessiondb"))
+        #expect(!noticed("/Volumes/New/.Trashes/501/Shoot A"))
+        // The session itself, and a backup that's already set up.
+        #expect(!noticed("/Users/x/Pictures/Shoot A/Shoot A.cosessiondb"))
+        #expect(!noticed("/Volumes/Old/Shoot A/Shoot A.cosessiondb"))
+    }
+
+    /// macOS sometimes reports 0 bytes "for important usage" on a drive with space; that must not refuse a backup.
+    @Test func freeSpaceIgnoresAMistakenZeroButAFullDriveIsStillFull() {
+        #expect(BackupVolumeCheck.availableCapacity(important: 0, plain: 500) == 500)
+        #expect(BackupVolumeCheck.availableCapacity(important: 900, plain: 500) == 900)
+        #expect(BackupVolumeCheck.availableCapacity(important: nil, plain: 500) == 500)
+        #expect(BackupVolumeCheck.availableCapacity(important: 0, plain: 0) == 0)
+        #expect(BackupVolumeCheck.availableCapacity(important: nil, plain: nil) == nil)
     }
 
     @Test func smallFileBatchPoolSingleReadMultiDriveFanoutAndOptionalCoWClone() throws {

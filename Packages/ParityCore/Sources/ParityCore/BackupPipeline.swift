@@ -14,6 +14,8 @@ public struct IoTuningProfile: Sendable, Hashable {
     public var smallFileWorkers: Int
     public var smallFileFlushBatch: Int
     public var pipelineVerification: Bool
+    /// Benchmarking only, from `BackupVolumeProfile.benchmarkSkipsVerification`: skip the read-back.
+    public var skipsVerification: Bool = false
 
     public init(
         slabBytes: Int = 8 << 20,
@@ -35,6 +37,49 @@ public struct IoTuningProfile: Sendable, Hashable {
         self.smallFileWorkers = max(smallFileWorkers, 1)
         self.smallFileFlushBatch = max(smallFileFlushBatch, 1)
         self.pipelineVerification = pipelineVerification
+    }
+}
+
+/// User choices that replace parts of the automatic `IoTuningProfile` on every drive. nil keeps the automatic
+/// value. These change speed only: every copy is still flushed, read back and checksum-verified.
+public struct IoTuningOverrides: Sendable, Hashable {
+    /// Files from this size up can resume after an interruption, which the small-file path doesn't do.
+    public static let maxSmallFileThresholdBytes: UInt64 = 4 << 20
+
+    public var smallFileThresholdBytes: UInt64?
+    public var smallFileWorkers: Int?
+    public var smallFileFlushBatch: Int?
+    public var slabBytes: Int?
+    public var pipelineVerification: Bool?
+
+    public init(smallFileThresholdBytes: UInt64? = nil, smallFileWorkers: Int? = nil, smallFileFlushBatch: Int? = nil,
+                slabBytes: Int? = nil, pipelineVerification: Bool? = nil) {
+        self.smallFileThresholdBytes = smallFileThresholdBytes
+        self.smallFileWorkers = smallFileWorkers
+        self.smallFileFlushBatch = smallFileFlushBatch
+        self.slabBytes = slabBytes
+        self.pipelineVerification = pipelineVerification
+    }
+
+    public func applied(to p: IoTuningProfile) -> IoTuningProfile {
+        IoTuningProfile(
+            slabBytes: min(slabBytes ?? p.slabBytes, 64 << 20),
+            ringSlabCount: p.ringSlabCount,
+            smallFileThresholdBytes: min(smallFileThresholdBytes ?? p.smallFileThresholdBytes, Self.maxSmallFileThresholdBytes),
+            largeFileUncached: p.largeFileUncached,
+            useReadAhead: p.useReadAhead,
+            usePreallocate: p.usePreallocate,
+            smallFileWorkers: min(smallFileWorkers ?? p.smallFileWorkers, 16),
+            smallFileFlushBatch: smallFileFlushBatch ?? p.smallFileFlushBatch,
+            pipelineVerification: pipelineVerification ?? p.pipelineVerification
+        )
+    }
+}
+
+extension BackupSyncPlan {
+    /// How this plan's files are copied: tuned for the drive, with the user's overrides on top.
+    public var tuning: IoTuningProfile {
+        policy.tuning.applied(to: volumeProfile.tuningProfile(sourceWholeDiskID: sourceProfile.wholeDiskID))
     }
 }
 
@@ -153,6 +198,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
     private let filesTotal: Int
     private let bytesTotal: UInt64
     private let alpha: Double = 0.25
+    private let slowDrive: @Sendable () -> SlowDrive?
     private let onSnapshot: @Sendable (BackupSyncProgress) -> Void
 
     private let lock = NSLock()
@@ -163,6 +209,16 @@ public final class ThroughputEstimator: @unchecked Sendable {
     private var lastSampledBytes: UInt64 = 0
     private var lastSampledAt = Date()
     private var ewmaBytesPerSecond: Double?
+    /// (time, bytes done) about once a second. While the drive is slow this reaches back 5 minutes, to average
+    /// over its bursts; before that only as far as the stretch that marked it slow, so the first estimate
+    /// isn't inflated by the fast part of the copy.
+    private var history: [(at: Date, bytes: UInt64)] = []
+    /// The time left as last worked out. It changes only every `timeLeftInterval`, so it can be read.
+    private var timeLeft: (seconds: Double, at: Date, slow: Bool)?
+    private var firstBytesAt: Date?
+    static let timeLeftInterval: TimeInterval = 10
+    /// The first few seconds are too uneven to judge from.
+    static let timeLeftDelay: TimeInterval = 3
     private var timer: DispatchSourceTimer?
 
     public init(
@@ -170,12 +226,14 @@ public final class ThroughputEstimator: @unchecked Sendable {
         volumeName: String,
         filesTotal: Int,
         bytesTotal: UInt64,
+        slowDrive: @escaping @Sendable () -> SlowDrive? = { nil },
         onSnapshot: @escaping @Sendable (BackupSyncProgress) -> Void
     ) {
         self.destinationID = destinationID
         self.volumeName = volumeName
         self.filesTotal = filesTotal
         self.bytesTotal = bytesTotal
+        self.slowDrive = slowDrive
         self.onSnapshot = onSnapshot
     }
 
@@ -220,8 +278,10 @@ public final class ThroughputEstimator: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func tick() {
-        let now = Date()
+    public func tick() { tick(now: Date()) }
+
+    func tick(now: Date) {
+        let slow = slowDrive()
         lock.lock()
         let dt = now.timeIntervalSince(lastSampledAt)
         let curBytes = bytesDone
@@ -239,17 +299,27 @@ public final class ThroughputEstimator: @unchecked Sendable {
             lastSampledBytes = curBytes
             lastSampledAt = now
         }
-        let rate = ewmaBytesPerSecond
-        lock.unlock()
-
+        if history.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { history.append((now, curBytes)) }
+        let reach = slow == nil ? WriteSpeed.slowSeconds : 300
+        history.removeAll { now.timeIntervalSince($0.at) > reach }
+        var steady: Double?
+        if let first = history.first, now.timeIntervalSince(first.at) >= 1 {
+            steady = Double(curBytes - min(curBytes, first.bytes)) / now.timeIntervalSince(first.at)
+        }
+        // A drive with a full cache swings between bursts and near-stalls.
+        let rate = slow == nil ? ewmaBytesPerSecond : steady ?? ewmaBytesPerSecond
         let isVerifyingTail = (curPhase == Self.verifyingPhase) || (bytesTotal > 0 && curBytes >= bytesTotal)
         let reportedRate: Double? = isVerifyingTail ? nil : rate
-        let eta: Double?
-        if let r = reportedRate, r > 1024, bytesTotal > curBytes {
-            eta = Double(bytesTotal - curBytes) / r
-        } else {
-            eta = nil
+
+        if firstBytesAt == nil, curBytes > 0 { firstBytesAt = now }
+        if isVerifyingTail || bytesTotal <= curBytes {
+            timeLeft = nil
+        } else if let began = firstBytesAt, now.timeIntervalSince(began) >= Self.timeLeftDelay,
+                  timeLeft.map({ now.timeIntervalSince($0.at) >= Self.timeLeftInterval || $0.slow != (slow != nil) }) ?? true {
+            timeLeft = steady.flatMap { $0 > 1024 ? (Double(bytesTotal - curBytes) / $0, now, slow != nil) : nil }
         }
+        let eta = timeLeft?.seconds
+        lock.unlock()
 
         onSnapshot(BackupSyncProgress(
             destinationID: destinationID,
@@ -261,7 +331,8 @@ public final class ThroughputEstimator: @unchecked Sendable {
             bytesTotal: bytesTotal,
             currentFile: curFile,
             bytesPerSecond: reportedRate,
-            estimatedSecondsRemaining: eta
+            estimatedSecondsRemaining: eta,
+            slowDrive: isVerifyingTail ? nil : slow
         ))
     }
 }
@@ -411,7 +482,10 @@ final class PipelinedVerifier: @unchecked Sendable {
                 runWorkerLoop()
             }
             thread.name = "com.bencolson.parity.verify"
-            thread.qualityOfService = .utility
+            // Same priority as the copying thread that feeds it. macOS throttles disk I/O by priority, so a
+            // lower one here starved read-back whenever this sync's own writes were in flight (45 MB/s
+            // against 519 MB/s on a USB SSD), which then stalled the copy behind it.
+            thread.qualityOfService = Self.currentQualityOfService
             thread.start()
         }
         while pendingJobs.count >= maxInFlight {
@@ -420,6 +494,16 @@ final class PipelinedVerifier: @unchecked Sendable {
         pendingJobs.append(job)
         condition.signal()
         condition.unlock()
+    }
+
+    static var currentQualityOfService: QualityOfService {
+        switch qos_class_self() {
+        case QOS_CLASS_USER_INTERACTIVE: return .userInteractive
+        case QOS_CLASS_USER_INITIATED: return .userInitiated
+        case QOS_CLASS_UTILITY: return .utility
+        case QOS_CLASS_BACKGROUND: return .background
+        default: return .default
+        }
     }
 
     private func runWorkerLoop() {
@@ -482,8 +566,10 @@ final class PipelinedVerifier: @unchecked Sendable {
         let item = job.item
         let tmpURL = job.tmpURL
         do {
-            // 1. Push the staging file's dirty pages to the device, evict them from the buffer cache, then
-            //    read it back uncached BEFORE rename so the hash reflects what the drive actually stored.
+            // 1. Push the staging file's dirty pages to the device (the only flush a staged file gets; it
+            //    orders the data before the rename even when the benchmark skips verification), evict them
+            //    from the buffer cache, then read it back uncached BEFORE rename so the hash reflects what
+            //    the drive actually stored.
             let syncFD = open(tmpURL.path, O_RDONLY | O_NOFOLLOW)
             guard syncFD >= 0 else { throw ParityError.io("Open staged \(item.relativePath)", errno) }
             do {
@@ -501,27 +587,31 @@ final class PipelinedVerifier: @unchecked Sendable {
                 store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
                 throw ParityError.verification("Staged copy of \(item.relativePath) is not the planned size")
             }
-            PosixIOHints.evictFromCache(fd: syncFD, size: item.sourceSize)
+            if !tuning.skipsVerification {
+                PosixIOHints.evictFromCache(fd: syncFD, size: item.sourceSize)
+            }
             close(syncFD)
 
-            let actualHash = try XXHash64.hashFile(
-                tmpURL,
-                noCache: true,
-                readAhead: tuning.useReadAhead,
-                chunkSize: tuning.slabBytes
-            )
-            guard actualHash == job.expectedHash else {
-                unlink(tmpURL.path)
-                store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
-                throw ParityError.verification("Checksum mismatch copying \(item.relativePath)")
-            }
-
-            if item.isCR3 {
-                let ins = try CR3Inspector.inspect(url: tmpURL, noCache: true)
-                guard ins.health == .intact else {
+            if !tuning.skipsVerification {
+                let actualHash = try XXHash64.hashFile(
+                    tmpURL,
+                    noCache: true,
+                    readAhead: tuning.useReadAhead,
+                    chunkSize: tuning.slabBytes
+                )
+                guard actualHash == job.expectedHash else {
                     unlink(tmpURL.path)
                     store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
-                    throw ParityError.verification("Copied CR3 \(item.relativePath) failed integrity check")
+                    throw ParityError.verification("Checksum mismatch copying \(item.relativePath)")
+                }
+
+                if item.isCR3 {
+                    let ins = try CR3Inspector.inspect(url: tmpURL, noCache: true)
+                    guard ins.health == .intact else {
+                        unlink(tmpURL.path)
+                        store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
+                        throw ParityError.verification("Copied CR3 \(item.relativePath) failed integrity check")
+                    }
                 }
             }
 
@@ -565,7 +655,266 @@ final class PipelinedVerifier: @unchecked Sendable {
                 resumeModeWasStride: job.resumeModeWasStride
             ))
         } catch {
+            // A uniquely named scratch file is never reused, so don't leave it behind. A resumable
+            // `.parity-part` stays: the next run truncates or resumes it under the same name.
+            if tmpURL.lastPathComponent.hasSuffix(".parity-tmp") { unlink(tmpURL.path) }
             return .failure(error)
+        }
+    }
+}
+
+// MARK: - Overlapped Large-File Read
+
+/// Running hash and stride-checkpoint state for one large-file stream, advanced chunk by chunk.
+struct LargeReadState: Sendable {
+    var hasher: XXHash64
+    var strideIndex: Int
+    var strideStart: UInt64
+    var strideProgress: UInt64
+    var strideHasher: XXHash64
+    var strideAligned: Bool
+
+    /// Hashes `count` bytes at `buf` and appends a checkpoint for every whole stride they complete.
+    /// `strideSize == 0` turns checkpoints off (non-resumable copies).
+    mutating func consume(
+        _ buf: UnsafeRawPointer, _ count: Int, strideSize: UInt64, relativePath: String,
+        into strides: inout [BackupStrideRecord]
+    ) {
+        hasher.update(UnsafeRawBufferPointer(start: buf, count: count))
+        guard strideSize > 0 else { return }
+        var pos = 0
+        while pos < count {
+            let take = min(count - pos, Int(strideSize - strideProgress))
+            if strideAligned {
+                strideHasher.update(UnsafeRawBufferPointer(start: buf + pos, count: take))
+            }
+            strideProgress &+= UInt64(take)
+            pos += take
+            if strideProgress == strideSize {
+                if strideAligned {
+                    strides.append(BackupStrideRecord(
+                        relativePath: relativePath,
+                        strideIndex: strideIndex,
+                        strideOffset: strideStart,
+                        strideLength: strideSize,
+                        xxh64: strideHasher.digest().hex16
+                    ))
+                }
+                strideIndex += 1
+                strideStart &+= strideSize
+                strideProgress = 0
+                strideHasher = XXHash64()
+                strideAligned = true
+            }
+        }
+    }
+}
+
+/// Reads a large source file ahead of the writer on its own thread, hashing each chunk into a slab
+/// from the shared ring. The writer takes chunks in order with `next()` and adopts each chunk's state
+/// only after writing it. `requestStop()` ends the burst after the chunk being read; chunks still queued
+/// are handed over for the writer to release unwritten, so the partial file always matches the last
+/// state the writer adopted.
+final class LargeReadBurst: @unchecked Sendable {
+    struct Chunk {
+        let slab: SlabRef
+        let count: Int
+        /// Hash and stride state after this chunk's bytes.
+        let stateAfter: LargeReadState
+        /// Strides this chunk completed; record them only after the chunk is written.
+        let strides: [BackupStrideRecord]
+    }
+
+    private let fd: Int32
+    private let startOffset: UInt64
+    private let size: UInt64
+    private let chunkSize: Int
+    private let startState: LargeReadState
+    private let strideSize: UInt64
+    private let relativePath: String
+    private let readAhead: Bool
+    private let pool: AlignedSlabPool
+    private let sourceName: String
+
+    private let condition = NSCondition()
+    private var queue: [Chunk] = []
+    private var finished = false
+    private var stopRequested = false
+    private let done = DispatchSemaphore(value: 0)
+
+    private(set) var readError: Error?
+    private(set) var reachedEOF = false
+    private(set) var poolClosed = false
+
+    init(fd: Int32, from offset: UInt64, size: UInt64, chunkSize: Int, state: LargeReadState,
+         strideSize: UInt64, relativePath: String, readAhead: Bool, pool: AlignedSlabPool, sourceName: String) {
+        self.fd = fd
+        self.startOffset = offset
+        self.size = size
+        self.chunkSize = chunkSize
+        self.startState = state
+        self.strideSize = strideSize
+        self.relativePath = relativePath
+        self.readAhead = readAhead
+        self.pool = pool
+        self.sourceName = sourceName
+    }
+
+    /// Runs the reader on a dedicated thread, never Swift Concurrency's cooperative pool.
+    func start() {
+        let thread = Thread { [self] in
+            run()
+            done.signal()
+        }
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    func requestStop() {
+        condition.lock()
+        stopRequested = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// The next chunk in file order, or nil once the reader has finished and the queue is empty.
+    func next() -> Chunk? {
+        condition.lock()
+        defer { condition.unlock() }
+        while queue.isEmpty && !finished { condition.wait() }
+        return queue.isEmpty ? nil : queue.removeFirst()
+    }
+
+    /// Waits for the reader thread to exit. Call after `next()` has returned nil.
+    func join() { done.wait() }
+
+    private var isStopRequested: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return stopRequested
+    }
+
+    private func finish(_ update: (LargeReadBurst) -> Void) {
+        condition.lock()
+        update(self)
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func run() {
+        var state = startState
+        var offset = startOffset
+        while offset < size {
+            if isStopRequested { break }
+            guard let slab = pool.acquire(initialRefCount: 1) else {
+                finish { $0.poolClosed = true }
+                return
+            }
+            if isStopRequested { slab.release(); break }
+
+            let toRead = Int(min(UInt64(chunkSize), size - offset))
+            if readAhead && offset + UInt64(toRead) < size {
+                PosixIOHints.adviseRead(fd: fd, offset: offset + UInt64(toRead), length: chunkSize)
+            }
+            var got = 0
+            var failure: Int32 = 0
+            while got < toRead {
+                let r = pread(fd, slab.pointer + got, toRead - got, off_t(offset) + off_t(got))
+                if r < 0 {
+                    if errno == EINTR { continue }
+                    failure = errno
+                    break
+                }
+                if r == 0 { break }
+                got += r
+            }
+            if failure != 0 {
+                slab.release()
+                let error = ParityError.sourceIO("Read \(sourceName)", failure)
+                finish { $0.readError = error }
+                return
+            }
+            if got == 0 {
+                slab.release()
+                finish { $0.reachedEOF = true }
+                return
+            }
+
+            var strides: [BackupStrideRecord] = []
+            state.consume(slab.pointer, got, strideSize: strideSize, relativePath: relativePath, into: &strides)
+
+            condition.lock()
+            queue.append(Chunk(slab: slab, count: got, stateAfter: state, strides: strides))
+            condition.broadcast()
+            condition.unlock()
+            offset &+= UInt64(got)
+        }
+        finish { _ in }
+    }
+}
+
+/// Runs jobs one at a time, in submission order, on a dedicated thread at the submitter's priority.
+/// `submit` blocks while `maxQueued` jobs are already waiting, so the producer stays at most that many
+/// jobs (plus the one running) ahead.
+final class SerialJobThread: @unchecked Sendable {
+    private let name: String
+    private let maxQueued: Int
+    private let condition = NSCondition()
+    private var jobs: [() -> Void] = []
+    private var started = false
+    private var finishing = false
+    private var done = false
+
+    init(name: String, maxQueued: Int) {
+        self.name = name
+        self.maxQueued = max(maxQueued, 1)
+    }
+
+    func submit(_ job: @escaping () -> Void) {
+        condition.lock()
+        // After `waitAll()` the worker has exited (or is about to), so run late jobs here rather than
+        // queueing them where nothing would ever pick them up.
+        if finishing {
+            condition.unlock()
+            job()
+            return
+        }
+        if !started {
+            started = true
+            let thread = Thread { [self] in runLoop() }
+            thread.name = name
+            thread.qualityOfService = PipelinedVerifier.currentQualityOfService
+            thread.start()
+        }
+        while jobs.count >= maxQueued { condition.wait() }
+        jobs.append(job)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Waits until every submitted job has run. Jobs submitted afterwards run on the caller's thread.
+    func waitAll() {
+        condition.lock()
+        finishing = true
+        condition.broadcast()
+        while started && !done { condition.wait() }
+        condition.unlock()
+    }
+
+    private func runLoop() {
+        while true {
+            condition.lock()
+            while jobs.isEmpty && !finishing { condition.wait() }
+            if jobs.isEmpty {
+                done = true
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+            let job = jobs.removeFirst()
+            condition.broadcast()
+            condition.unlock()
+            job()
         }
     }
 }
