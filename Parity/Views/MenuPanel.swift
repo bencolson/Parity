@@ -131,16 +131,42 @@ struct MenuPanel: View {
         return parts.joined(separator: " · ")
     }
 
+    /// What Copy Wrap Notes is waiting for: the checksum comparison when one is running.
+    private var wrapNotesProgress: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let p = model.backupVerifyProgress, p.total > 0 {
+                ProgressView(value: Double(p.done), total: Double(p.total))
+                    .controlSize(.small)
+                Text("Comparing checksums on \(p.volumeName) (\(p.done.formatted()) of \(p.total.formatted()))")
+            } else {
+                Text("Checking backups before copying…")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .transition(.opacity)
+    }
+
     private var footer: some View {
         VStack(spacing: 1) {
             MenuFooterRow(
-                title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
-                shortcut: "⇧⌘C"
+                title: model.isPreparingWrapNotes ? "Preparing Wrap Notes…"
+                    : model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                shortcut: "⇧⌘C",
+                isWorking: model.isPreparingWrapNotes,
+                isDone: model.wrapNotesCopied
             ) {
                 model.copyWrapNotes()
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
             .disabled(!model.canCopyWrapNotes)
+            if model.isPreparingWrapNotes {
+                wrapNotesProgress
+            }
 
             Divider()
                 .padding(.vertical, 3)

@@ -142,6 +142,8 @@ final class AppModel {
     private var lastAutoVerify: (at: Date, pending: Int)?
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
+    /// Copy Wrap Notes is refreshing backups (and checksums, if that's on) before copying.
+    var isPreparingWrapNotes = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
@@ -1721,12 +1723,31 @@ final class AppModel {
         !sessions.isEmpty && (!(project?.files.isEmpty ?? true) || !activeBackupDestinations.isEmpty)
     }
 
+    /// Copy Wrap Notes posts a notification when getting the notes ready took at least this long.
+    static let wrapNotesNotifyAfter: TimeInterval = 5
+    /// How long Copy Wrap Notes waits for a checksum run that was already going before copying anyway.
+    static let wrapNotesWaitLimit: TimeInterval = 30
+
     func copyWrapNotes() {
+        guard !isPreparingWrapNotes, project != nil else { return }
+        isPreparingWrapNotes = true
+        wrapNotesCopied = false
+        let started = Date()
         Task {
-            guard let project else { return }
             if !activeBackupDestinations.isEmpty {
-                await refreshBackups(verifyHash: settings.hashVerifyBackups)
+                // Only one checksum run goes at a time. An idle check is stopped (checksums already
+                // compared are kept, so this run carries on from there); any other run gets a short
+                // while to finish. Past that, the notes report what is known rather than wait on a
+                // drive that may have stopped responding.
+                if isAutoVerifying { autoVerifyStop?.stop() }
+                let deadline = Date().addingTimeInterval(Self.wrapNotesWaitLimit)
+                while isVerifyingBackups, Date() < deadline {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                }
+                await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
             }
+            isPreparingWrapNotes = false
+            guard let project else { return }
             let text = WrapNotes.format(
                 project: project,
                 days: days,
@@ -1737,6 +1758,13 @@ final class AppModel {
             )
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            // Copying straight away is confirmed in the menu. After a long wait the menu may have closed,
+            // so say so with a notification.
+            if settings.notify, Date().timeIntervalSince(started) >= Self.wrapNotesNotifyAfter {
+                let name = activeSession?.name ?? project.sessions.first?.name ?? "the session"
+                Notifier.post("Wrap notes copied", "The wrap notes for \(name) are on the clipboard, ready to paste.",
+                              id: "parity.wrap-notes")
+            }
             wrapNotesCopied = true
             try? await Task.sleep(for: .seconds(2))
             wrapNotesCopied = false
