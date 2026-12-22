@@ -139,6 +139,8 @@ final class AppModel {
     private var lastAutoVerify: (at: Date, pending: Int)?
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
+    /// Copy Wrap Notes is refreshing backups (and checksums, if that's on) before copying.
+    var isPreparingWrapNotes = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
@@ -1587,11 +1589,18 @@ final class AppModel {
     }
 
     func copyWrapNotes() {
+        guard !isPreparingWrapNotes, project != nil else { return }
+        isPreparingWrapNotes = true
+        wrapNotesCopied = false
         Task {
-            guard let project else { return }
             if !activeBackupDestinations.isEmpty {
+                // A checksum run already under way (an idle check, say) would make this one return at
+                // once, so let it finish: the notes should report what it finds.
+                while isVerifyingBackups { try? await Task.sleep(for: .milliseconds(250)) }
                 await refreshBackups(verifyHash: settings.hashVerifyBackups)
             }
+            isPreparingWrapNotes = false
+            guard let project else { return }
             let text = WrapNotes.format(
                 project: project,
                 days: days,
