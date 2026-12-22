@@ -151,11 +151,20 @@ struct BackupSettingsView: View {
                     .onChange(of: settings.autoSyncBackups) { _, _ in model.invalidateBackupPreviews() }
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+                Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
+                Picker("Drives of at least", selection: $settings.freshDriveMinimumGB) {
+                    Text("250 GB").tag(250)
+                    Text("500 GB").tag(500)
+                    Text("1 TB").tag(1000)
+                    Text("2 TB").tag(2000)
+                    Text("4 TB").tag(4000)
+                }
+                .disabled(!settings.offerFreshDrives)
                 Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
             } header: {
                 Text("Continuing Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive.")
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive. A drive you've just erased in Disk Utility is offered as a backup for the active session, with a notification.")
             }
 
             Section {

@@ -332,12 +332,11 @@ struct MenuPanel: View {
             NoticeRow(
                 symbol: "externaldrive.badge.plus",
                 tint: .accentColor,
-                text: s.isNewFolderSuggestion
-                    ? "Start backing up \(s.primarySession.name) on \(s.volumeName) alongside your other sessions?"
-                    : "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
+                text: suggestionText(s)
             ) {
                 HStack(spacing: 6) {
-                    Button(s.isNewFolderSuggestion ? "Create Backup" : "Add Backup") { model.acceptBackupSuggestion(s) }
+                    Button(s.isFreshDrive ? (s.replacesDestinationID != nil ? "Copy Again…" : "Use as Backup…")
+                           : s.isNewFolderSuggestion ? "Create Backup" : "Add Backup") { model.acceptBackupSuggestion(s) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     Button("Dismiss") { model.dismissBackupSuggestion(s) }
@@ -734,6 +733,17 @@ struct MenuPanel: View {
             return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) instead of master session \"\(master.name)\". Sync is paused until closed."
         }
         return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName). Switch back to the master session on internal storage."
+    }
+
+    private func suggestionText(_ s: BackupSuggestion) -> String {
+        if let capacity = s.freshDriveCapacity {
+            return s.replacesDestinationID != nil
+                ? "\(s.volumeName) was just erased. Copy \(s.primarySession.name) to it again?"
+                : "New \(Fmt.bytes(UInt64(capacity))) drive “\(s.volumeName)” was just formatted. Use it to back up \(s.primarySession.name)?"
+        }
+        return s.isNewFolderSuggestion
+            ? "Start backing up \(s.primarySession.name) on \(s.volumeName) alongside your other sessions?"
+            : "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
     }
 
     private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {

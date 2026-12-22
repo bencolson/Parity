@@ -65,15 +65,33 @@ public struct BackupSuggestion: Sendable, Hashable, Identifiable {
     /// backup under the same parent directory on this drive.
     public var isNewFolderSuggestion: Bool
 
+    /// Set when the drive was formatted moments ago: its capacity in bytes, for the suggestion's wording.
+    public var freshDriveCapacity: Int64?
+    /// Set when the freshly formatted drive has the name of a backup it replaces (the drive was erased):
+    /// that destination's ID, so accepting re-points it instead of adding a second one.
+    public var replacesDestinationID: String?
+    public var isFreshDrive: Bool { freshDriveCapacity != nil }
+
     public init(primarySession: SessionRef, backupSession: SessionRef, volumeName: String,
-                volumeURL: URL, volumeUUID: String? = nil, isNewFolderSuggestion: Bool = false) {
+                volumeURL: URL, volumeUUID: String? = nil, isNewFolderSuggestion: Bool = false,
+                freshDriveCapacity: Int64? = nil, replacesDestinationID: String? = nil) {
         self.primarySession = primarySession
         self.backupSession = backupSession
         self.volumeName = volumeName
         self.volumeURL = volumeURL
         self.volumeUUID = volumeUUID
         self.isNewFolderSuggestion = isNewFolderSuggestion
+        self.freshDriveCapacity = freshDriveCapacity
+        self.replacesDestinationID = replacesDestinationID
     }
+}
+
+/// A local external drive that was formatted moments ago and holds nothing yet.
+public struct FreshDrive: Sendable, Hashable {
+    public var volumeURL: URL
+    public var volumeName: String
+    public var volumeUUID: String?
+    public var capacity: Int64
 }
 
 /// A camera capture (CR3) present on a backup destination with no matching copy in the master session.
@@ -467,6 +485,38 @@ public enum BackupDiscovery {
             }
             return true
         }
+    }
+
+    /// The drive mounted at `volumeURL` if it was just formatted (for example erased in Disk Utility):
+    /// a writable, local, external volume of at least `minimumCapacity` bytes, created within `maxAge`
+    /// and holding nothing but the hidden folders macOS adds. Volumes without a creation date (some
+    /// exFAT drives) only need to be empty. Camera cards and the startup disk never count
+    /// (`allowStartupDisk` is for tests).
+    public static func freshlyFormattedDrive(
+        at volumeURL: URL, minimumCapacity: Int64, now: Date = Date(), maxAge: TimeInterval = 15 * 60,
+        allowStartupDisk: Bool = false
+    ) -> FreshDrive? {
+        let keys: Set<URLResourceKey> = [
+            .volumeIsLocalKey, .volumeIsInternalKey, .volumeIsRootFileSystemKey, .volumeIsReadOnlyKey,
+            .volumeTotalCapacityKey, .volumeCreationDateKey, .volumeNameKey, .volumeUUIDStringKey,
+        ]
+        guard let rv = try? volumeURL.resourceValues(forKeys: keys),
+              rv.volumeIsLocal == true, rv.volumeIsReadOnly != true,
+              allowStartupDisk || (rv.volumeIsInternal != true && rv.volumeIsRootFileSystem != true),
+              let capacity = rv.volumeTotalCapacity, Int64(capacity) >= minimumCapacity else { return nil }
+        if let created = rv.volumeCreationDate, now.timeIntervalSince(created) > maxAge { return nil }
+        guard isFreshlyFormatted(contentsOf: volumeURL) else { return nil }
+        return FreshDrive(
+            volumeURL: volumeURL, volumeName: rv.volumeName ?? volumeURL.lastPathComponent,
+            volumeUUID: rv.volumeUUIDString, capacity: Int64(capacity)
+        )
+    }
+
+    /// True when a volume holds only what formatting and macOS itself put there.
+    static func isFreshlyFormatted(contentsOf volumeURL: URL) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: volumeURL.path) else { return false }
+        // Hidden entries are macOS's own (.Spotlight-V100, .fseventsd, .Trashes …); Windows adds this one.
+        return names.allSatisfy { $0.hasPrefix(".") || $0 == "System Volume Information" }
     }
 
     /// Scans connected external drives (or provided volume roots) for `.cosessiondb` sessions whose

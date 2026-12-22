@@ -108,6 +108,9 @@ final class AppModel {
     var isPlanningTrialSync = false
 
     var backupSuggestions: [BackupSuggestion] = []
+    /// Drives formatted moments ago, offered as backups until they're used, dismissed or ejected.
+    /// Kept apart because `refreshBackups` rebuilds `backupSuggestions` from what it discovers.
+    private var freshDriveSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
     var isVerifyingBackups = false
     var isSyncingBackups = false
@@ -1412,7 +1415,13 @@ final class AppModel {
             return (discovered, out)
         }.value
 
-        backupSuggestions = suggestions
+        let configuredDestIDs = Set(settings.backupDestinations.map(\.id))
+        freshDriveSuggestions.removeAll { s in
+            !FileManager.default.fileExists(atPath: s.volumeURL.path)
+                || (s.replacesDestinationID == nil && configuredDestIDs.contains("\(s.primarySession.id)|\(s.backupSession.url.path)"))
+        }
+        let freshIDs = Set(freshDriveSuggestions.map(\.id))
+        backupSuggestions = freshDriveSuggestions + suggestions.filter { !freshIDs.contains($0.id) }
         backupStatuses = statuses
         notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
@@ -1469,7 +1478,12 @@ final class AppModel {
                 for: suggestion.primarySession, isNew: isNew
             ) else { return }
             if isNew {
-                try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+                do {
+                    try FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+                } catch {
+                    Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
+                    return
+                }
             }
             let dest = BackupDestination(
                 primarySessionID: suggestion.primarySession.id,
@@ -1478,9 +1492,16 @@ final class AppModel {
                 volumeUUID: suggestion.volumeUUID,
                 syncMode: mode
             )
-            if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
+            if let replaced = suggestion.replacesDestinationID,
+               let index = settings.backupDestinations.firstIndex(where: { $0.id == replaced }) {
+                // The drive was erased: what Parity knew about the old copy no longer applies.
+                store?.removeBackupHashes(destinationID: replaced)
+                settings.backupDestinations[index] = dest
+                settings.backupDestinations = settings.backupDestinations.uniquedByID()
+            } else if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
                 settings.backupDestinations.append(dest)
             }
+            freshDriveSuggestions.removeAll { $0.id == suggestion.id }
             backupSuggestions.removeAll { $0.id == suggestion.id }
             await refreshBackups(verifyHash: false)
             if isNew && mode == .sync {
@@ -1514,8 +1535,71 @@ final class AppModel {
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {
-        settings.dismissedBackupSuggestions.insert(suggestion.id)
+        // A fresh drive is only offered once, so there's nothing to remember. Remembering it would hide
+        // the offer if the same drive is formatted again later.
+        if suggestion.isFreshDrive {
+            freshDriveSuggestions.removeAll { $0.id == suggestion.id }
+        } else {
+            settings.dismissedBackupSuggestions.insert(suggestion.id)
+        }
         backupSuggestions.removeAll { $0.id == suggestion.id }
+    }
+
+    /// Accepts the suggestion a notification's "Use as Backup…" button refers to, if it's still offered.
+    func acceptBackupSuggestion(id: String) {
+        guard let suggestion = backupSuggestions.first(where: { $0.id == id }) else { return }
+        acceptBackupSuggestion(suggestion)
+    }
+
+    /// Offers a drive mounted at `volumeURL` as a backup for the active session if it was just
+    /// formatted (Disk Utility's Erase unmounts the old volume and mounts the new, empty one).
+    private func checkFreshDrive(_ volumeURL: URL) {
+        guard settings.offerFreshDrives, let session = activeSession else { return }
+        let minimum = settings.freshDriveMinimumBytes
+        Task {
+            let fresh = await Task.detached(priority: .utility) {
+                BackupDiscovery.freshlyFormattedDrive(at: volumeURL, minimumCapacity: minimum)
+            }.value
+            if let fresh { offerFreshDrive(fresh, for: session) }
+        }
+    }
+
+    func offerFreshDrive(_ fresh: FreshDrive, for session: SessionRef) {
+        let volumePath = fresh.volumeURL.standardizedFileURL.path
+        // Same name as one of this session's backups: that drive was erased, so offer to copy the
+        // session back into the same folder rather than add a second backup.
+        let erased = settings.backupDestinations.first {
+            $0.primarySessionID == session.id && $0.volumeName == fresh.volumeName
+        }
+        let folder: URL
+        if let erased, erased.backupURL.standardizedFileURL.path.hasPrefix(volumePath + "/") {
+            folder = erased.backupURL
+        } else {
+            folder = fresh.volumeURL.appendingPathComponent(session.name, isDirectory: true)
+        }
+        let suggestion = BackupSuggestion(
+            primarySession: session, backupSession: SessionRef(url: folder),
+            volumeName: fresh.volumeName, volumeURL: fresh.volumeURL, volumeUUID: fresh.volumeUUID,
+            isNewFolderSuggestion: true, freshDriveCapacity: fresh.capacity, replacesDestinationID: erased?.id
+        )
+        freshDriveSuggestions.removeAll { $0.volumeURL.standardizedFileURL.path == volumePath }
+        freshDriveSuggestions.insert(suggestion, at: 0)
+        backupSuggestions.removeAll { $0.id == suggestion.id || $0.volumeURL.standardizedFileURL.path == volumePath }
+        backupSuggestions.insert(suggestion, at: 0)
+        AuditLog(directory: Self.supportDirectory).append(.init(
+            action: "fresh-drive", destination: volumePath,
+            note: "offered as a backup for \(session.name)", bytes: UInt64(fresh.capacity)
+        ))
+
+        guard settings.notify else { return }
+        let title = erased != nil
+            ? "\(fresh.volumeName) was erased"
+            : "New \(Fmt.bytes(UInt64(fresh.capacity))) drive: \(fresh.volumeName)"
+        let body = erased != nil
+            ? "Copy \(session.name) to it again?"
+            : "Use it to back up \(session.name)?"
+        Notifier.post(title, body, id: "parity.fresh-drive.\(fresh.volumeUUID ?? volumePath)",
+                      category: Notifier.freshDriveCategory, userInfo: [Notifier.suggestionIDKey: suggestion.id])
     }
 
     func addBackupDestination(for session: SessionRef) {
@@ -1573,6 +1657,7 @@ final class AppModel {
             BackupDiscovery.isOnSameDrive(target, as: sessionURL)
         }.value
         if sameDrive {
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "This backup is on the same drive as \(session.name)"
@@ -1583,6 +1668,7 @@ final class AppModel {
         }
         if let mode = settings.defaultNewBackupMode { return mode }
 
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Sync or verify the backup on “\(volumeName)”?"
         alert.informativeText = isNew
@@ -1678,6 +1764,7 @@ final class AppModel {
         if let ref = CardDiscovery.card(at: url) {
             addCard(ref)
         } else {
+            checkFreshDrive(url)
             Task {
                 await refreshBackups(verifyHash: false)
                 lastAutoSync = nil
