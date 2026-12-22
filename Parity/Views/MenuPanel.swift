@@ -489,6 +489,12 @@ struct MenuPanel: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
+                            if status.isOnSessionDrive && status.isConnected {
+                                Text("Same drive as the session")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .help("This backup won’t protect against that drive failing or being lost. Use a separate drive for a real backup.")
+                            }
                             if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
                                 Text(issue.message)
                                     .font(.caption2)

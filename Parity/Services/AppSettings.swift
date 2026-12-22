@@ -44,6 +44,10 @@ final class AppSettings {
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
 
+    /// How backups added from now on are used: empty asks each time, otherwise a `BackupSyncMode` raw value.
+    var newBackupMode: String { didSet { d.set(newBackupMode, forKey: "newBackupMode") } }
+    var defaultNewBackupMode: BackupSyncMode? { BackupSyncMode(rawValue: newBackupMode) }
+
     // Advanced sync tuning. 0 means automatic: chosen for each drive.
     var smallFileLimitKB: Int { didSet { d.set(smallFileLimitKB, forKey: "smallFileLimitKB") } }
     var smallFileWorkers: Int { didSet { d.set(smallFileWorkers, forKey: "smallFileWorkers") } }
@@ -125,6 +129,7 @@ final class AppSettings {
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        newBackupMode = d.string(forKey: "newBackupMode") ?? ""
         smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")
         smallFileWorkers = d.integer(forKey: "smallFileWorkers")
         smallFileBatch = d.integer(forKey: "smallFileBatch")

@@ -92,6 +92,12 @@ struct BackupSettingsView: View {
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            if model.backupStatuses.first(where: { $0.id == dest.id })?.isOnSessionDrive == true {
+                                Text("On the same drive as the session. It won’t protect against that drive failing or being lost.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 8)
                         Picker("", selection: Binding(
@@ -129,10 +135,15 @@ struct BackupSettingsView: View {
                         model.addBackupDestination(for: session)
                     }
                 }
+                Picker("New backups", selection: $settings.newBackupMode) {
+                    Text("Ask Each Time").tag("")
+                    Text("Sync").tag(BackupSyncMode.sync.rawValue)
+                    Text("Verify Only").tag(BackupSyncMode.verifyOnly.rawValue)
+                }
             } header: {
                 Text("Destinations")
             } footer: {
-                Text("Verify Only checks existing copies without modifying the drive. Sync performs a strict one-way sync from the primary session, moving renamed files in place without re-copying.")
+                Text("Verify Only checks existing copies without modifying the drive. Sync performs a strict one-way sync from the primary session, moving renamed files in place without re-copying. New backups uses this choice for each backup you add, instead of asking.")
             }
 
             Section {
