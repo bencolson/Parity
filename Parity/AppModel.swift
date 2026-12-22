@@ -1588,10 +1588,14 @@ final class AppModel {
         !sessions.isEmpty && (!(project?.files.isEmpty ?? true) || !activeBackupDestinations.isEmpty)
     }
 
+    /// Copy Wrap Notes posts a notification when getting the notes ready took at least this long.
+    static let wrapNotesNotifyAfter: TimeInterval = 5
+
     func copyWrapNotes() {
         guard !isPreparingWrapNotes, project != nil else { return }
         isPreparingWrapNotes = true
         wrapNotesCopied = false
+        let started = Date()
         Task {
             if !activeBackupDestinations.isEmpty {
                 // A checksum run already under way (an idle check, say) would make this one return at
@@ -1611,6 +1615,13 @@ final class AppModel {
             )
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            // Copying straight away is confirmed in the menu. After a long wait the menu may have closed,
+            // so say so with a notification.
+            if settings.notify, Date().timeIntervalSince(started) >= Self.wrapNotesNotifyAfter {
+                let name = activeSession?.name ?? project.sessions.first?.name ?? "the session"
+                Notifier.post("Wrap notes copied", "The wrap notes for \(name) are on the clipboard, ready to paste.",
+                              id: "parity.wrap-notes")
+            }
             wrapNotesCopied = true
             try? await Task.sleep(for: .seconds(2))
             wrapNotesCopied = false
