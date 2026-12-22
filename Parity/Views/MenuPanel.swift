@@ -67,6 +67,13 @@ struct MenuPanel: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Parity")
                     .font(.headline)
+                if let session = model.activeSession {
+                    Text(session.name)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(model.sessions.map(\.name).joined(separator: "\n"))
+                }
                 Text(statusLine)
                     .font(.caption)
                     .foregroundStyle(model.storeError != nil ? .red : .secondary)
@@ -482,33 +489,31 @@ struct MenuPanel: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
-                            if let plan {
-                                if let issue = plan.preflightIssue {
-                                    Text(issue.message)
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                } else if !plan.isEmpty || plan.requiresConfirmation {
-                                    Button {
-                                        model.showTrialSync(for: status.destination.id)
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Text("Preview: \(plan.summaryLine)")
-                                                .monospacedDigit()
-                                            Text("· Trial Sync…")
-                                                .fontWeight(.medium)
-                                        }
-                                        .font(.caption2)
-                                        .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                            if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
+                                Text(issue.message)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if let plan, !plan.isEmpty || plan.requiresConfirmation {
+                                Button {
+                                    model.showTrialSync(for: status.destination.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text("Preview: \(plan.summaryLine)")
+                                            .monospacedDigit()
+                                        Text("· Trial Sync…")
+                                            .fontWeight(.medium)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Inspect every planned operation in Trial Sync")
-                                } else {
-                                    Text("Preview: \(plan.summaryLine)")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.secondary)
-                                        .monospacedDigit()
+                                    .font(.caption2)
+                                    .foregroundStyle(plan.requiresConfirmation ? Color.orange : Color.accentColor)
                                 }
+                                .buttonStyle(.plain)
+                                .help("Inspect every planned operation in Trial Sync")
+                            } else if let plan {
+                                Text("Preview: \(plan.summaryLine)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.secondary)
+                                    .monospacedDigit()
                             }
                         }
                         Spacer(minLength: 4)

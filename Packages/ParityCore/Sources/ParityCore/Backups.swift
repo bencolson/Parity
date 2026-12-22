@@ -317,6 +317,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
     public var isConnected: Bool
+    /// The backup is set to a whole drive rather than a folder for the session, so it's never synced to.
+    public var isWholeDrive = false
     public var primaryCR3Count: Int
     public var matchedCount: Int
     public var missingCount: Int
@@ -355,7 +357,7 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
 
     public var isComplete: Bool {
-        isConnected && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && !isWholeDrive && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -481,7 +483,8 @@ public enum BackupDiscovery {
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { return }
 
-            if let db = items.first(where: { $0.pathExtension.lowercased() == "cosessiondb" }) {
+            // A database loose at the top of a drive doesn't make the whole drive a session.
+            if let db = items.first(where: { $0.pathExtension.lowercased() == "cosessiondb" }), !isVolumeRoot(dir) {
                 let candidate = SessionRef(url: dir)
                 let dbStem = db.deletingPathExtension().lastPathComponent.lowercased()
                 let matches = (wantedByName[candidate.name.lowercased()] ?? []) + (dbStem != candidate.name.lowercased() ? (wantedByName[dbStem] ?? []) : [])
@@ -516,6 +519,27 @@ public enum BackupDiscovery {
             visit(vol.standardizedFileURL, volumeURL: vol.standardizedFileURL, volumeName: volName, volumeUUID: volUUID, depth: 0)
         }
         return found.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
+    }
+
+    /// True when `url` is the top level of a mounted volume rather than a folder on it.
+    public static func isVolumeRoot(_ url: URL) -> Bool {
+        (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+    }
+
+    /// The folder that should hold the backup of `session` when the user picks `chosen`. Capture One keeps a
+    /// session's database in a folder of the same name, so a drive (or any folder that isn't a session) is where
+    /// the backup goes, not the backup itself: an existing copy inside it is used, otherwise `<chosen>/<session>`,
+    /// which may not exist yet. Walks `chosen` looking for a copy, so call it off the main thread.
+    public static func backupFolder(for session: SessionRef, in chosen: URL) -> URL {
+        let chosen = chosen.standardizedFileURL
+        if !isVolumeRoot(chosen) {
+            if let picked = SessionLocator.session(containing: chosen)?.url, !isVolumeRoot(picked) { return picked }
+            if chosen.lastPathComponent.lowercased() == session.name.lowercased() { return chosen }
+        }
+        let direct = chosen.appendingPathComponent(session.name, isDirectory: true).standardizedFileURL
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let copies = discover(for: [session], under: [chosen]).map(\.backupSession.url)
+        return copies.min { ($0.pathComponents.count, $0.path) < ($1.pathComponents.count, $1.path) } ?? direct
     }
 
     /// True when a change on a connected drive could mean a backup of one of `sessions` just appeared (or went
@@ -651,9 +675,11 @@ public enum BackupVerifier {
         let backupSnapshot = ProjectScanner.scan(sessions: [backupSession], store: store)
 
         // Flag intact, non-trash camera captures present on backup that have no copy anywhere in primary.
+        // On a whole drive those are simply other shoots.
+        let isWholeDrive = BackupDiscovery.isVolumeRoot(destination.backupURL)
         var backupOnlyCaptures: [BackupOnlyCapture] = []
         var seenBackupOnlyPaths = Set<String>()
-        for f in backupSnapshot.files where f.health == .intact && f.bucket != .trash {
+        for f in backupSnapshot.files where !isWholeDrive && f.health == .intact && f.bucket != .trash {
             guard let key = f.key, !primaryAllKeys.contains(key) else { continue }
             let relPath = f.relativeFolder.isEmpty
                 ? f.url.lastPathComponent
@@ -813,6 +839,7 @@ public enum BackupVerifier {
             hashInterrupted: interrupted,
             hashReadErrorCount: readErrors
         )
+        status.isWholeDrive = isWholeDrive
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow

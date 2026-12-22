@@ -148,7 +148,7 @@ do {
     let planSeconds = Date().timeIntervalSince(planStart)
 
     for (idx, p) in plans.enumerated() {
-        let tuning = p.volumeProfile.tuningProfile(sourceWholeDiskID: p.sourceProfile.wholeDiskID)
+        let tuning = p.tuning
         let smallCount = p.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize < tuning.smallFileThresholdBytes }.count
         let largeCount = p.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize >= tuning.smallFileThresholdBytes }.count
         let sqliteCount = p.copies.filter(\.isSQLiteSessionDB).count

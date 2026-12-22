@@ -1,22 +1,6 @@
 import SwiftUI
 import ParityCore
 
-struct SettingsView: View {
-    var body: some View {
-        TabView {
-            GeneralSettingsView()
-                .tabItem { Label("General", systemImage: "gearshape") }
-            BackupSettingsView()
-                .tabItem { Label("Backups", systemImage: "externaldrive") }
-            VerificationSettingsView()
-                .tabItem { Label("Verification", systemImage: "checkmark.shield") }
-            UpdateSettingsView()
-                .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
-        }
-        .frame(width: 480)
-    }
-}
-
 struct GeneralSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
@@ -102,6 +86,12 @@ struct BackupSettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if BackupDiscovery.isVolumeRoot(dest.backupURL) {
+                                Text("This is the whole drive. Remove it and add the drive again to use a folder for this session.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 8)
                         Picker("", selection: Binding(
@@ -305,6 +295,124 @@ struct UpdateSettingsView: View {
         .onAppear {
             autoCheck = updater.automaticallyChecks
             autoInstall = updater.automaticallyDownloads
+        }
+    }
+}
+
+struct AdvancedSettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        Form {
+            Section {
+                Picker("Treat as small", selection: $settings.smallFileLimitKB) {
+                    Text("Automatic").tag(0)
+                    Divider()
+                    Text("Under 512 KB").tag(512)
+                    Text("Under 1 MB").tag(1024)
+                    Text("Under 2 MB").tag(2048)
+                    Text("Under 4 MB").tag(4096)
+                }
+                Picker("Files copied at once", selection: $settings.smallFileWorkers) {
+                    Text("Automatic").tag(0)
+                    Divider()
+                    ForEach([1, 2, 4, 6, 8, 12], id: \.self) { Text("\($0)").tag($0) }
+                }
+                Picker("Files per batch", selection: $settings.smallFileBatch) {
+                    Text("Automatic").tag(0)
+                    Divider()
+                    ForEach([16, 32, 64, 128, 256], id: \.self) { Text("\($0)").tag($0) }
+                }
+            } header: {
+                Text("Small Files")
+            } footer: {
+                Text("Adjustments, sidecars and thumbnails. Automatic treats files under 2 MB as small, in batches of 64, and copies 6 at once to an SSD, 3 to a network drive and 1 to a hard disk. More at once can slow a hard disk down.")
+            }
+
+            Section {
+                Picker("Block size", selection: $settings.largeFileBlockMB) {
+                    Text("Automatic").tag(0)
+                    Divider()
+                    ForEach([2, 4, 8, 16, 32], id: \.self) { Text("\($0) MB").tag($0) }
+                }
+                Picker("Check each copy", selection: $settings.largeFileVerifyOrder) {
+                    Text("Automatic").tag(0)
+                    Divider()
+                    Text("While the next file copies").tag(1)
+                    Text("Before the next file starts").tag(2)
+                }
+            } header: {
+                Text("Large Files")
+            } footer: {
+                Text("Raw files and video. Automatic uses 8 MB blocks for an SSD, 16 MB for a hard disk and 4 MB for a network drive. Blocks over 4 MB are used only when a backup includes a file of 32 MB or more. Checking before the next file starts is gentler on hard disks.")
+            }
+
+            Section {
+                HStack {
+                    Spacer()
+                    Button("Reset to Automatic") { settings.resetSyncTuning() }
+                        .disabled(settings.syncTuning == IoTuningOverrides())
+                }
+            } footer: {
+                Text("These apply to every backup drive from the next backup, and only affect speed. Every copy is still verified.")
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct AboutSettingsView: View {
+    private static let repository = "https://github.com/bencolson/Parity"
+
+    private func info(_ key: String) -> String { Bundle.main.infoDictionary?[key] as? String ?? "—" }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 64, height: 64)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Parity")
+                            .font(.title2.weight(.semibold))
+                        Text("Version \(info("CFBundleShortVersionString")) (\(info("CFBundleVersion")))")
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text(info("NSHumanReadableCopyright"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            } footer: {
+                Text("Checks that every frame on your camera cards reached the Capture One session intact, and keeps backup drives verified and in sync.")
+            }
+
+            Section {
+                link("Website", "GitHub", "")
+                link("What’s new", "Release Notes", "/releases")
+                link("Problems and ideas", "Open an Issue", "/issues/new")
+                link("License", "GPL-3.0", "/blob/main/LICENSE")
+            } footer: {
+                Text("Parity is open source. It uses Sparkle for updates and Sentry for crash reports.")
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func link(_ label: String, _ title: String, _ path: String) -> some View {
+        if let url = URL(string: Self.repository + path) {
+            LabeledContent(label) { Link(title, destination: url) }
         }
     }
 }
