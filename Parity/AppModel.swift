@@ -1590,6 +1590,8 @@ final class AppModel {
 
     /// Copy Wrap Notes posts a notification when getting the notes ready took at least this long.
     static let wrapNotesNotifyAfter: TimeInterval = 5
+    /// How long Copy Wrap Notes waits for a checksum run that was already going before copying anyway.
+    static let wrapNotesWaitLimit: TimeInterval = 30
 
     func copyWrapNotes() {
         guard !isPreparingWrapNotes, project != nil else { return }
@@ -1598,10 +1600,16 @@ final class AppModel {
         let started = Date()
         Task {
             if !activeBackupDestinations.isEmpty {
-                // A checksum run already under way (an idle check, say) would make this one return at
-                // once, so let it finish: the notes should report what it finds.
-                while isVerifyingBackups { try? await Task.sleep(for: .milliseconds(250)) }
-                await refreshBackups(verifyHash: settings.hashVerifyBackups)
+                // Only one checksum run goes at a time. An idle check is stopped (checksums already
+                // compared are kept, so this run carries on from there); any other run gets a short
+                // while to finish. Past that, the notes report what is known rather than wait on a
+                // drive that may have stopped responding.
+                if isAutoVerifying { autoVerifyStop?.stop() }
+                let deadline = Date().addingTimeInterval(Self.wrapNotesWaitLimit)
+                while isVerifyingBackups, Date() < deadline {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                }
+                await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
             }
             isPreparingWrapNotes = false
             guard let project else { return }
