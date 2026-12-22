@@ -317,6 +317,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
     public var isConnected: Bool
+    /// The backup is set to a whole drive rather than a folder for the session, so it's never synced to.
+    public var isWholeDrive = false
     public var primaryCR3Count: Int
     public var matchedCount: Int
     public var missingCount: Int
@@ -355,7 +357,7 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
 
     public var isComplete: Bool {
-        isConnected && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && !isWholeDrive && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -370,10 +372,69 @@ public enum BackupFrameState: Int, Sendable, Hashable, Comparable {
     case checksumVerified
     /// Backup copy is present and structurally intact; checksum not compared yet.
     case copied
-    /// Backup copy is missing, damaged, or its checksum didn't match.
+    /// Copied to at least one connected backup but not to all of them. Only `combinedFrames` produces this.
+    case notOnEveryDrive
+    /// No copy on this backup yet. Normal on a new drive, or for frames shot since the last sync.
+    case notCopied
+    /// There is a backup copy, but it's damaged, unreadable, or its checksum didn't match.
     case problem
 
     public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// One-line outcome of a checksum run. It covers only copies that exist: frames not copied yet are
+/// reported by the drive's own count, and never as a problem here.
+public struct BackupChecksumSummary: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case matched, paused, mismatched, unreadable, damaged
+    }
+
+    public var kind: Kind
+    public var text: String
+    public var isProblem: Bool { kind != .matched && kind != .paused }
+
+    /// nil when no drive is connected or there was nothing to compare.
+    public init?(_ statuses: [BackupStatus]) {
+        let connected = statuses.filter(\.isConnected)
+        func total(_ count: (BackupStatus) -> Int) -> Int { connected.reduce(0) { $0 + count($1) } }
+        func files(_ n: Int) -> String { "\(n.formatted()) \(n == 1 ? "file" : "files")" }
+
+        let mismatched = total(\.checksumMismatchCount), unreadable = total(\.hashReadErrorCount)
+        let damaged = total(\.damagedCount), pending = total(\.checksumPendingCount), checked = total(\.checksumCheckedCount)
+        if mismatched > 0 {
+            kind = .mismatched
+            text = "\(mismatched.formatted()) \(mismatched == 1 ? "checksum does" : "checksums do") not match"
+        } else if unreadable > 0 {
+            kind = .unreadable
+            text = "\(files(unreadable)) couldn't be read; will retry"
+        } else if damaged > 0 {
+            kind = .damaged
+            text = "\(damaged.formatted()) backup \(damaged == 1 ? "copy is" : "copies are") damaged"
+        } else if connected.contains(where: \.hashInterrupted) {
+            kind = .paused
+            text = "Paused while shooting · \(files(pending)) left to check"
+        } else if checked > 0 {
+            kind = .matched
+            text = pending == 0
+                ? "All \(checked.formatted()) checksums match"
+                : "\(checked.formatted()) \(checked == 1 ? "checksum matches" : "checksums match") · \(files(pending)) left to check"
+        } else {
+            return nil
+        }
+    }
+
+    /// The summary to show after a refresh that compared nothing itself. A sync replaces bad copies and
+    /// verifies what it writes, so an earlier problem must not outlive its cause.
+    public func updated(for statuses: [BackupStatus]) -> BackupChecksumSummary? {
+        switch kind {
+        case .mismatched, .damaged:
+            return BackupChecksumSummary(statuses)
+        case .paused:
+            return statuses.contains { $0.isConnected && $0.checksumPendingCount > 0 } ? self : BackupChecksumSummary(statuses)
+        case .matched, .unreadable:  // read errors aren't stored, so only another run can clear them
+            return self
+        }
+    }
 }
 
 public enum BackupDiscovery {
@@ -422,7 +483,8 @@ public enum BackupDiscovery {
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { return }
 
-            if let db = items.first(where: { $0.pathExtension.lowercased() == "cosessiondb" }) {
+            // A database loose at the top of a drive doesn't make the whole drive a session.
+            if let db = items.first(where: { $0.pathExtension.lowercased() == "cosessiondb" }), !isVolumeRoot(dir) {
                 let candidate = SessionRef(url: dir)
                 let dbStem = db.deletingPathExtension().lastPathComponent.lowercased()
                 let matches = (wantedByName[candidate.name.lowercased()] ?? []) + (dbStem != candidate.name.lowercased() ? (wantedByName[dbStem] ?? []) : [])
@@ -457,6 +519,27 @@ public enum BackupDiscovery {
             visit(vol.standardizedFileURL, volumeURL: vol.standardizedFileURL, volumeName: volName, volumeUUID: volUUID, depth: 0)
         }
         return found.values.sorted { ($0.volumeName, $0.backupSession.url.path) < ($1.volumeName, $1.backupSession.url.path) }
+    }
+
+    /// True when `url` is the top level of a mounted volume rather than a folder on it.
+    public static func isVolumeRoot(_ url: URL) -> Bool {
+        (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+    }
+
+    /// The folder that should hold the backup of `session` when the user picks `chosen`. Capture One keeps a
+    /// session's database in a folder of the same name, so a drive (or any folder that isn't a session) is where
+    /// the backup goes, not the backup itself: an existing copy inside it is used, otherwise `<chosen>/<session>`,
+    /// which may not exist yet. Walks `chosen` looking for a copy, so call it off the main thread.
+    public static func backupFolder(for session: SessionRef, in chosen: URL) -> URL {
+        let chosen = chosen.standardizedFileURL
+        if !isVolumeRoot(chosen) {
+            if let picked = SessionLocator.session(containing: chosen)?.url, !isVolumeRoot(picked) { return picked }
+            if chosen.lastPathComponent.lowercased() == session.name.lowercased() { return chosen }
+        }
+        let direct = chosen.appendingPathComponent(session.name, isDirectory: true).standardizedFileURL
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let copies = discover(for: [session], under: [chosen]).map(\.backupSession.url)
+        return copies.min { ($0.pathComponents.count, $0.path) < ($1.pathComponents.count, $1.path) } ?? direct
     }
 
     /// True when a change on a connected drive could mean a backup of one of `sessions` just appeared (or went
@@ -584,7 +667,7 @@ public enum BackupVerifier {
                 hashCheckedCount: 0,
                 hashMismatchCount: 0,
                 checkedAt: now,
-                frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .problem) })
+                frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .notCopied) })
             )
         }
 
@@ -592,9 +675,11 @@ public enum BackupVerifier {
         let backupSnapshot = ProjectScanner.scan(sessions: [backupSession], store: store)
 
         // Flag intact, non-trash camera captures present on backup that have no copy anywhere in primary.
+        // On a whole drive those are simply other shoots.
+        let isWholeDrive = BackupDiscovery.isVolumeRoot(destination.backupURL)
         var backupOnlyCaptures: [BackupOnlyCapture] = []
         var seenBackupOnlyPaths = Set<String>()
-        for f in backupSnapshot.files where f.health == .intact && f.bucket != .trash {
+        for f in backupSnapshot.files where !isWholeDrive && f.health == .intact && f.bucket != .trash {
             guard let key = f.key, !primaryAllKeys.contains(key) else { continue }
             let relPath = f.relativeFolder.isEmpty
                 ? f.url.lastPathComponent
@@ -616,17 +701,29 @@ public enum BackupVerifier {
         var missing = 0
         var damaged = 0
 
+        // A frame key includes the file size, so a cut-off copy never has its original's key: recognise it by
+        // its place in the session, or by camera and time. One written moments ago may still be arriving from
+        // another backup tool, so it isn't called damaged yet.
+        func relativePath(_ f: SessionFile) -> String { f.relativeFolder + "/" + f.url.lastPathComponent }
+        let damagedCopies = backupSnapshot.files.filter {
+            guard let health = $0.health, health != .intact, $0.bucket != .trash else { return false }
+            return now.timeIntervalSince($0.modified) >= settleWindow
+        }
+        let damagedPaths = Set(damagedCopies.map(relativePath))
+        let damagedMoments = Set(damagedCopies.compactMap { $0.key?.moment })
+
         for (key, primaryFile) in primaryByKey {
             let candidates = backupSnapshot.byKey[key] ?? []
             if let intact = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
                 matchedPairs.append((key.description, primaryFile, intact))
                 frames[key.description] = .copied
-            } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated }) {
+            } else if candidates.contains(where: { $0.health == .proxyStub || $0.health == .corrupt || $0.health == .truncated })
+                        || damagedPaths.contains(relativePath(primaryFile)) || damagedMoments.contains(key.moment) {
                 damaged += 1
                 frames[key.description] = .problem
             } else {
                 missing += 1
-                frames[key.description] = .problem
+                frames[key.description] = .notCopied
             }
         }
 
@@ -742,6 +839,7 @@ public enum BackupVerifier {
             hashInterrupted: interrupted,
             hashReadErrorCount: readErrors
         )
+        status.isWholeDrive = isWholeDrive
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow
@@ -810,9 +908,14 @@ public enum BackupVerifier {
     public static func combinedFrames(_ statuses: [BackupStatus]) -> [String: BackupFrameState] {
         var out: [String: BackupFrameState] = [:]
         for s in statuses where s.isConnected {
-            for (k, v) in s.frames { out[k] = max(out[k] ?? v, v) }
+            for (k, v) in s.frames { out[k] = out[k].map { combine($0, v) } ?? v }
         }
         return out
+    }
+
+    /// The weaker of two copies, except that a frame another drive already holds isn't "not copied".
+    private static func combine(_ a: BackupFrameState, _ b: BackupFrameState) -> BackupFrameState {
+        max(a, b) == .notCopied && min(a, b) != .notCopied ? .notOnEveryDrive : max(a, b)
     }
 }
 
@@ -840,12 +943,20 @@ public enum WrapNotes {
         // Frame counts
         let totalFrames = days.reduce(0) { $0 + $1.frames }
         let waivedFrames = days.reduce(0) { $0 + $1.waived }
-        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies } - waivedFrames
+        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies + $1.exempt } - waivedFrames
+        let exemptFrames = days.reduce(0) { $0 + $1.exempt }
         let uncheckedFrames = days.reduce(0) { $0 + $1.unseen }
         let settledProxies = project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) > proxyGracePeriod }.count
         let trashedCount = project.files.filter { $0.bucket == .trash && $0.health == .intact }.count
 
-        var frameLine = "Frames: \(totalFrames.formatted()) total · \(verifiedFrames.formatted()) verified on cards"
+        var frameLine = "Frames: \(totalFrames.formatted()) total"
+        if verifiedFrames > 0 || exemptFrames == 0 { frameLine += " · \(verifiedFrames.formatted()) verified on cards" }
+        if exemptFrames > 0 {
+            // Name the count only when other sessions here are still being verified.
+            frameLine += uncheckedFrames + waivedFrames > 0
+                ? " · \(exemptFrames.formatted()) with card verification skipped"
+                : " · card verification skipped"
+        }
         if uncheckedFrames > 0 { frameLine += " · \(uncheckedFrames.formatted()) unchecked" }
         if waivedFrames > 0 { frameLine += " · \(waivedFrames.formatted()) not verified (card wiped)" }
         if trashedCount > 0 { frameLine += " · \(trashedCount.formatted()) in Trash" }

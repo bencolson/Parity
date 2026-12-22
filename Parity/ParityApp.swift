@@ -284,6 +284,8 @@ private final class SettingsTabViewController: NSTabViewController {
         addTab(title: "Backups", symbol: "externaldrive", view: BackupSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
+        addTab(title: "Advanced", symbol: "slider.horizontal.3", view: AdvancedSettingsView())
+        addTab(title: "About", symbol: "info.circle", view: AboutSettingsView())
         observeDynamicLayout()
     }
 
