@@ -1887,7 +1887,7 @@ public enum BackupSyncer {
                 relativePath: c.item.relativePath, size: c.item.sourceSize, mtime: c.item.sourceMtime,
                 xxh64: c.hash.hex16, primaryInode: c.item.sourceInode, frameKey: c.item.frameKey
             ))
-            if let record = verifiedCopyRecord(for: c.item) {
+            if !tuning.skipsVerification, let record = verifiedCopyRecord(for: c.item) {
                 if c.item.isCR3, let fk = c.item.frameKey {
                     hashBatch[fk] = record
                 } else {
@@ -2539,6 +2539,15 @@ public enum BackupSyncer {
             }
             let estimatorsSnapshot = fanoutEstimators
 
+            // Verify and commit file N on a background thread while file N+1 streams to the drives, as
+            // the single-drive path does. Spinning disks keep it in step to avoid seeking between the two.
+            let pipelineCommits = groupPlans.allSatisfy {
+                $0.tuning.pipelineVerification
+            }
+            let commitThread = SerialJobThread(name: "com.bencolson.parity.fanout-verify", maxQueued: 2)
+            // Declared after the estimators' defer so it runs first: commits still report into them.
+            defer { commitThread.waitAll() }
+
             for (relPath, targets) in sharedEntries {
                 if let gate, !gate.waitIfPaused() {
                     fanoutBox.lock.lock()
@@ -2627,58 +2636,45 @@ public enum BackupSyncer {
                     }
                 }
 
-                // Single-source-read fan-out loop: read each slab ONCE, write concurrently to all healthy lanes + hash inline.
-                final class HasherBox: @unchecked Sendable {
-                    var hasher = XXHash64()
-                }
-                let hasherBox = HasherBox()
+                // Single-source-read fan-out loop: a reader thread reads and hashes each slab ONCE, up to the
+                // pool's depth ahead, while this thread writes each slab to every healthy lane concurrently.
                 var offset: UInt64 = 0
                 var interrupted = false
-                var readFailed = false
-
-                while offset < srcSize {
-                    if let gate, !gate.waitIfPaused() { interrupted = true; break }
-                    if shouldStop?() == true { interrupted = true; break }
+                var readState = LargeReadState(
+                    hasher: XXHash64(), strideIndex: 0, strideStart: 0, strideProgress: 0,
+                    strideHasher: XXHash64(), strideAligned: true
+                )
+                let burst = LargeReadBurst(
+                    fd: srcFD, from: 0, size: srcSize, chunkSize: slabPool.slabBytes, state: readState,
+                    strideSize: 0, relativePath: relPath,
+                    readAhead: liveTargets[0].plan.sourceProfile.isLocal,
+                    pool: slabPool, sourceName: relPath
+                )
+                burst.start()
+                var stopWriting = false
+                while let chunk = burst.next() {
+                    defer { chunk.slab.release() }
+                    // After a stop, chunks already read are released unwritten; the burst ends shortly.
+                    if stopWriting { continue }
+                    if let gate, !gate.waitIfPaused() { interrupted = true }
+                    else if shouldStop?() == true { interrupted = true }
                     let healthy = lanes.filter { $0.fd >= 0 && $0.failedError == nil }
-                    if healthy.isEmpty { break }
-
-                    guard let slab = slabPool.acquire(initialRefCount: 1) else { interrupted = true; break }
-                    let toRead = Int(min(UInt64(slab.capacity), srcSize - offset))
-                    if liveTargets[0].plan.sourceProfile.isLocal && offset + UInt64(toRead) < srcSize {
-                        PosixIOHints.adviseRead(fd: srcFD, offset: offset + UInt64(toRead), length: slab.capacity)
+                    if interrupted || healthy.isEmpty {
+                        stopWriting = true
+                        burst.requestStop()
+                        continue
                     }
 
-                    var got = 0
-                    while got < toRead {
-                        let r = pread(srcFD, slab.pointer + got, toRead - got, off_t(offset) + off_t(got))
-                        if r < 0 {
-                            if errno == EINTR { continue }
-                            readFailed = true
-                            break
-                        }
-                        if r == 0 { break }
-                        got += r
-                    }
-                    if readFailed || got == 0 {
-                        slab.release()
-                        break
-                    }
-                    slab.validLength = got
-                    slab.fileOffset = offset
-
-                    // Run inline XXH64 (idx == 0) concurrently with all target lane writes (idx 1...N).
+                    let slab = chunk.slab
+                    let count = chunk.count
+                    let fileOffset = off_t(offset)
                     // concurrentPerform includes the calling thread, preventing cooperative-pool starvation.
-                    let slabBytesCount = got
-                    DispatchQueue.concurrentPerform(iterations: healthy.count + 1) { idx in
-                        if idx == 0 {
-                            hasherBox.hasher.update(UnsafeRawBufferPointer(start: slab.pointer, count: slabBytesCount))
-                            return
-                        }
-                        let lane = healthy[idx - 1]
+                    DispatchQueue.concurrentPerform(iterations: healthy.count) { idx in
+                        let lane = healthy[idx]
                         var written = 0
                         let writeStart = WriteSpeedRecorder.now()
-                        while written < slab.validLength {
-                            let w = pwrite(lane.fd, slab.pointer + written, slab.validLength - written, off_t(slab.fileOffset) + off_t(written))
+                        while written < count {
+                            let w = pwrite(lane.fd, slab.pointer + written, count - written, fileOffset + off_t(written))
                             if w <= 0 {
                                 if w < 0 && errno == EINTR { continue }
                                 let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
@@ -2696,12 +2692,15 @@ public enum BackupSyncer {
                             if !throttleProgress { est.tick() }
                         }
                     }
-                    slab.release()
-
-                    offset &+= UInt64(got)
+                    readState = chunk.stateAfter
+                    offset &+= UInt64(count)
                 }
+                burst.join()
+                let readFailed = burst.readError != nil
+                if burst.poolClosed { interrupted = true }
 
-                // Close & flush all lane staging descriptors, check source mutation, verify & commit per lane.
+                // Close lane staging descriptors, check source mutation, verify & commit per lane. The commit
+                // flushes each staging file itself, so there is no flush here.
                 var postStat = stat()
                 let sourceMutated = readFailed
                     || fstat(srcFD, &postStat) != 0
@@ -2712,25 +2711,13 @@ public enum BackupSyncer {
                     || postStat.st_ctimespec.tv_nsec != preStat.st_ctimespec.tv_nsec
                     || offset != srcSize
 
-                let expectedHash = hasherBox.hasher.digest()
+                // A source that changed or failed to read mid-copy is recorded on no lane here: it stays out
+                // of `handledByFanout`, so each destination's own pass below retries it and reports it.
+                let expectedHash = readState.hasher.digest()
                 var commitLanes: [LaneState] = []
 
                 for lane in lanes {
-                    if lane.fd >= 0 {
-                        if !interrupted && !sourceMutated && lane.failedError == nil {
-                            do {
-                                let flushStart = WriteSpeedRecorder.now()
-                                try PosixIOHints.flushDescriptor(lane.fd, strict: false)
-                                fanoutSpeeds[lane.plan.destination.id]?.add(bytes: 0, since: flushStart)
-                            } catch {
-                                if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
-                                    lane.disconnected = true
-                                }
-                                lane.failedError = error
-                            }
-                        }
-                        close(lane.fd); lane.fd = -1
-                    }
+                    if lane.fd >= 0 { close(lane.fd); lane.fd = -1 }
                     if interrupted || sourceMutated || lane.failedError != nil {
                         unlink(lane.tmpURL.path)
                         fanoutBox.lock.lock()
@@ -2753,81 +2740,84 @@ public enum BackupSyncer {
 
                 let lanesToCommit = commitLanes
                 if !lanesToCommit.isEmpty {
-                    DispatchQueue.concurrentPerform(iterations: lanesToCommit.count) { laneIdx in
-                        let lane = lanesToCommit[laneIdx]
-                        let runArchiveRoot = lane.plan.backupRoot
-                            .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
-                            .appendingPathComponent(runStamp, isDirectory: true)
-                        let job = PipelinedVerifier.PendingCommit(
-                            item: lane.item,
-                            tmpURL: lane.tmpURL,
-                            expectedHash: expectedHash,
-                            copiedBytes: srcSize,
-                            resumeModeWasZeroReread: false,
-                            resumeModeWasStride: false,
-                            sourceMtime: readMtime,
-                            archiveExisting: { existingURL in
-                                if lane.plan.policy.archiveReplacedFiles {
-                                    let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
-                                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                                    try FileManager.default.moveItem(at: existingURL, to: target)
+                    let commitAll = {
+                        DispatchQueue.concurrentPerform(iterations: lanesToCommit.count) { laneIdx in
+                            let lane = lanesToCommit[laneIdx]
+                            let runArchiveRoot = lane.plan.backupRoot
+                                .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+                                .appendingPathComponent(runStamp, isDirectory: true)
+                            let job = PipelinedVerifier.PendingCommit(
+                                item: lane.item,
+                                tmpURL: lane.tmpURL,
+                                expectedHash: expectedHash,
+                                copiedBytes: srcSize,
+                                resumeModeWasZeroReread: false,
+                                resumeModeWasStride: false,
+                                sourceMtime: readMtime,
+                                archiveExisting: { existingURL in
+                                    if lane.plan.policy.archiveReplacedFiles {
+                                        let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
+                                        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                                        try FileManager.default.moveItem(at: existingURL, to: target)
+                                    }
                                 }
-                            }
-                        )
-                        let outcome = PipelinedVerifier.verifyAndCommit(
-                            job, profile: lane.plan.volumeProfile, tuning: lane.tuning,
-                            destinationID: lane.plan.destination.id, store: store
-                        )
-                        fanoutBox.lock.lock()
-                        let id = lane.plan.destination.id
-                        switch outcome {
-                        case .success(let committed):
-                            var t = fanoutBox.tallies[id, default: FanoutTally()]
-                            t.copied += 1
-                            if lane.item.isRepair { t.repaired += 1 }
-                            t.bytes &+= srcSize
-                            t.shared += 1
-                            if !committed.datesPreserved { t.datesNotPreserved = true }
-                            if committed.metadataDegraded { t.metadataDegraded = true }
-                            fanoutBox.tallies[id] = t
-                            fanoutBox.handledByFanout[id, default: []].insert(relPath)
-                            fanoutBox.lock.unlock()
-                            if let est = estimatorsSnapshot[id] {
-                                est.addFiles(1)
-                                if !throttleProgress { est.tick() }
-                            }
-
-                            store?.recordBackupManifest(destinationID: id, [BackupManifestRecord(
-                                relativePath: relPath, size: srcSize, mtime: srcMtime,
-                                xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
-                            )])
-                            if let record = verifiedCopyRecord(for: lane.item) {
-                                if lane.item.isCR3, let fk = lane.item.frameKey {
-                                    store?.recordBackupHashes(destinationID: id, [fk: record])
-                                } else {
-                                    store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
-                                }
-                            }
-                            logAudit(audit, for: lane.plan)?.append(.init(
-                                action: lane.item.isRepair ? "backup-repair" : "backup-fanout-copy", source: srcURL.path,
-                                destination: lane.item.destinationURL.path, frameKey: lane.item.frameKey,
-                                xxh64: expectedHash.hex16,
-                                note: lane.item.isRepair ? "previous copy failed its checksum" : "read once for all drives",
-                                bytes: srcSize
-                            ))
-                        case .failure(let err):
-                            var t = fanoutBox.tallies[id, default: FanoutTally()]
-                            if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
-                                t.disconnected = true
-                                fanoutBox.deadLanes.insert(id)
-                            } else {
-                                t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
+                            )
+                            let outcome = PipelinedVerifier.verifyAndCommit(
+                                job, profile: lane.plan.volumeProfile, tuning: lane.tuning,
+                                destinationID: lane.plan.destination.id, store: store
+                            )
+                            fanoutBox.lock.lock()
+                            let id = lane.plan.destination.id
+                            switch outcome {
+                            case .success(let committed):
+                                var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                t.copied += 1
+                                if lane.item.isRepair { t.repaired += 1 }
+                                t.bytes &+= srcSize
+                                t.shared += 1
+                                if !committed.datesPreserved { t.datesNotPreserved = true }
+                                if committed.metadataDegraded { t.metadataDegraded = true }
+                                fanoutBox.tallies[id] = t
                                 fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                fanoutBox.lock.unlock()
+                                if let est = estimatorsSnapshot[id] {
+                                    est.addFiles(1)
+                                    if !throttleProgress { est.tick() }
+                                }
+
+                                store?.recordBackupManifest(destinationID: id, [BackupManifestRecord(
+                                    relativePath: relPath, size: srcSize, mtime: srcMtime,
+                                    xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
+                                )])
+                                if !lane.tuning.skipsVerification, let record = verifiedCopyRecord(for: lane.item) {
+                                    if lane.item.isCR3, let fk = lane.item.frameKey {
+                                        store?.recordBackupHashes(destinationID: id, [fk: record])
+                                    } else {
+                                        store?.recordBackupFileChecks(destinationID: id, [lane.item.relativePath: record])
+                                    }
+                                }
+                                logAudit(audit, for: lane.plan)?.append(.init(
+                                    action: lane.item.isRepair ? "backup-repair" : "backup-fanout-copy", source: srcURL.path,
+                                    destination: lane.item.destinationURL.path, frameKey: lane.item.frameKey,
+                                    xxh64: expectedHash.hex16,
+                                    note: lane.item.isRepair ? "previous copy failed its checksum" : "read once for all drives",
+                                    bytes: srcSize
+                                ))
+                            case .failure(let err):
+                                var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                    t.disconnected = true
+                                    fanoutBox.deadLanes.insert(id)
+                                } else {
+                                    t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
+                                    fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                }
+                                fanoutBox.tallies[id] = t
+                                fanoutBox.lock.unlock()
                             }
-                            fanoutBox.tallies[id] = t
-                            fanoutBox.lock.unlock()
                         }
                     }
+                    if pipelineCommits { commitThread.submit(commitAll) } else { commitAll() }
                 }
             }
         }
@@ -3410,30 +3400,31 @@ public enum BackupSyncer {
             }
         }
 
-        guard let slab = slabPool.acquire(initialRefCount: 1) else {
-            close(outFD); outFD = -1
-            return .interrupted(bytesCopied: 0)
-        }
-        defer { slab.release() }
-
-        let chunkSize = slab.capacity
-        let buf = slab.pointer
+        let chunkSize = slabPool.slabBytes
 
         var offset = resumeOffset
         var copiedThisPass: UInt64 = 0
         var interrupted = false
+        var pauseFlushed = true
 
-        var strideIndex = Int(offset / strideSize)
-        var strideStart = UInt64(strideIndex) * strideSize
-        var strideProgress = offset - strideStart
-        var strideHasher = XXHash64()
-        var strideAligned = (strideProgress == 0)
+        // Hash and stride state describing exactly the bytes written so far. The reader advances its
+        // own copy and hands a snapshot over with each chunk; the writer adopts it once that chunk is on
+        // the drive, so a pause, stop or error always records state that matches the partial file.
+        var readState = LargeReadState(
+            hasher: hasher,
+            strideIndex: Int(offset / strideSize),
+            strideStart: UInt64(Int(offset / strideSize)) * strideSize,
+            strideProgress: offset - UInt64(Int(offset / strideSize)) * strideSize,
+            strideHasher: XXHash64(),
+            strideAligned: (offset % strideSize) == 0
+        )
 
         var tailWindow = Data()
         tailWindow.reserveCapacity(tailBoundarySize)
 
         do {
             while offset < item.sourceSize {
+                // No reader is running here, so the idle release may close both descriptors.
                 if let gate {
                     let keepGoing = gate.waitIfPaused(idleReleaseDelay: 5.0) {
                         if outFD >= 0 {
@@ -3456,87 +3447,80 @@ public enum BackupSyncer {
                     break
                 }
 
-                let toRead = Int(min(UInt64(chunkSize), item.sourceSize - offset))
-                if tuning.useReadAhead && (offset + UInt64(toRead) < item.sourceSize) {
-                    PosixIOHints.adviseRead(fd: srcFD, offset: offset + UInt64(toRead), length: chunkSize)
-                }
-
-                var got = 0
-                while got < toRead {
-                    let r = pread(srcFD, buf + got, toRead - got, off_t(offset) + off_t(got))
-                    if r < 0 {
-                        if errno == EINTR { continue }
-                        throw ParityError.sourceIO("Read \(item.sourceURL.lastPathComponent)", errno)
-                    }
-                    if r == 0 { break }
-                    got += r
-                }
-                if got == 0 { break }
-
-                let rawPtr = UnsafeRawBufferPointer(start: buf, count: got)
-                hasher.update(rawPtr)
-
-                var written = 0
-                let writeStart = WriteSpeedRecorder.now()
-                while written < got {
-                    let w = pwrite(outFD, buf + written, got - written, off_t(offset) + off_t(written))
-                    if w < 0 {
-                        if errno == EINTR { continue }
-                        throw ParityError.io("Write \(item.sourceURL.lastPathComponent)", errno)
-                    }
-                    written += w
-                }
-                writeSpeed?.add(bytes: written, since: writeStart)
-
-                if got >= tailBoundarySize {
-                    tailWindow = Data(bytes: buf + (got - tailBoundarySize), count: tailBoundarySize)
-                } else {
-                    tailWindow.append(Data(bytes: buf, count: got))
-                    if tailWindow.count > tailBoundarySize {
-                        tailWindow.removeFirst(tailWindow.count - tailBoundarySize)
-                    }
-                }
-
-                if useResumable {
-                    var posInChunk = 0
-                    while posInChunk < got {
-                        let roomInStride = Int(strideSize - strideProgress)
-                        let take = min(got - posInChunk, roomInStride)
-                        if strideAligned {
-                            strideHasher.update(UnsafeRawBufferPointer(start: buf + posInChunk, count: take))
+                // One burst: a reader thread reads and hashes ahead into the slab ring while this thread
+                // writes, so the source read and the hashing overlap the destination write. A pause or stop
+                // ends the burst at the next chunk boundary; chunks read ahead are dropped and re-read later.
+                let burst = LargeReadBurst(
+                    fd: srcFD, from: offset, size: item.sourceSize, chunkSize: chunkSize,
+                    state: readState, strideSize: useResumable ? strideSize : 0,
+                    relativePath: item.relativePath, readAhead: tuning.useReadAhead,
+                    pool: slabPool, sourceName: item.sourceURL.lastPathComponent
+                )
+                burst.start()
+                var writeError: Error?
+                var stopWriting = false
+                while let chunk = burst.next() {
+                    defer { chunk.slab.release() }
+                    // After an error, pause or stop, chunks already read ahead are dropped unwritten; the
+                    // next burst re-reads them from `offset`, which still matches the partial file.
+                    if writeError != nil || stopWriting { continue }
+                    let buf = chunk.slab.pointer
+                    let got = chunk.count
+                    var written = 0
+                    let writeStart = WriteSpeedRecorder.now()
+                    while written < got {
+                        let w = pwrite(outFD, buf + written, got - written, off_t(offset) + off_t(written))
+                        if w < 0 {
+                            if errno == EINTR { continue }
+                            writeError = ParityError.io("Write \(item.sourceURL.lastPathComponent)", errno)
+                            break
                         }
-                        strideProgress &+= UInt64(take)
-                        posInChunk += take
-                        if strideProgress == strideSize {
-                            if strideAligned {
-                                store?.recordBackupStride(destinationID: destinationID, BackupStrideRecord(
-                                    relativePath: item.relativePath,
-                                    strideIndex: strideIndex,
-                                    strideOffset: strideStart,
-                                    strideLength: strideSize,
-                                    xxh64: strideHasher.digest().hex16
-                                ))
-                            }
-                            strideIndex += 1
-                            strideStart &+= strideSize
-                            strideProgress = 0
-                            strideHasher = XXHash64()
-                            strideAligned = true
+                        written += w
+                    }
+                    if writeError != nil { burst.requestStop(); continue }
+                    writeSpeed?.add(bytes: written, since: writeStart)
+
+                    // Stride checkpoints are recorded only once their bytes are written.
+                    for stride in chunk.strides {
+                        store?.recordBackupStride(destinationID: destinationID, stride)
+                    }
+                    if got >= tailBoundarySize {
+                        tailWindow = Data(bytes: buf + (got - tailBoundarySize), count: tailBoundarySize)
+                    } else {
+                        tailWindow.append(Data(bytes: buf, count: got))
+                        if tailWindow.count > tailBoundarySize {
+                            tailWindow.removeFirst(tailWindow.count - tailBoundarySize)
                         }
                     }
-                }
+                    readState = chunk.stateAfter
+                    hasher = readState.hasher
+                    offset &+= UInt64(got)
+                    copiedThisPass &+= UInt64(got)
+                    onChunkBytes(UInt64(got))
 
-                offset &+= UInt64(got)
-                copiedThisPass &+= UInt64(got)
-                onChunkBytes(UInt64(got))
+                    if gate?.state ?? .running != .running || shouldStop?() == true {
+                        stopWriting = true
+                        burst.requestStop()
+                    }
+                }
+                burst.join()
+                if let writeError { throw writeError }
+                if let readError = burst.readError { throw readError }
+                if burst.reachedEOF { break }
+                if burst.poolClosed {
+                    interrupted = true
+                    break
+                }
             }
 
             if outFD >= 0 {
-                // F_BARRIERFSYNC orders all F_NOCACHE writes strictly before read-back verify & atomic rename
-                // without draining the external SSD's full NVMe queue per file; Phase 4 fsyncs touched dirs with F_FULLFSYNC.
-                let flushStart = WriteSpeedRecorder.now()
-                try PosixIOHints.flushDescriptor(outFD, strict: false)
-                writeSpeed?.add(bytes: 0, since: flushStart)
+                // A finished file isn't flushed here: `verifyAndCommit` issues the F_BARRIERFSYNC that orders
+                // these writes before the read-back and the rename, on the verifier thread, so this thread can
+                // start the next file while the drive drains. (Phase 4 still fsyncs touched directories with
+                // F_FULLFSYNC.) A paused file is flushed now, because its checkpoint below claims a clean flush.
+                if interrupted {
+                    pauseFlushed = (try? PosixIOHints.flushDescriptor(outFD, strict: false)) != nil
+                }
                 close(outFD); outFD = -1
             }
         } catch {
@@ -3573,7 +3557,7 @@ public enum BackupSyncer {
                     sourceMtime: readMtime,
                     bytesWritten: offset,
                     prefixXXH64: hasher.digest().hex16,
-                    cleanFlush: true,
+                    cleanFlush: pauseFlushed,
                     hashState: hasher.serializeState(),
                     tailXXH64: tailDigest
                 ))

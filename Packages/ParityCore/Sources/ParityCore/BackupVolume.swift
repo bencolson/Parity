@@ -22,6 +22,9 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     public var isRotational: Bool
     /// POSIX `st_dev` of the probed mount (used to check same-volume APFS CoW cloning eligibility).
     public var deviceID: Int32
+    /// Benchmarking only (`parity-bench --no-verify`): commit copies without the read-back checksum and
+    /// CR3 checks, to measure what verification costs. The app never sets this.
+    public var benchmarkSkipsVerification: Bool = false
 
     /// True for FAT32, ExFAT, SMB, and NTFS targets that reject Windows-reserved characters or names.
     public var requiresWindowsSafeNames: Bool {
@@ -182,6 +185,12 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     /// Derives adaptive I/O buffer sizes, caching flags, small-file concurrency, and pipelining
     /// policy tailored to this volume's storage topology.
     public func tuningProfile(sourceWholeDiskID: String? = nil) -> IoTuningProfile {
+        var tuning = baseTuningProfile(sourceWholeDiskID: sourceWholeDiskID)
+        tuning.skipsVerification = benchmarkSkipsVerification
+        return tuning
+    }
+
+    private func baseTuningProfile(sourceWholeDiskID: String?) -> IoTuningProfile {
         let fs = filesystemType.lowercased()
         let isNetwork = !isLocal || fs == "smbfs" || fs == "nfs" || fs.contains("fuse")
         if isNetwork {
