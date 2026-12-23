@@ -1,0 +1,33 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Parity</title>
+        <item>
+            <title>0.5.4</title>
+            <pubDate>Wed, 23 Dec 2026 08:05:06 +0000</pubDate>
+            <link>https://github.com/bencolson/Parity</link>
+            <sparkle:version>202612230802</sparkle:version>
+            <sparkle:shortVersionString>0.5.4</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/bencolson/Parity/releases/download/v0.5.4/Parity-0.5.4.dmg" length="8595214" type="application/octet-stream" sparkle:edSignature="DYR/jktzdlvDQ8XxrQpWyqv37zAK/cuJ/hnK69mx69dDJo5SP8u3MX3S8eas3qL2mcBw1trqZiEwRp6GOhIZAg=="/>
+        </item>
+        <item>
+            <title>0.5.3</title>
+            <pubDate>Tue, 22 Dec 2026 03:19:05 +0000</pubDate>
+            <link>https://github.com/bencolson/Parity</link>
+            <sparkle:version>202612220316</sparkle:version>
+            <sparkle:shortVersionString>0.5.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/bencolson/Parity/releases/download/v0.5.3/Parity-0.5.3.dmg" length="8499199" type="application/octet-stream" sparkle:edSignature="OfeusTqUBTRZWOx+xDc+5SPza0mz2p7gXRg4qaLmhGlE3Np7m38rFq4pL7+GJxmDUzHEiqUDYAvosZwFeSveDA=="/>
+        </item>
+        <item>
+            <title>0.4.1</title>
+            <pubDate>Mon, 14 Dec 2026 16:00:01 +0000</pubDate>
+            <link>https://github.com/bencolson/Parity</link>
+            <sparkle:version>202612141557</sparkle:version>
+            <sparkle:shortVersionString>0.4.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/bencolson/Parity/releases/download/v0.4.1/Parity-0.4.1.dmg" length="8231226" type="application/octet-stream" sparkle:edSignature="5DS++EaNeK8tY9uTgbxV1rprIz9/YgQ3hd/j49oYEN9Xir8KILBFzJfYm0gwrzzxnhRP+kK1U9x8YyYuwwLfAw=="/>
+        </item>
+    </channel>
+</rss>
