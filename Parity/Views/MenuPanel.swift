@@ -501,7 +501,7 @@ struct MenuPanel: View {
                                 Text(status.destination.volumeName)
                                     .font(.callout)
                                     .lineLimit(1)
-                                if status.destination.syncMode == .sync {
+                                if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
                                     Text("Sync")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)

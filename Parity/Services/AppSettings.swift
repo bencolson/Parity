@@ -26,6 +26,8 @@ final class AppSettings {
     var hashVerifyBackups: Bool { didSet { d.set(hashVerifyBackups, forKey: "hashVerifyBackups") } }
     /// Automatically continue syncing opted-in backup destinations when shooting pauses or drives connect.
     var autoSyncBackups: Bool { didSet { d.set(autoSyncBackups, forKey: "autoSyncBackups") } }
+    /// Seconds without session activity before automatic backups and idle checksums start.
+    var autoBackupIdleDelay: Double { didSet { d.set(autoBackupIdleDelay, forKey: "autoBackupIdleDelay") } }
     /// Move removed files to `<Backup>/_Parity/<timestamp>/` instead of deleting them.
     var archiveRemovedBackupFiles: Bool { didSet { d.set(archiveRemovedBackupFiles, forKey: "archiveRemovedBackupFiles") } }
     /// Move previous versions of overwritten files to `_Parity` before replacing them.
@@ -49,6 +51,8 @@ final class AppSettings {
     var regeneratePreviews: Bool { didSet { d.set(regeneratePreviews, forKey: "regeneratePreviews") } }
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
+    /// Opt in to Sparkle pre-release beta updates via the separate beta appcast feed.
+    var receiveBetaUpdates: Bool { didSet { d.set(receiveBetaUpdates, forKey: "receiveBetaUpdates") } }
 
     /// How backups added from now on are used: empty asks each time, otherwise a `BackupSyncMode` raw value.
     var newBackupMode: String { didSet { d.set(newBackupMode, forKey: "newBackupMode") } }
@@ -105,6 +109,7 @@ final class AppSettings {
             "hashVerifyAll": false,
             "hashVerifyBackups": true,
             "autoSyncBackups": true,
+            "autoBackupIdleDelay": BackupIdleDelay.defaultSeconds,
             "archiveRemovedBackupFiles": true,
             "archiveReplacedBackupFiles": true,
             "syncBackupsSimultaneously": false,
@@ -117,6 +122,7 @@ final class AppSettings {
             "regeneratePreviews": true,
             "sendDiagnostics": true,
             "notify": true,
+            "receiveBetaUpdates": false,
         ])
         projectRoots = (d.stringArray(forKey: "projectRoots") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         followCaptureOne = d.bool(forKey: "followCaptureOne")
@@ -127,6 +133,7 @@ final class AppSettings {
         hashVerifyAll = d.bool(forKey: "hashVerifyAll")
         hashVerifyBackups = d.bool(forKey: "hashVerifyBackups")
         autoSyncBackups = d.bool(forKey: "autoSyncBackups")
+        autoBackupIdleDelay = BackupIdleDelay.clamped(d.double(forKey: "autoBackupIdleDelay"))
         archiveRemovedBackupFiles = d.bool(forKey: "archiveRemovedBackupFiles")
         archiveReplacedBackupFiles = d.bool(forKey: "archiveReplacedBackupFiles")
         syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
@@ -139,6 +146,7 @@ final class AppSettings {
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        receiveBetaUpdates = d.bool(forKey: "receiveBetaUpdates")
         newBackupMode = d.string(forKey: "newBackupMode") ?? ""
         smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")
         smallFileWorkers = d.integer(forKey: "smallFileWorkers")

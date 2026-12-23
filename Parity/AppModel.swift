@@ -55,6 +55,7 @@ final class AppModel {
     /// Some watched folder is on a network or cloud volume where FSEvents can miss changes: poll it.
     @ObservationIgnored private var pollingRequired = false
     @ObservationIgnored private var graceTimer: Timer?
+    @ObservationIgnored private var idleBackupTimer: Timer?
     #if DEBUG
     @ObservationIgnored private var lastConsistencyCheck = Date.distantPast
     #endif
@@ -70,13 +71,13 @@ final class AppModel {
     /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap, when the watched sessions
     /// change and when a copy of one appears on a drive; otherwise at most this often, so spinning drives and NAS shares can idle.
     static let backupRefreshInterval: TimeInterval = 10 * 60
-    /// Background checksums start once no new frames have arrived for this long...
-    static let autoVerifyIdleDelay: TimeInterval = {
+    /// Background backups and checksums start once no new frames have arrived for this long...
+    var autoVerifyIdleDelay: TimeInterval {
         #if DEBUG
         if let v = ProcessInfo.processInfo.environment["PARITY_AUTO_VERIFY_DELAY"].flatMap(Double.init) { return v }
         #endif
-        return 2 * 60
-    }()
+        return BackupIdleDelay.clamped(settings.autoBackupIdleDelay)
+    }
     /// ...and, after a run that finished but left frames unhashed (unreadable files), wait this long
     /// before trying the same frames again.
     static let autoVerifyRetryInterval: TimeInterval = 15 * 60
@@ -255,6 +256,7 @@ final class AppModel {
         timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.backgroundTick() }
         }
+        scheduleIdleBackupTimer()
         Task { await rescanProject() }
     }
 
@@ -286,7 +288,7 @@ final class AppModel {
             return !parts.contains("Cache")
         }
         if hasSessionActivity {
-            lastFrameActivity = Date()
+            recordFrameActivity()
             if isAutoSyncing { activeSyncGate?.cancel() }
         }
         pendingChanges += batch
@@ -696,6 +698,7 @@ final class AppModel {
         }
         activeRescanTask = task
         await task.value
+        scheduleIdleBackupTimer()
     }
 
     private func performFullScan() async {
@@ -970,6 +973,32 @@ final class AppModel {
         pendingBackupPlans.values.contains { !$0.isEmpty || $0.requiresConfirmation || $0.preflightIssue != nil }
     }
 
+    private func recordFrameActivity(at now: Date = Date()) {
+        lastFrameActivity = now
+        scheduleIdleBackupTimer(now: now)
+    }
+
+    /// Schedules a one-shot timer for `lastFrameActivity + autoVerifyIdleDelay` so short delays
+    /// (such as 15 s or 30 s) start on time instead of waiting for the 20 s background tick.
+    func scheduleIdleBackupTimer(now: Date = Date()) {
+        idleBackupTimer?.invalidate()
+        idleBackupTimer = nil
+        guard settings.autoSyncBackups || settings.hashVerifyBackups else { return }
+        guard let deadline = BackupIdleDelay.nextFireDate(
+            lastActivity: lastFrameActivity,
+            delay: autoVerifyIdleDelay,
+            now: now
+        ) else {
+            startAutoBackupWorkIfIdle()
+            return
+        }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startAutoBackupWorkIfIdle() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        idleBackupTimer = timer
+    }
+
     /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
     /// so it doesn't compete with transfers for disk bandwidth.
     private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
@@ -977,7 +1006,7 @@ final class AppModel {
         let before = Dictionary(old.files.map { ($0.id, $0.modified) }, uniquingKeysWith: { a, _ in a })
         let changed = new.files.count != old.files.count || new.files.contains { before[$0.id] != $0.modified }
         guard changed else { return }
-        lastFrameActivity = Date()
+        recordFrameActivity()
         if isAutoVerifying { autoVerifyStop?.stop() }
         if isAutoSyncing { activeSyncGate?.cancel() }
     }
@@ -985,7 +1014,7 @@ final class AppModel {
     private func startAutoBackupWorkIfIdle() {
         guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
-              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+              Date().timeIntervalSince(lastFrameActivity) >= autoVerifyIdleDelay else { return }
 
         // 1. Continue backups on opted-in Sync destinations first.
         let syncDests = activeSyncDestinations
@@ -1006,7 +1035,7 @@ final class AppModel {
     private func startAutoVerifyIfIdle() {
         guard settings.hashVerifyBackups, !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
-              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+              Date().timeIntervalSince(lastFrameActivity) >= autoVerifyIdleDelay else { return }
         let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
         guard pending > 0 else { return }
         if let last = lastAutoVerify, last.pending == pending,
@@ -1030,6 +1059,7 @@ final class AppModel {
     func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
         settings.backupDestinations[idx].syncMode = mode
+        backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
         pendingBackupPlans[dest.id] = nil
         backupSyncResults[dest.id] = nil
         if mode == .sync {
@@ -1424,7 +1454,7 @@ final class AppModel {
         }
         let freshIDs = Set(freshDriveSuggestions.map(\.id))
         backupSuggestions = freshDriveSuggestions + suggestions.filter { !freshIDs.contains($0.id) }
-        backupStatuses = statuses
+        backupStatuses = statuses.applyingLiveDestinations(settings.backupDestinations)
         notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
