@@ -12,8 +12,9 @@ struct GeneralSettingsView: View {
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, on in LaunchAtLogin.set(on) }
                 Toggle("Show notifications", isOn: $settings.notify)
+                Toggle("Play sound for critical alerts", isOn: $settings.playAlertSounds)
             } footer: {
-                Text("Notify when incomplete transfers are found or a card finishes scanning.")
+                Text("Notify when incomplete transfers are found or a card finishes scanning. Critical alerts (wrong session open, backup-only captures, checksum mismatches, slow or full drives) play a sound even when Focus hides notifications.")
             }
 
             Section {

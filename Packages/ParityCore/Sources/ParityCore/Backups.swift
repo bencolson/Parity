@@ -388,6 +388,89 @@ public enum BackupSessionGuard {
 
 /// Result of an integrity check between a primary session and a backup destination: CR3 frames
 /// (matched by frame key, so renamed copies count) plus a checksum comparison of every other file.
+/// Proactive free-space assessment for a session or backup volume.
+public struct VolumeSpaceStatus: Sendable, Hashable {
+    public enum Severity: Int, Sendable, Hashable, Comparable {
+        case ok = 0
+        case low = 1
+        case critical = 2
+
+        public static func < (lhs: Severity, rhs: Severity) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    /// Warning cap: 50 GB (or 10% of volume capacity on smaller drives).
+    public static let maxWarningThresholdBytes: UInt64 = 50_000_000_000
+    /// Critical cap: 10 GB (or 4% of volume capacity on smaller drives).
+    public static let maxCriticalThresholdBytes: UInt64 = 10_000_000_000
+
+    public var availableBytes: UInt64
+    public var totalBytes: UInt64
+    public var severity: Severity
+
+    public init(availableBytes: UInt64, totalBytes: UInt64, severity: Severity) {
+        self.availableBytes = availableBytes
+        self.totalBytes = totalBytes
+        self.severity = severity
+    }
+
+    public static func warningThreshold(forTotalBytes totalBytes: UInt64) -> UInt64 {
+        guard totalBytes > 0 else { return maxWarningThresholdBytes }
+        return min(maxWarningThresholdBytes, totalBytes / 10)
+    }
+
+    public static func criticalThreshold(forTotalBytes totalBytes: UInt64) -> UInt64 {
+        guard totalBytes > 0 else { return maxCriticalThresholdBytes }
+        return min(maxCriticalThresholdBytes, totalBytes / 25)
+    }
+
+    public static func assess(availableBytes: UInt64, totalBytes: UInt64) -> VolumeSpaceStatus {
+        let crit = criticalThreshold(forTotalBytes: totalBytes)
+        let warn = warningThreshold(forTotalBytes: totalBytes)
+        let severity: Severity
+        if availableBytes <= crit {
+            severity = .critical
+        } else if availableBytes <= warn {
+            severity = .low
+        } else {
+            severity = .ok
+        }
+        return VolumeSpaceStatus(availableBytes: availableBytes, totalBytes: totalBytes, severity: severity)
+    }
+
+    public static func probe(at url: URL) -> VolumeSpaceStatus? {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+            .volumeTotalCapacityKey,
+        ]
+        guard let rv = try? url.resourceValues(forKeys: keys) else { return nil }
+        let available: UInt64?
+        if let imp = rv.volumeAvailableCapacityForImportantUsage, imp >= 0 {
+            available = UInt64(imp)
+        } else if let plain = rv.volumeAvailableCapacity, plain >= 0 {
+            available = UInt64(plain)
+        } else {
+            available = nil
+        }
+        guard let avail = available, let total = rv.volumeTotalCapacity, total > 0 else { return nil }
+        return assess(availableBytes: avail, totalBytes: UInt64(total))
+    }
+
+    public var formattedAvailable: String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: availableBytes), countStyle: .file)
+    }
+
+    public var warningText: String? {
+        switch severity {
+        case .ok: return nil
+        case .low: return "Low space — \(formattedAvailable) free"
+        case .critical: return "Critically low space — \(formattedAvailable) free"
+        }
+    }
+}
+
 public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
@@ -396,6 +479,10 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isWholeDrive = false
     /// The backup is on the same drive as the session, so it won't survive that drive failing.
     public var isOnSessionDrive = false
+    /// Free-space probe of the backup volume taken when `isConnected` is true.
+    public var spaceStatus: VolumeSpaceStatus?
+    public var isLowSpace: Bool { (spaceStatus?.severity ?? .ok) >= .low }
+    public var isCriticalSpace: Bool { spaceStatus?.severity == .critical }
     public var primaryCR3Count: Int
     public var matchedCount: Int
     public var missingCount: Int
@@ -976,6 +1063,7 @@ public enum BackupVerifier {
         status.isOnSessionDrive = BackupDiscovery.isOnSameDrive(
             destination.backupURL, as: URL(fileURLWithPath: destination.primarySessionID)
         )
+        status.spaceStatus = VolumeSpaceStatus.probe(at: destination.backupURL)
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow
@@ -1158,6 +1246,164 @@ public enum WrapNotes {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (\(details.joined(separator: ", ")))")
                 }
             }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// Suggested filename for an exported Markdown wrap report, e.g. `ShootA-wrap-report-2026-12-23.md`.
+    public static func suggestedReportFilename(sessions: [SessionRef], date: Date = Date()) -> String {
+        let rawName = sessions.first?.name ?? "Parity-Session"
+        let safe = rawName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = safe.isEmpty ? "Parity-Session" : safe
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return "\(stem)-wrap-report-\(df.string(from: date)).md"
+    }
+
+    /// Structured Markdown wrap & checksum report suitable for client/agency handoff or archiving.
+    public static func formatMarkdownReport(
+        project: ProjectSnapshot,
+        days: [DayTimeline],
+        gaps: [FrameGap],
+        resolutions: [String: Set<ResolutionAction>],
+        backups: [BackupStatus],
+        proxyGracePeriod: TimeInterval = 90,
+        generatedAt: Date = Date()
+    ) -> String {
+        let sessionNames = project.sessions.map(\.name).joined(separator: ", ")
+        let dateFmt = DateFormatter()
+        dateFmt.setLocalizedDateFormatFromTemplate("EEE d MMM yyyy")
+        let dayRange: String = {
+            let sorted = days.map(\.day).sorted()
+            guard let first = sorted.first, let last = sorted.last else { return "—" }
+            return first == last ? dateFmt.string(from: first) : "\(dateFmt.string(from: first)) – \(dateFmt.string(from: last))"
+        }()
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let totalFrames = days.reduce(0) { $0 + $1.frames }
+        let waivedFrames = days.reduce(0) { $0 + $1.waived }
+        let verifiedFrames = totalFrames - days.reduce(0) { $0 + $1.unseen + $1.proxies + $1.exempt } - waivedFrames
+        let exemptFrames = days.reduce(0) { $0 + $1.exempt }
+        let uncheckedFrames = days.reduce(0) { $0 + $1.unseen }
+        let settledProxies = project.stubs.filter { project.scannedAt.timeIntervalSince($0.modified) > proxyGracePeriod }.count
+        let trashedCount = project.files.filter { $0.bucket == .trash && $0.health == .intact }.count
+
+        var lines: [String] = []
+        lines.append("# Parity Wrap Report — \(sessionNames.isEmpty ? "Session" : sessionNames)")
+        lines.append("")
+        lines.append("- **Generated:** \(iso.string(from: generatedAt))")
+        lines.append("- **Shoot Days:** \(dayRange)")
+        if !project.sessions.isEmpty {
+            lines.append("- **Sessions:** \(project.sessions.map { "`\($0.url.path)`" }.joined(separator: ", "))")
+        }
+        lines.append("")
+
+        lines.append("## Session Summary")
+        lines.append("")
+        lines.append("| Metric | Count |")
+        lines.append("|---|---:|")
+        lines.append("| Total frames | \(totalFrames.formatted()) |")
+        if verifiedFrames > 0 || exemptFrames == 0 {
+            lines.append("| Verified on cards | \(verifiedFrames.formatted()) |")
+        }
+        if exemptFrames > 0 {
+            lines.append("| Card verification skipped | \(exemptFrames.formatted()) |")
+        }
+        if uncheckedFrames > 0 {
+            lines.append("| Unchecked | \(uncheckedFrames.formatted()) |")
+        }
+        if waivedFrames > 0 {
+            lines.append("| Not verified (card wiped) | \(waivedFrames.formatted()) |")
+        }
+        if trashedCount > 0 {
+            lines.append("| In Trash | \(trashedCount.formatted()) |")
+        }
+
+        let projectKeys = Set(project.files.compactMap { $0.key?.description })
+        let repaired = projectKeys.filter { resolutions[$0]?.contains(.repaired) == true }.count
+        let recovered = projectKeys.filter { resolutions[$0]?.contains(.recovered) == true }.count
+        if repaired > 0 { lines.append("| Proxies repaired | \(repaired.formatted()) |") }
+        if recovered > 0 { lines.append("| Missing frames recovered | \(recovered.formatted()) |") }
+        lines.append("")
+
+        var perBody: [String: Int] = [:]
+        for d in days {
+            for lane in d.lanes { perBody[lane.label, default: 0] += lane.frames }
+        }
+        if !perBody.isEmpty {
+            lines.append("### Cameras")
+            lines.append("")
+            lines.append("| Camera | Frames |")
+            lines.append("|---|---:|")
+            for label in perBody.keys.sorted() {
+                lines.append("| \(label) | \(perBody[label, default: 0].formatted()) |")
+            }
+            lines.append("")
+        }
+
+        var issues: [String] = []
+        if settledProxies > 0 {
+            issues.append("\(settledProxies.formatted()) incomplete \(settledProxies == 1 ? "file" : "files") remaining")
+        }
+        let gapMissing = gaps.reduce(0) { $0 + $1.missingCount }
+        if gapMissing > 0 {
+            issues.append("\(gapMissing.formatted()) dropped \(gapMissing == 1 ? "frame" : "frames") across \(gaps.count.formatted()) \(gaps.count == 1 ? "gap" : "gaps")")
+        }
+        if !project.damaged.isEmpty {
+            issues.append("\(project.damaged.count.formatted()) damaged \(project.damaged.count == 1 ? "file" : "files")")
+        }
+        if !project.offline.isEmpty {
+            issues.append("\(project.offline.count.formatted()) online-only \(project.offline.count == 1 ? "file" : "files")")
+        }
+        lines.append("### Issues")
+        lines.append("")
+        if issues.isEmpty {
+            lines.append("None.")
+        } else {
+            for issue in issues { lines.append("- \(issue)") }
+        }
+        lines.append("")
+
+        if !backups.isEmpty {
+            lines.append("## Backup Drives & Checksums")
+            lines.append("")
+            lines.append("| Drive | Mode | CR3 Coverage | Checksums | Free Space | Status |")
+            lines.append("|---|---|---|---|---|---|")
+            for b in backups {
+                let mode = b.destination.syncMode == .sync ? "Sync" : "Verify Only"
+                let free = b.isConnected ? (b.spaceStatus?.formattedAvailable ?? "—") : "—"
+                if !b.isConnected {
+                    lines.append("| \(b.destination.volumeName) | \(mode) | — | — | — | Not connected |")
+                    continue
+                }
+                let coverage = "\(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted())"
+                let checksums: String
+                if b.checksumMismatchCount > 0 {
+                    checksums = "\(b.checksumMismatchCount.formatted()) mismatch"
+                } else if b.isHashVerified {
+                    checksums = "xxHash64 verified (\(b.checksumCheckedCount.formatted()))"
+                } else if b.checksumCheckedCount > 0 {
+                    checksums = "\(b.checksumCheckedCount.formatted()) checked, \(b.checksumPendingCount.formatted()) pending"
+                } else {
+                    checksums = "Not checked"
+                }
+                var notes: [String] = []
+                if b.missingCount > 0 { notes.append("\(b.missingCount.formatted()) missing") }
+                if b.damagedCount > 0 { notes.append("\(b.damagedCount.formatted()) damaged") }
+                if b.backupOnlyCount > 0 { notes.append("\(b.backupOnlyCount.formatted()) backup-only") }
+                if b.isOnSessionDrive { notes.append("Same drive as session") }
+                if let spaceWarn = b.spaceStatus?.warningText { notes.append(spaceWarn) }
+                let statusText = notes.isEmpty ? "Intact" : notes.joined(separator: "; ")
+                lines.append("| \(b.destination.volumeName) | \(mode) | \(coverage) | \(checksums) | \(free) | \(statusText) |")
+            }
+            lines.append("")
         }
 
         return lines.joined(separator: "\n")

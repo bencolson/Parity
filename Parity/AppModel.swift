@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import ParityCore
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class CardModel: Identifiable {
@@ -96,6 +97,9 @@ final class AppModel {
     var c1Session: SessionRef?
     /// Non-nil when Capture One currently has a backup session open instead of the master session.
     var wrongSessionAlert: BackupSessionGuard.WrongSessionMatch?
+    /// Non-nil when the volume holding the active master session is running low on free space.
+    var primarySpaceWarning: (volumeName: String, status: VolumeSpaceStatus)?
+    @ObservationIgnored private var notifiedSpaceSeverity: [String: VolumeSpaceStatus.Severity] = [:]
     /// Raw session Capture One currently reports as open (including a blocked backup session).
     @ObservationIgnored private var rawCaptureOneSessionURL: URL?
     @ObservationIgnored private var lastNotifiedWrongSessionPath: String?
@@ -143,6 +147,7 @@ final class AppModel {
     private var lastAutoVerify: (at: Date, pending: Int)?
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
+    var wrapReportExported = false
     /// Copy Wrap Notes is refreshing backups (and checksums, if that's on) before copying.
     var isPreparingWrapNotes = false
 
@@ -264,6 +269,7 @@ final class AppModel {
     /// be relied on. On local disks file changes arrive through `enqueue` instead.
     private func backgroundTick() {
         startAutoBackupWorkIfIdle()
+        checkPrimaryVolumeSpace()
         // An automatic backup/checksum pass yields to scanning: a rescan is how polled (network) sessions
         // notice new frames, which is what pauses it.
         guard !isScanningProject, !cards.contains(where: \.isBusy),
@@ -553,6 +559,7 @@ final class AppModel {
     private func notifyWrongSession(_ match: BackupSessionGuard.WrongSessionMatch) {
         guard lastNotifiedWrongSessionPath != match.openedSession.id else { return }
         lastNotifiedWrongSessionPath = match.openedSession.id
+        SoundAlerts.play(.critical, enabled: settings.playAlertSounds)
         guard settings.notify else { return }
         let body: String
         if let master = match.expectedMaster {
@@ -572,7 +579,9 @@ final class AppModel {
             let previous = notifiedBackupOnlyKeys[w.id] ?? []
             let fresh = keys.subtracting(previous)
             notifiedBackupOnlyKeys[w.id] = keys
-            guard !fresh.isEmpty, settings.notify else { continue }
+            guard !fresh.isEmpty else { continue }
+            SoundAlerts.play(.critical, enabled: settings.playAlertSounds)
+            guard settings.notify else { continue }
             let count = w.captures.count
             Notifier.post(
                 "Backup-Only Captures on \(w.destination.volumeName)",
@@ -754,6 +763,7 @@ final class AppModel {
         announceNewStubs(snapshot)
         didInitialScan = true
         scheduleGraceTimer()
+        checkPrimaryVolumeSpace()
         // Backup discovery walks every external volume; don't hold file updates up behind it.
         if backupsAreStale(for: snapshot), !isRefreshingBackups {
             isRefreshingBackups = true
@@ -1456,6 +1466,11 @@ final class AppModel {
         backupSuggestions = freshDriveSuggestions + suggestions.filter { !freshIDs.contains($0.id) }
         backupStatuses = statuses.applyingLiveDestinations(settings.backupDestinations)
         notifyBackupOnlyCaptures(backupOnlyWarnings)
+        for s in backupStatuses where s.isConnected {
+            if let space = s.spaceStatus {
+                notifyLowSpace(volumeKey: s.destination.id, volumeName: s.destination.volumeName, status: space, isPrimary: false)
+            }
+        }
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
             Self.logChecksumRun(connected, audit: AuditLog(directory: Self.supportDirectory))
@@ -1477,10 +1492,39 @@ final class AppModel {
     private func notifyBackupProblems(_ statuses: [BackupStatus]) {
         let mismatches = statuses.reduce(0) { $0 + $1.checksumMismatchCount }
         defer { notifiedBackupMismatches = mismatches }
-        guard settings.notify, mismatches > notifiedBackupMismatches else { return }
+        guard mismatches > notifiedBackupMismatches else { return }
+        SoundAlerts.play(.critical, enabled: settings.playAlertSounds)
+        guard settings.notify else { return }
         let drives = statuses.filter { $0.checksumMismatchCount > 0 }.map(\.destination.volumeName).joined(separator: ", ")
         Notifier.post("Backup Checksum Mismatch",
                       "\(mismatches.formatted()) backed-up \(mismatches == 1 ? "file differs" : "files differ") from the session on \(drives). Syncing replaces them.")
+    }
+
+    private func checkPrimaryVolumeSpace() {
+        guard let session = activeSession else {
+            primarySpaceWarning = nil
+            return
+        }
+        guard let status = VolumeSpaceStatus.probe(at: session.url) else { return }
+        let rv = try? session.url.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+        let volumeName = rv?.volumeName ?? "Startup Disk"
+        let key = "primary|\(rv?.volumeUUIDString ?? volumeName)"
+        primarySpaceWarning = status.severity >= .low ? (volumeName, status) : nil
+        notifyLowSpace(volumeKey: key, volumeName: volumeName, status: status, isPrimary: true)
+    }
+
+    private func notifyLowSpace(volumeKey: String, volumeName: String, status: VolumeSpaceStatus, isPrimary: Bool) {
+        let previous = notifiedSpaceSeverity[volumeKey] ?? .ok
+        notifiedSpaceSeverity[volumeKey] = status.severity
+        guard status.severity > previous, status.severity >= .low else { return }
+        SoundAlerts.play(status.severity == .critical ? .critical : .warning, enabled: settings.playAlertSounds)
+        guard settings.notify else { return }
+        let title = status.severity == .critical
+            ? "Critically Low Space on \(volumeName)"
+            : "Low Space on \(volumeName)"
+        let role = isPrimary ? "the session volume" : "backup drive \(volumeName)"
+        let body = "Only \(status.formattedAvailable) free on \(role)."
+        Notifier.post(title, body, id: "parity.low-space.\(volumeKey)")
     }
 
     /// Records each checksum run per destination, with a line per file that differs.
@@ -1543,7 +1587,9 @@ final class AppModel {
     }
 
     private func notifySlowDrive(_ p: BackupSyncProgress) {
-        guard settings.notify, let alert = slowDriveAlerts.alert(for: p) else { return }
+        guard let alert = slowDriveAlerts.alert(for: p) else { return }
+        SoundAlerts.play(.warning, enabled: settings.playAlertSounds)
+        guard settings.notify else { return }
         Notifier.post(alert.title, alert.body, id: "parity.slow-drive.\(p.destinationID)")
     }
 
@@ -1758,24 +1804,27 @@ final class AppModel {
     /// How long Copy Wrap Notes waits for a checksum run that was already going before copying anyway.
     static let wrapNotesWaitLimit: TimeInterval = 30
 
+    private func prepareWrapBackups() async {
+        guard !activeBackupDestinations.isEmpty else { return }
+        // Only one checksum run goes at a time. An idle check is stopped (checksums already
+        // compared are kept, so this run carries on from there); any other run gets a short
+        // while to finish. Past that, the notes report what is known rather than wait on a
+        // drive that may have stopped responding.
+        if isAutoVerifying { autoVerifyStop?.stop() }
+        let deadline = Date().addingTimeInterval(Self.wrapNotesWaitLimit)
+        while isVerifyingBackups, Date() < deadline {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+        }
+        await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
+    }
+
     func copyWrapNotes() {
         guard !isPreparingWrapNotes, project != nil else { return }
         isPreparingWrapNotes = true
         wrapNotesCopied = false
         let started = Date()
         Task {
-            if !activeBackupDestinations.isEmpty {
-                // Only one checksum run goes at a time. An idle check is stopped (checksums already
-                // compared are kept, so this run carries on from there); any other run gets a short
-                // while to finish. Past that, the notes report what is known rather than wait on a
-                // drive that may have stopped responding.
-                if isAutoVerifying { autoVerifyStop?.stop() }
-                let deadline = Date().addingTimeInterval(Self.wrapNotesWaitLimit)
-                while isVerifyingBackups, Date() < deadline {
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
-                }
-                await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
-            }
+            await prepareWrapBackups()
             isPreparingWrapNotes = false
             guard let project else { return }
             let text = WrapNotes.format(
@@ -1798,6 +1847,43 @@ final class AppModel {
             wrapNotesCopied = true
             try? await Task.sleep(for: .seconds(2))
             wrapNotesCopied = false
+        }
+    }
+
+    func exportWrapReport() {
+        guard !isPreparingWrapNotes, project != nil else { return }
+        isPreparingWrapNotes = true
+        wrapReportExported = false
+        Task {
+            await prepareWrapBackups()
+            isPreparingWrapNotes = false
+            guard let project else { return }
+            let markdown = WrapNotes.formatMarkdownReport(
+                project: project,
+                days: days,
+                gaps: settings.detectDroppedFrames ? gaps : [],
+                resolutions: resolutions,
+                backups: backupStatuses,
+                proxyGracePeriod: settings.proxyGracePeriod
+            )
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+            panel.canCreateDirectories = true
+            panel.nameFieldStringValue = WrapNotes.suggestedReportFilename(sessions: project.sessions)
+            if let session = activeSession {
+                panel.directoryURL = session.url
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                try markdown.write(to: url, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                wrapReportExported = true
+                try? await Task.sleep(for: .seconds(2))
+                wrapReportExported = false
+            } catch {
+                Diagnostics.capture(error, context: "export-wrap-report")
+            }
         }
     }
 

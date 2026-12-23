@@ -168,6 +168,16 @@ struct MenuPanel: View {
                 wrapNotesProgress
             }
 
+            MenuFooterRow(
+                title: model.wrapReportExported ? "Wrap Report Saved" : "Export Wrap Report…",
+                shortcut: "⇧⌘E",
+                isDone: model.wrapReportExported
+            ) {
+                model.exportWrapReport()
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(!model.canCopyWrapNotes || model.isPreparingWrapNotes)
+
             Divider()
                 .padding(.vertical, 3)
 
@@ -284,6 +294,19 @@ struct MenuPanel: View {
                         .controlSize(.small)
                     }
                 }
+            }
+        }
+        if let primary = model.primarySpaceWarning {
+            NoticeRow(
+                symbol: "internaldrive.trianglebadge.exclamationmark",
+                tint: primary.status.severity == .critical ? .red : .orange,
+                text: "\(primary.status.warningText ?? "Low space") on \(primary.volumeName) (active session volume)."
+            ) {
+                Button("Reveal Session") {
+                    model.revealActiveSession()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         if model.settings.followCaptureOne && model.captureOne.automationDenied {
@@ -519,6 +542,11 @@ struct MenuPanel: View {
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .help("This backup won’t protect against that drive failing or being lost. Use a separate drive for a real backup.")
+                            }
+                            if status.isConnected, let spaceText = status.spaceStatus?.warningText {
+                                Text(spaceText)
+                                    .font(.caption2)
+                                    .foregroundStyle(status.isCriticalSpace ? .red : .orange)
                             }
                             if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
                                 Text(issue.message)
