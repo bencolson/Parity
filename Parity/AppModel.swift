@@ -55,6 +55,7 @@ final class AppModel {
     /// Some watched folder is on a network or cloud volume where FSEvents can miss changes: poll it.
     @ObservationIgnored private var pollingRequired = false
     @ObservationIgnored private var graceTimer: Timer?
+    @ObservationIgnored private var idleBackupTimer: Timer?
     #if DEBUG
     @ObservationIgnored private var lastConsistencyCheck = Date.distantPast
     #endif
@@ -70,13 +71,13 @@ final class AppModel {
     /// Backup drives are re-checked on mount/unmount, on settings changes, at wrap, when the watched sessions
     /// change and when a copy of one appears on a drive; otherwise at most this often, so spinning drives and NAS shares can idle.
     static let backupRefreshInterval: TimeInterval = 10 * 60
-    /// Background checksums start once no new frames have arrived for this long...
-    static let autoVerifyIdleDelay: TimeInterval = {
+    /// Background backups and checksums start once no new frames have arrived for this long...
+    var autoVerifyIdleDelay: TimeInterval {
         #if DEBUG
         if let v = ProcessInfo.processInfo.environment["PARITY_AUTO_VERIFY_DELAY"].flatMap(Double.init) { return v }
         #endif
-        return 2 * 60
-    }()
+        return BackupIdleDelay.clamped(settings.autoBackupIdleDelay)
+    }
     /// ...and, after a run that finished but left frames unhashed (unreadable files), wait this long
     /// before trying the same frames again.
     static let autoVerifyRetryInterval: TimeInterval = 15 * 60
@@ -108,6 +109,9 @@ final class AppModel {
     var isPlanningTrialSync = false
 
     var backupSuggestions: [BackupSuggestion] = []
+    /// Drives formatted moments ago, offered as backups until they're used, dismissed or ejected.
+    /// Kept apart because `refreshBackups` rebuilds `backupSuggestions` from what it discovers.
+    private var freshDriveSuggestions: [BackupSuggestion] = []
     var backupStatuses: [BackupStatus] = []
     var isVerifyingBackups = false
     var isSyncingBackups = false
@@ -139,6 +143,8 @@ final class AppModel {
     private var lastAutoVerify: (at: Date, pending: Int)?
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
+    /// Copy Wrap Notes is refreshing backups (and checksums, if that's on) before copying.
+    var isPreparingWrapNotes = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
@@ -250,6 +256,7 @@ final class AppModel {
         timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.backgroundTick() }
         }
+        scheduleIdleBackupTimer()
         Task { await rescanProject() }
     }
 
@@ -281,7 +288,7 @@ final class AppModel {
             return !parts.contains("Cache")
         }
         if hasSessionActivity {
-            lastFrameActivity = Date()
+            recordFrameActivity()
             if isAutoSyncing { activeSyncGate?.cancel() }
         }
         pendingChanges += batch
@@ -691,6 +698,7 @@ final class AppModel {
         }
         activeRescanTask = task
         await task.value
+        scheduleIdleBackupTimer()
     }
 
     private func performFullScan() async {
@@ -965,6 +973,32 @@ final class AppModel {
         pendingBackupPlans.values.contains { !$0.isEmpty || $0.requiresConfirmation || $0.preflightIssue != nil }
     }
 
+    private func recordFrameActivity(at now: Date = Date()) {
+        lastFrameActivity = now
+        scheduleIdleBackupTimer(now: now)
+    }
+
+    /// Schedules a one-shot timer for `lastFrameActivity + autoVerifyIdleDelay` so short delays
+    /// (such as 15 s or 30 s) start on time instead of waiting for the 20 s background tick.
+    func scheduleIdleBackupTimer(now: Date = Date()) {
+        idleBackupTimer?.invalidate()
+        idleBackupTimer = nil
+        guard settings.autoSyncBackups || settings.hashVerifyBackups else { return }
+        guard let deadline = BackupIdleDelay.nextFireDate(
+            lastActivity: lastFrameActivity,
+            delay: autoVerifyIdleDelay,
+            now: now
+        ) else {
+            startAutoBackupWorkIfIdle()
+            return
+        }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startAutoBackupWorkIfIdle() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        idleBackupTimer = timer
+    }
+
     /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
     /// so it doesn't compete with transfers for disk bandwidth.
     private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
@@ -972,7 +1006,7 @@ final class AppModel {
         let before = Dictionary(old.files.map { ($0.id, $0.modified) }, uniquingKeysWith: { a, _ in a })
         let changed = new.files.count != old.files.count || new.files.contains { before[$0.id] != $0.modified }
         guard changed else { return }
-        lastFrameActivity = Date()
+        recordFrameActivity()
         if isAutoVerifying { autoVerifyStop?.stop() }
         if isAutoSyncing { activeSyncGate?.cancel() }
     }
@@ -980,7 +1014,7 @@ final class AppModel {
     private func startAutoBackupWorkIfIdle() {
         guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
-              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+              Date().timeIntervalSince(lastFrameActivity) >= autoVerifyIdleDelay else { return }
 
         // 1. Continue backups on opted-in Sync destinations first.
         let syncDests = activeSyncDestinations
@@ -1001,7 +1035,7 @@ final class AppModel {
     private func startAutoVerifyIfIdle() {
         guard settings.hashVerifyBackups, !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
               !cards.contains(where: \.isBusy),
-              Date().timeIntervalSince(lastFrameActivity) >= Self.autoVerifyIdleDelay else { return }
+              Date().timeIntervalSince(lastFrameActivity) >= autoVerifyIdleDelay else { return }
         let pending = backupStatuses.filter(\.isConnected).reduce(0) { $0 + $1.checksumPendingCount }
         guard pending > 0 else { return }
         if let last = lastAutoVerify, last.pending == pending,
@@ -1025,6 +1059,7 @@ final class AppModel {
     func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
         settings.backupDestinations[idx].syncMode = mode
+        backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
         pendingBackupPlans[dest.id] = nil
         backupSyncResults[dest.id] = nil
         if mode == .sync {
@@ -1412,8 +1447,14 @@ final class AppModel {
             return (discovered, out)
         }.value
 
-        backupSuggestions = suggestions
-        backupStatuses = statuses
+        let configuredDestIDs = Set(settings.backupDestinations.map(\.id))
+        freshDriveSuggestions.removeAll { s in
+            !FileManager.default.fileExists(atPath: s.volumeURL.path)
+                || (s.replacesDestinationID == nil && configuredDestIDs.contains("\(s.primarySession.id)|\(s.backupSession.url.path)"))
+        }
+        let freshIDs = Set(freshDriveSuggestions.map(\.id))
+        backupSuggestions = freshDriveSuggestions + suggestions.filter { !freshIDs.contains($0.id) }
+        backupStatuses = statuses.applyingLiveDestinations(settings.backupDestinations)
         notifyBackupOnlyCaptures(backupOnlyWarnings)
         if verifyHash {
             let connected = statuses.filter(\.isConnected)
@@ -1462,23 +1503,40 @@ final class AppModel {
     }
 
     func acceptBackupSuggestion(_ suggestion: BackupSuggestion) {
-        if suggestion.isNewFolderSuggestion {
-            try? FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
-        }
-        let dest = BackupDestination(
-            primarySessionID: suggestion.primarySession.id,
-            backupURL: suggestion.backupSession.url,
-            volumeName: suggestion.volumeName,
-            volumeUUID: suggestion.volumeUUID,
-            syncMode: suggestion.isNewFolderSuggestion ? .sync : .verifyOnly
-        )
-        if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
-            settings.backupDestinations.append(dest)
-        }
-        backupSuggestions.removeAll { $0.id == suggestion.id }
         Task {
+            let isNew = suggestion.isNewFolderSuggestion
+            guard let mode = await confirmNewBackup(
+                at: suggestion.backupSession.url, volumeName: suggestion.volumeName,
+                for: suggestion.primarySession, isNew: isNew
+            ) else { return }
+            if isNew {
+                do {
+                    try FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
+                } catch {
+                    Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
+                    return
+                }
+            }
+            let dest = BackupDestination(
+                primarySessionID: suggestion.primarySession.id,
+                backupURL: suggestion.backupSession.url,
+                volumeName: suggestion.volumeName,
+                volumeUUID: suggestion.volumeUUID,
+                syncMode: mode
+            )
+            if let replaced = suggestion.replacesDestinationID,
+               let index = settings.backupDestinations.firstIndex(where: { $0.id == replaced }) {
+                // The drive was erased: what Parity knew about the old copy no longer applies.
+                store?.removeBackupHashes(destinationID: replaced)
+                settings.backupDestinations[index] = dest
+                settings.backupDestinations = settings.backupDestinations.uniquedByID()
+            } else if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
+                settings.backupDestinations.append(dest)
+            }
+            freshDriveSuggestions.removeAll { $0.id == suggestion.id }
+            backupSuggestions.removeAll { $0.id == suggestion.id }
             await refreshBackups(verifyHash: false)
-            if suggestion.isNewFolderSuggestion {
+            if isNew && mode == .sync {
                 await runBackupSync(auto: false, approvals: [:])
             }
         }
@@ -1509,8 +1567,71 @@ final class AppModel {
     }
 
     func dismissBackupSuggestion(_ suggestion: BackupSuggestion) {
-        settings.dismissedBackupSuggestions.insert(suggestion.id)
+        // A fresh drive is only offered once, so there's nothing to remember. Remembering it would hide
+        // the offer if the same drive is formatted again later.
+        if suggestion.isFreshDrive {
+            freshDriveSuggestions.removeAll { $0.id == suggestion.id }
+        } else {
+            settings.dismissedBackupSuggestions.insert(suggestion.id)
+        }
         backupSuggestions.removeAll { $0.id == suggestion.id }
+    }
+
+    /// Accepts the suggestion a notification's "Use as Backup…" button refers to, if it's still offered.
+    func acceptBackupSuggestion(id: String) {
+        guard let suggestion = backupSuggestions.first(where: { $0.id == id }) else { return }
+        acceptBackupSuggestion(suggestion)
+    }
+
+    /// Offers a drive mounted at `volumeURL` as a backup for the active session if it was just
+    /// formatted (Disk Utility's Erase unmounts the old volume and mounts the new, empty one).
+    private func checkFreshDrive(_ volumeURL: URL) {
+        guard settings.offerFreshDrives, let session = activeSession else { return }
+        let minimum = settings.freshDriveMinimumBytes
+        Task {
+            let fresh = await Task.detached(priority: .utility) {
+                BackupDiscovery.freshlyFormattedDrive(at: volumeURL, minimumCapacity: minimum)
+            }.value
+            if let fresh { offerFreshDrive(fresh, for: session) }
+        }
+    }
+
+    func offerFreshDrive(_ fresh: FreshDrive, for session: SessionRef) {
+        let volumePath = fresh.volumeURL.standardizedFileURL.path
+        // Same name as one of this session's backups: that drive was erased, so offer to copy the
+        // session back into the same folder rather than add a second backup.
+        let erased = settings.backupDestinations.first {
+            $0.primarySessionID == session.id && $0.volumeName == fresh.volumeName
+        }
+        let folder: URL
+        if let erased, erased.backupURL.standardizedFileURL.path.hasPrefix(volumePath + "/") {
+            folder = erased.backupURL
+        } else {
+            folder = fresh.volumeURL.appendingPathComponent(session.name, isDirectory: true)
+        }
+        let suggestion = BackupSuggestion(
+            primarySession: session, backupSession: SessionRef(url: folder),
+            volumeName: fresh.volumeName, volumeURL: fresh.volumeURL, volumeUUID: fresh.volumeUUID,
+            isNewFolderSuggestion: true, freshDriveCapacity: fresh.capacity, replacesDestinationID: erased?.id
+        )
+        freshDriveSuggestions.removeAll { $0.volumeURL.standardizedFileURL.path == volumePath }
+        freshDriveSuggestions.insert(suggestion, at: 0)
+        backupSuggestions.removeAll { $0.id == suggestion.id || $0.volumeURL.standardizedFileURL.path == volumePath }
+        backupSuggestions.insert(suggestion, at: 0)
+        AuditLog(directory: Self.supportDirectory).append(.init(
+            action: "fresh-drive", destination: volumePath,
+            note: "offered as a backup for \(session.name)", bytes: UInt64(fresh.capacity)
+        ))
+
+        guard settings.notify else { return }
+        let title = erased != nil
+            ? "\(fresh.volumeName) was erased"
+            : "New \(Fmt.bytes(UInt64(fresh.capacity))) drive: \(fresh.volumeName)"
+        let body = erased != nil
+            ? "Copy \(session.name) to it again?"
+            : "Use it to back up \(session.name)?"
+        Notifier.post(title, body, id: "parity.fresh-drive.\(fresh.volumeUUID ?? volumePath)",
+                      category: Notifier.freshDriveCategory, userInfo: [Notifier.suggestionIDKey: suggestion.id])
     }
 
     func addBackupDestination(for session: SessionRef) {
@@ -1534,6 +1655,8 @@ final class AppModel {
             return
         }
         let isNew = !FileManager.default.fileExists(atPath: target.path)
+        let volumeName = (try? chosen.resourceValues(forKeys: [.volumeNameKey]))?.volumeName ?? chosen.lastPathComponent
+        guard let mode = await confirmNewBackup(at: target, volumeName: volumeName, for: session, isNew: isNew) else { return }
         if isNew {
             do {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
@@ -1548,15 +1671,59 @@ final class AppModel {
             backupURL: target,
             volumeName: rv?.volumeName ?? target.lastPathComponent,
             volumeUUID: rv?.volumeUUIDString,
-            // There is nothing to verify in a folder that was just created.
-            syncMode: isNew ? .sync : .verifyOnly
+            syncMode: mode
         )
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
         // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         await refreshBackups(verifyHash: false)
-        if isNew { await previewBackupSync() }
+        if isNew && mode == .sync { await previewBackupSync() }
+    }
+
+    /// Before a backup is added: warns if it's on the same drive as the session, then asks whether to
+    /// sync it or only verify it, unless a choice for new backups is saved. Nil when the user cancels.
+    private func confirmNewBackup(at target: URL, volumeName: String, for session: SessionRef, isNew: Bool) async -> BackupSyncMode? {
+        let sessionURL = session.url
+        let sameDrive = await Task.detached(priority: .userInitiated) {
+            BackupDiscovery.isOnSameDrive(target, as: sessionURL)
+        }.value
+        if sameDrive {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "This backup is on the same drive as \(session.name)"
+            alert.informativeText = "It protects against files being changed or deleted by mistake, but not against the drive failing, being lost or being damaged. For a real backup, use a separate drive."
+            alert.addButton(withTitle: "Add Anyway")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        }
+        if let mode = settings.defaultNewBackupMode { return mode }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Sync or verify the backup on “\(volumeName)”?"
+        alert.informativeText = isNew
+            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive. The folder is new, so there’s nothing to check until you copy the session there yourself."
+            : "Sync keeps this copy up to date with \(session.name). It copies new and changed files and moves files you’ve removed into _Parity. Verify Only checks the copy and never writes to the drive."
+        let sync = alert.addButton(withTitle: "Sync")
+        let verify = alert.addButton(withTitle: "Verify Only")
+        alert.addButton(withTitle: "Cancel")
+        // Return picks what used to happen without asking: sync a new folder, only verify an existing copy.
+        if !isNew {
+            sync.keyEquivalent = ""
+            verify.keyEquivalent = "\r"
+        }
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Use this for new backup drives"
+        let mode: BackupSyncMode
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: mode = .sync
+        case .alertSecondButtonReturn: mode = .verifyOnly
+        default: return nil
+        }
+        if alert.suppressionButton?.state == .on { settings.newBackupMode = mode.rawValue }
+        return mode
     }
 
     private static func showBackupAlert(_ title: String, _ text: String) {
@@ -1586,12 +1753,31 @@ final class AppModel {
         !sessions.isEmpty && (!(project?.files.isEmpty ?? true) || !activeBackupDestinations.isEmpty)
     }
 
+    /// Copy Wrap Notes posts a notification when getting the notes ready took at least this long.
+    static let wrapNotesNotifyAfter: TimeInterval = 5
+    /// How long Copy Wrap Notes waits for a checksum run that was already going before copying anyway.
+    static let wrapNotesWaitLimit: TimeInterval = 30
+
     func copyWrapNotes() {
+        guard !isPreparingWrapNotes, project != nil else { return }
+        isPreparingWrapNotes = true
+        wrapNotesCopied = false
+        let started = Date()
         Task {
-            guard let project else { return }
             if !activeBackupDestinations.isEmpty {
-                await refreshBackups(verifyHash: settings.hashVerifyBackups)
+                // Only one checksum run goes at a time. An idle check is stopped (checksums already
+                // compared are kept, so this run carries on from there); any other run gets a short
+                // while to finish. Past that, the notes report what is known rather than wait on a
+                // drive that may have stopped responding.
+                if isAutoVerifying { autoVerifyStop?.stop() }
+                let deadline = Date().addingTimeInterval(Self.wrapNotesWaitLimit)
+                while isVerifyingBackups, Date() < deadline {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+                }
+                await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
             }
+            isPreparingWrapNotes = false
+            guard let project else { return }
             let text = WrapNotes.format(
                 project: project,
                 days: days,
@@ -1602,6 +1788,13 @@ final class AppModel {
             )
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            // Copying straight away is confirmed in the menu. After a long wait the menu may have closed,
+            // so say so with a notification.
+            if settings.notify, Date().timeIntervalSince(started) >= Self.wrapNotesNotifyAfter {
+                let name = activeSession?.name ?? project.sessions.first?.name ?? "the session"
+                Notifier.post("Wrap notes copied", "The wrap notes for \(name) are on the clipboard, ready to paste.",
+                              id: "parity.wrap-notes")
+            }
             wrapNotesCopied = true
             try? await Task.sleep(for: .seconds(2))
             wrapNotesCopied = false
@@ -1629,6 +1822,7 @@ final class AppModel {
         if let ref = CardDiscovery.card(at: url) {
             addCard(ref)
         } else {
+            checkFreshDrive(url)
             Task {
                 await refreshBackups(verifyHash: false)
                 lastAutoSync = nil

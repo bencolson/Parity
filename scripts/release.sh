@@ -4,7 +4,8 @@
 #   VERSION=v0.2.0 ./scripts/release.sh build
 #   VERSION=v0.2.0 ./scripts/release.sh notarize   # uses NOTARY_PROFILE or ASC_KEY_*
 #   VERSION=v0.2.0 ./scripts/release.sh dsym       # uses SENTRY_ORG + SENTRY_PROJECT
-#   VERSION=v0.2.0 ./scripts/release.sh appcast    # uses SPARKLE_PRIVATE_KEY or Keychain (--account Parity)
+#   VERSION=v0.2.0 ./scripts/release.sh appcast      # uses SPARKLE_PRIVATE_KEY or Keychain (--account Parity)
+#   VERSION=v0.2.0b ./scripts/release.sh appcast-beta # generates build/appcast-beta.xml for beta opt-in users
 #   VERSION=v0.2.0 ./scripts/release.sh all
 set -euo pipefail
 
@@ -211,11 +212,70 @@ appcast() {
   echo "Generated appcast: $OUT/appcast.xml"
 }
 
-case "${1:?usage: release.sh build|notarize|dsym|appcast|all}" in
-  build)    build ;;
-  notarize) notarize ;;
-  dsym)     dsym ;;
-  appcast)  appcast ;;
-  all)      build && notarize && dsym && appcast ;;
-  *)        echo "usage: release.sh build|notarize|dsym|appcast|all" >&2; exit 1 ;;
+appcast_beta() {
+  if [ ! -f "$DMG" ]; then
+    echo "error: notarized disk image not found at $DMG — run './scripts/release.sh notarize' first" >&2
+    exit 1
+  fi
+  local bin
+  bin=$(find "$OUT/dd" .build ~/Library/Developer/Xcode/DerivedData -path '*artifacts/sparkle/Sparkle/bin/generate_appcast' -type f 2>/dev/null | head -1 || true)
+  if [ -z "$bin" ]; then
+    local tools="$OUT/sparkle"
+    if [ ! -x "$tools/bin/generate_appcast" ]; then
+      mkdir -p "$tools"
+      local ver
+      ver=$(grep -A3 'Sparkle' project.yml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+      curl -sL "https://github.com/sparkle-project/Sparkle/releases/download/$ver/Sparkle-$ver.tar.xz" | tar -xJ -C "$tools"
+    fi
+    bin="$tools/bin/generate_appcast"
+  fi
+
+  local stage="$OUT/appcast-beta-stage"
+  rm -rf "$stage" && mkdir -p "$stage"
+  cp "$DMG" "$stage/"
+  # Seed from the existing beta feed, falling back to the stable feed so beta users see both.
+  curl -sfL "https://raw.githubusercontent.com/$REPO/beta-feed/appcast-beta.xml" -o "$stage/appcast.xml" \
+    || curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$stage/appcast.xml" \
+    || true
+  local channel_args=()
+  case "$MARKETING" in
+    *b|*beta*|*rc*) channel_args=(--channel beta) ;;
+  esac
+  if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
+    printf '%s' "$SPARKLE_PRIVATE_KEY" | "$bin" --ed-key-file - \
+      ${channel_args[@]+"${channel_args[@]}"} \
+      --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+      --link "https://github.com/$REPO" "$stage"
+  else
+    local gen
+    gen="$(dirname "$bin")/generate_keys"
+    if [ -x "$gen" ]; then
+      local keydir
+      keydir=$(mktemp -d)
+      chmod 700 "$keydir"
+      trap 'rm -rf "$keydir"' RETURN
+      "$gen" --account Parity -x "$keydir/sparkle.key" >/dev/null
+      "$bin" --ed-key-file "$keydir/sparkle.key" \
+        ${channel_args[@]+"${channel_args[@]}"} \
+        --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+        --link "https://github.com/$REPO" "$stage"
+    else
+      "$bin" --account Parity \
+        ${channel_args[@]+"${channel_args[@]}"} \
+        --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
+        --link "https://github.com/$REPO" "$stage"
+    fi
+  fi
+  cp "$stage/appcast.xml" "$OUT/appcast-beta.xml"
+  echo "Generated beta appcast: $OUT/appcast-beta.xml"
+}
+
+case "${1:?usage: release.sh build|notarize|dsym|appcast|appcast-beta|all}" in
+  build)        build ;;
+  notarize)     notarize ;;
+  dsym)         dsym ;;
+  appcast)      appcast ;;
+  appcast-beta) appcast_beta ;;
+  all)          build && notarize && dsym && appcast ;;
+  *)            echo "usage: release.sh build|notarize|dsym|appcast|appcast-beta|all" >&2; exit 1 ;;
 esac

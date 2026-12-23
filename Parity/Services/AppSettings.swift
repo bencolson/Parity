@@ -26,6 +26,8 @@ final class AppSettings {
     var hashVerifyBackups: Bool { didSet { d.set(hashVerifyBackups, forKey: "hashVerifyBackups") } }
     /// Automatically continue syncing opted-in backup destinations when shooting pauses or drives connect.
     var autoSyncBackups: Bool { didSet { d.set(autoSyncBackups, forKey: "autoSyncBackups") } }
+    /// Seconds without session activity before automatic backups and idle checksums start.
+    var autoBackupIdleDelay: Double { didSet { d.set(autoBackupIdleDelay, forKey: "autoBackupIdleDelay") } }
     /// Move removed files to `<Backup>/_Parity/<timestamp>/` instead of deleting them.
     var archiveRemovedBackupFiles: Bool { didSet { d.set(archiveRemovedBackupFiles, forKey: "archiveRemovedBackupFiles") } }
     /// Move previous versions of overwritten files to `_Parity` before replacing them.
@@ -35,6 +37,12 @@ final class AppSettings {
     var keepTransferLogsOnBackups: Bool { didSet { d.set(keepTransferLogsOnBackups, forKey: "keepTransferLogsOnBackups") } }
     /// Suggest creating matching session folders under the same parent directory on known backup drives.
     var suggestPatternBackups: Bool { didSet { d.set(suggestPatternBackups, forKey: "suggestPatternBackups") } }
+    /// Offer a drive that was just formatted (and is at least `freshDriveMinimumGB`) as a backup.
+    var offerFreshDrives: Bool { didSet { d.set(offerFreshDrives, forKey: "offerFreshDrives") } }
+    var freshDriveMinimumGB: Int { didSet { d.set(freshDriveMinimumGB, forKey: "freshDriveMinimumGB") } }
+    /// The smallest freshly formatted drive offered, in bytes. Drives sold as "1 TB" format to a little
+    /// less, so the nominal size is relaxed by 10%.
+    var freshDriveMinimumBytes: Int64 { Int64(freshDriveMinimumGB) * 900_000_000 }
     /// Offer to delete verified frames from the card.
     var allowCardDeletion: Bool { didSet { d.set(allowCardDeletion, forKey: "allowCardDeletion") } }
     /// xxHash64 card vs session before every card deletion.
@@ -43,6 +51,12 @@ final class AppSettings {
     var regeneratePreviews: Bool { didSet { d.set(regeneratePreviews, forKey: "regeneratePreviews") } }
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
+    /// Opt in to Sparkle pre-release beta updates via the separate beta appcast feed.
+    var receiveBetaUpdates: Bool { didSet { d.set(receiveBetaUpdates, forKey: "receiveBetaUpdates") } }
+
+    /// How backups added from now on are used: empty asks each time, otherwise a `BackupSyncMode` raw value.
+    var newBackupMode: String { didSet { d.set(newBackupMode, forKey: "newBackupMode") } }
+    var defaultNewBackupMode: BackupSyncMode? { BackupSyncMode(rawValue: newBackupMode) }
 
     // Advanced sync tuning. 0 means automatic: chosen for each drive.
     var smallFileLimitKB: Int { didSet { d.set(smallFileLimitKB, forKey: "smallFileLimitKB") } }
@@ -95,16 +109,20 @@ final class AppSettings {
             "hashVerifyAll": false,
             "hashVerifyBackups": true,
             "autoSyncBackups": true,
+            "autoBackupIdleDelay": BackupIdleDelay.defaultSeconds,
             "archiveRemovedBackupFiles": true,
             "archiveReplacedBackupFiles": true,
             "syncBackupsSimultaneously": false,
             "keepTransferLogsOnBackups": true,
             "suggestPatternBackups": true,
+            "offerFreshDrives": true,
+            "freshDriveMinimumGB": 1000,
             "allowCardDeletion": false,
             "hashBeforeDelete": true,
             "regeneratePreviews": true,
             "sendDiagnostics": true,
             "notify": true,
+            "receiveBetaUpdates": false,
         ])
         projectRoots = (d.stringArray(forKey: "projectRoots") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         followCaptureOne = d.bool(forKey: "followCaptureOne")
@@ -115,16 +133,21 @@ final class AppSettings {
         hashVerifyAll = d.bool(forKey: "hashVerifyAll")
         hashVerifyBackups = d.bool(forKey: "hashVerifyBackups")
         autoSyncBackups = d.bool(forKey: "autoSyncBackups")
+        autoBackupIdleDelay = BackupIdleDelay.clamped(d.double(forKey: "autoBackupIdleDelay"))
         archiveRemovedBackupFiles = d.bool(forKey: "archiveRemovedBackupFiles")
         archiveReplacedBackupFiles = d.bool(forKey: "archiveReplacedBackupFiles")
         syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
         keepTransferLogsOnBackups = d.bool(forKey: "keepTransferLogsOnBackups")
         suggestPatternBackups = d.bool(forKey: "suggestPatternBackups")
+        offerFreshDrives = d.bool(forKey: "offerFreshDrives")
+        freshDriveMinimumGB = d.integer(forKey: "freshDriveMinimumGB")
         allowCardDeletion = d.bool(forKey: "allowCardDeletion")
         hashBeforeDelete = d.bool(forKey: "hashBeforeDelete")
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        receiveBetaUpdates = d.bool(forKey: "receiveBetaUpdates")
+        newBackupMode = d.string(forKey: "newBackupMode") ?? ""
         smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")
         smallFileWorkers = d.integer(forKey: "smallFileWorkers")
         smallFileBatch = d.integer(forKey: "smallFileBatch")

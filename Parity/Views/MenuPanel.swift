@@ -131,16 +131,42 @@ struct MenuPanel: View {
         return parts.joined(separator: " · ")
     }
 
+    /// What Copy Wrap Notes is waiting for: the checksum comparison when one is running.
+    private var wrapNotesProgress: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let p = model.backupVerifyProgress, p.total > 0 {
+                ProgressView(value: Double(p.done), total: Double(p.total))
+                    .controlSize(.small)
+                Text("Comparing checksums on \(p.volumeName) (\(p.done.formatted()) of \(p.total.formatted()))")
+            } else {
+                Text("Checking backups before copying…")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .transition(.opacity)
+    }
+
     private var footer: some View {
         VStack(spacing: 1) {
             MenuFooterRow(
-                title: model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
-                shortcut: "⇧⌘C"
+                title: model.isPreparingWrapNotes ? "Preparing Wrap Notes…"
+                    : model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                shortcut: "⇧⌘C",
+                isWorking: model.isPreparingWrapNotes,
+                isDone: model.wrapNotesCopied
             ) {
                 model.copyWrapNotes()
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
             .disabled(!model.canCopyWrapNotes)
+            if model.isPreparingWrapNotes {
+                wrapNotesProgress
+            }
 
             Divider()
                 .padding(.vertical, 3)
@@ -332,12 +358,11 @@ struct MenuPanel: View {
             NoticeRow(
                 symbol: "externaldrive.badge.plus",
                 tint: .accentColor,
-                text: s.isNewFolderSuggestion
-                    ? "Start backing up \(s.primarySession.name) on \(s.volumeName) alongside your other sessions?"
-                    : "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
+                text: suggestionText(s)
             ) {
                 HStack(spacing: 6) {
-                    Button(s.isNewFolderSuggestion ? "Create Backup" : "Add Backup") { model.acceptBackupSuggestion(s) }
+                    Button(s.isFreshDrive ? (s.replacesDestinationID != nil ? "Copy Again…" : "Use as Backup…")
+                           : s.isNewFolderSuggestion ? "Create Backup" : "Add Backup") { model.acceptBackupSuggestion(s) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     Button("Dismiss") { model.dismissBackupSuggestion(s) }
@@ -476,7 +501,7 @@ struct MenuPanel: View {
                                 Text(status.destination.volumeName)
                                     .font(.callout)
                                     .lineLimit(1)
-                                if status.destination.syncMode == .sync {
+                                if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
                                     Text("Sync")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
@@ -489,6 +514,12 @@ struct MenuPanel: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
+                            if status.isOnSessionDrive && status.isConnected {
+                                Text("Same drive as the session")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .help("This backup won’t protect against that drive failing or being lost. Use a separate drive for a real backup.")
+                            }
                             if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
                                 Text(issue.message)
                                     .font(.caption2)
@@ -728,6 +759,17 @@ struct MenuPanel: View {
             return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) instead of master session \"\(master.name)\". Sync is paused until closed."
         }
         return "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName). Switch back to the master session on internal storage."
+    }
+
+    private func suggestionText(_ s: BackupSuggestion) -> String {
+        if let capacity = s.freshDriveCapacity {
+            return s.replacesDestinationID != nil
+                ? "\(s.volumeName) was just erased. Copy \(s.primarySession.name) to it again?"
+                : "New \(Fmt.bytes(UInt64(capacity))) drive “\(s.volumeName)” was just formatted. Use it to back up \(s.primarySession.name)?"
+        }
+        return s.isNewFolderSuggestion
+            ? "Start backing up \(s.primarySession.name) on \(s.volumeName) alongside your other sessions?"
+            : "Backup copy of \(s.primarySession.name) found on \(s.volumeName)."
     }
 
     private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {

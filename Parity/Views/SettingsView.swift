@@ -92,6 +92,12 @@ struct BackupSettingsView: View {
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            if model.backupStatuses.first(where: { $0.id == dest.id })?.isOnSessionDrive == true {
+                                Text("On the same drive as the session. It won’t protect against that drive failing or being lost.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 8)
                         Picker("", selection: Binding(
@@ -129,22 +135,46 @@ struct BackupSettingsView: View {
                         model.addBackupDestination(for: session)
                     }
                 }
+                Picker("New backups", selection: $settings.newBackupMode) {
+                    Text("Ask Each Time").tag("")
+                    Text("Sync").tag(BackupSyncMode.sync.rawValue)
+                    Text("Verify Only").tag(BackupSyncMode.verifyOnly.rawValue)
+                }
             } header: {
                 Text("Destinations")
             } footer: {
-                Text("Verify Only checks existing copies without modifying the drive. Sync performs a strict one-way sync from the primary session, moving renamed files in place without re-copying.")
+                Text("Verify Only checks existing copies without modifying the drive. Sync performs a strict one-way sync from the primary session, moving renamed files in place without re-copying. New backups uses this choice for each backup you add, instead of asking.")
             }
 
             Section {
                 Toggle("Continue backups when shooting pauses", isOn: $settings.autoSyncBackups)
-                    .onChange(of: settings.autoSyncBackups) { _, _ in model.invalidateBackupPreviews() }
+                    .onChange(of: settings.autoSyncBackups) { _, _ in
+                        model.invalidateBackupPreviews()
+                        model.scheduleIdleBackupTimer()
+                    }
+                Picker("Start backups after shooting pauses for", selection: $settings.autoBackupIdleDelay) {
+                    ForEach(BackupIdleDelay.presets, id: \.self) { seconds in
+                        Text(BackupIdleDelay.formatted(seconds)).tag(seconds)
+                    }
+                }
+                .disabled(!settings.autoSyncBackups && !settings.hashVerifyBackups)
+                .onChange(of: settings.autoBackupIdleDelay) { _, _ in model.scheduleIdleBackupTimer() }
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+                Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
+                Picker("Drives of at least", selection: $settings.freshDriveMinimumGB) {
+                    Text("250 GB").tag(250)
+                    Text("500 GB").tag(500)
+                    Text("1 TB").tag(1000)
+                    Text("2 TB").tag(2000)
+                    Text("4 TB").tag(4000)
+                }
+                .disabled(!settings.offerFreshDrives)
                 Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
             } header: {
                 Text("Continuing Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive.")
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive. A drive you've just erased in Disk Utility is offered as a backup for the active session, with a notification.")
             }
 
             Section {
@@ -160,6 +190,7 @@ struct BackupSettingsView: View {
 
             Section {
                 Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
+                    .onChange(of: settings.hashVerifyBackups) { _, _ in model.scheduleIdleBackupTimer() }
             } header: {
                 Text("Verification")
             } footer: {
@@ -268,6 +299,7 @@ struct UpdateSettingsView: View {
     }
 
     var body: some View {
+        @Bindable var settings = model.settings
         let updater = model.updater
         Form {
             Section {
@@ -276,6 +308,7 @@ struct UpdateSettingsView: View {
                 Toggle("Install updates automatically", isOn: $autoInstall)
                     .onChange(of: autoInstall) { _, v in updater.automaticallyDownloads = v }
                     .disabled(!autoCheck)
+                Toggle("Receive beta updates", isOn: $settings.receiveBetaUpdates)
                 LabeledContent("Version", value: version)
                 HStack {
                     Spacer()
@@ -284,6 +317,8 @@ struct UpdateSettingsView: View {
             } footer: {
                 if !updater.isAvailable {
                     Text("Automatic updates are unavailable in development builds.")
+                } else {
+                    Text("Beta updates include pre-release builds for testing. Turn off to return to stable releases on the next update.")
                 }
             }
         }

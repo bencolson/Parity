@@ -40,6 +40,8 @@
 	<string>Parity checks Capture One sessions stored on network volumes.</string>
 	<key>SUFeedURL</key>
 	<string>https://github.com/bencolson/Parity/releases/latest/download/appcast.xml</string>
+	<key>SUBetaFeedURL</key>
+	<string>https://raw.githubusercontent.com/bencolson/Parity/beta-feed/appcast-beta.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>$(SPARKLE_PUBLIC_KEY)</string>
 	<key>SUEnableAutomaticChecks</key>

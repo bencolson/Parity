@@ -52,6 +52,63 @@ extension Array where Element == BackupDestination {
     }
 }
 
+extension BackupStatus {
+    /// Resolves the live sync mode from current configured destinations rather than the status snapshot.
+    public func liveSyncMode(in destinations: [BackupDestination]) -> BackupSyncMode {
+        destinations.first(where: { $0.id == destination.id })?.syncMode ?? destination.syncMode
+    }
+}
+
+extension Array where Element == BackupStatus {
+    /// Reconciles each status snapshot's `destination` with the latest user-configured destination
+    /// matching its `id`, so settings edits (such as switching Sync ↔ Verify Only) take effect
+    /// immediately and survive in-flight refreshes.
+    public func applyingLiveDestinations(_ destinations: [BackupDestination]) -> [BackupStatus] {
+        let liveByID = Dictionary(destinations.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        return map { status in
+            guard let live = liveByID[status.destination.id], live != status.destination else { return status }
+            var copy = status
+            copy.destination = live
+            return copy
+        }
+    }
+}
+
+/// Presets, scheduling, and formatting for the idle pause before automatic backups and checksums start.
+public enum BackupIdleDelay {
+    public static let defaultSeconds: TimeInterval = 120
+    public static let presets: [TimeInterval] = [15, 30, 60, 120, 300]
+
+    public static func clamped(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return defaultSeconds }
+        return max(1, seconds)
+    }
+
+    /// Returns the exact date when idle backup work becomes due, or `nil` if it is already due at `now`.
+    public static func nextFireDate(lastActivity: Date, delay: TimeInterval, now: Date) -> Date? {
+        let effective = clamped(delay)
+        let deadline = lastActivity.addingTimeInterval(effective)
+        return now >= deadline ? nil : deadline
+    }
+
+    /// Human-readable label for Settings picker rows and footer copy ("15 seconds", "1 minute", "2 minutes").
+    public static func formatted(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        if total < 60 {
+            return total == 1 ? "1 second" : "\(total) seconds"
+        }
+        if total % 60 == 0 {
+            let mins = total / 60
+            return mins == 1 ? "1 minute" : "\(mins) minutes"
+        }
+        let mins = total / 60
+        let rem = total % 60
+        let mStr = mins == 1 ? "1 minute" : "\(mins) minutes"
+        let sStr = rem == 1 ? "1 second" : "\(rem) seconds"
+        return "\(mStr) \(sStr)"
+    }
+}
+
 /// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive,
 /// or a suggested destination path inferred from an existing backup pattern on that drive.
 public struct BackupSuggestion: Sendable, Hashable, Identifiable {
@@ -65,15 +122,33 @@ public struct BackupSuggestion: Sendable, Hashable, Identifiable {
     /// backup under the same parent directory on this drive.
     public var isNewFolderSuggestion: Bool
 
+    /// Set when the drive was formatted moments ago: its capacity in bytes, for the suggestion's wording.
+    public var freshDriveCapacity: Int64?
+    /// Set when the freshly formatted drive has the name of a backup it replaces (the drive was erased):
+    /// that destination's ID, so accepting re-points it instead of adding a second one.
+    public var replacesDestinationID: String?
+    public var isFreshDrive: Bool { freshDriveCapacity != nil }
+
     public init(primarySession: SessionRef, backupSession: SessionRef, volumeName: String,
-                volumeURL: URL, volumeUUID: String? = nil, isNewFolderSuggestion: Bool = false) {
+                volumeURL: URL, volumeUUID: String? = nil, isNewFolderSuggestion: Bool = false,
+                freshDriveCapacity: Int64? = nil, replacesDestinationID: String? = nil) {
         self.primarySession = primarySession
         self.backupSession = backupSession
         self.volumeName = volumeName
         self.volumeURL = volumeURL
         self.volumeUUID = volumeUUID
         self.isNewFolderSuggestion = isNewFolderSuggestion
+        self.freshDriveCapacity = freshDriveCapacity
+        self.replacesDestinationID = replacesDestinationID
     }
+}
+
+/// A local external drive that was formatted moments ago and holds nothing yet.
+public struct FreshDrive: Sendable, Hashable {
+    public var volumeURL: URL
+    public var volumeName: String
+    public var volumeUUID: String?
+    public var capacity: Int64
 }
 
 /// A camera capture (CR3) present on a backup destination with no matching copy in the master session.
@@ -319,6 +394,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isConnected: Bool
     /// The backup is set to a whole drive rather than a folder for the session, so it's never synced to.
     public var isWholeDrive = false
+    /// The backup is on the same drive as the session, so it won't survive that drive failing.
+    public var isOnSessionDrive = false
     public var primaryCR3Count: Int
     public var matchedCount: Int
     public var missingCount: Int
@@ -467,6 +544,38 @@ public enum BackupDiscovery {
         }
     }
 
+    /// The drive mounted at `volumeURL` if it was just formatted (for example erased in Disk Utility):
+    /// a writable, local, external volume of at least `minimumCapacity` bytes, created within `maxAge`
+    /// and holding nothing but the hidden folders macOS adds. Volumes without a creation date (some
+    /// exFAT drives) only need to be empty. Camera cards and the startup disk never count
+    /// (`allowStartupDisk` is for tests).
+    public static func freshlyFormattedDrive(
+        at volumeURL: URL, minimumCapacity: Int64, now: Date = Date(), maxAge: TimeInterval = 15 * 60,
+        allowStartupDisk: Bool = false
+    ) -> FreshDrive? {
+        let keys: Set<URLResourceKey> = [
+            .volumeIsLocalKey, .volumeIsInternalKey, .volumeIsRootFileSystemKey, .volumeIsReadOnlyKey,
+            .volumeTotalCapacityKey, .volumeCreationDateKey, .volumeNameKey, .volumeUUIDStringKey,
+        ]
+        guard let rv = try? volumeURL.resourceValues(forKeys: keys),
+              rv.volumeIsLocal == true, rv.volumeIsReadOnly != true,
+              allowStartupDisk || (rv.volumeIsInternal != true && rv.volumeIsRootFileSystem != true),
+              let capacity = rv.volumeTotalCapacity, Int64(capacity) >= minimumCapacity else { return nil }
+        if let created = rv.volumeCreationDate, now.timeIntervalSince(created) > maxAge { return nil }
+        guard isFreshlyFormatted(contentsOf: volumeURL) else { return nil }
+        return FreshDrive(
+            volumeURL: volumeURL, volumeName: rv.volumeName ?? volumeURL.lastPathComponent,
+            volumeUUID: rv.volumeUUIDString, capacity: Int64(capacity)
+        )
+    }
+
+    /// True when a volume holds only what formatting and macOS itself put there.
+    static func isFreshlyFormatted(contentsOf volumeURL: URL) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: volumeURL.path) else { return false }
+        // Hidden entries are macOS's own (.Spotlight-V100, .fseventsd, .Trashes …); Windows adds this one.
+        return names.allSatisfy { $0.hasPrefix(".") || $0 == "System Volume Information" }
+    }
+
     /// Scans connected external drives (or provided volume roots) for `.cosessiondb` sessions whose
     /// session name matches an active primary session.
     public static func discover(for sessions: [SessionRef], under volumes: [URL]? = nil, maxDepth: Int = 4) -> [BackupSuggestion] {
@@ -524,6 +633,30 @@ public enum BackupDiscovery {
     /// True when `url` is the top level of a mounted volume rather than a folder on it.
     public static func isVolumeRoot(_ url: URL) -> Bool {
         (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+    }
+
+    /// True when `backup` is stored on the same drive as `session`: the same volume, or another APFS
+    /// volume in the same container. Such a copy guards against files being changed or deleted by
+    /// mistake, but not against that drive failing or being lost. Either path may not exist yet; the
+    /// nearest folder above it that does is used.
+    public static func isOnSameDrive(_ backup: URL, as session: URL) -> Bool {
+        guard let b = nearestExisting(backup), let s = nearestExisting(session) else { return false }
+        var bs = stat(), ss = stat()
+        guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
+        if bs.st_dev == ss.st_dev { return true }
+        let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
+        guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
+        return bd == sd
+    }
+
+    private static func nearestExisting(_ url: URL) -> URL? {
+        var u = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: u.path) {
+            let parent = u.deletingLastPathComponent()
+            if parent.path == u.path { return nil }
+            u = parent
+        }
+        return u.resolvingSymlinksInPath()
     }
 
     /// The folder that should hold the backup of `session` when the user picks `chosen`. Capture One keeps a
@@ -840,6 +973,9 @@ public enum BackupVerifier {
             hashReadErrorCount: readErrors
         )
         status.isWholeDrive = isWholeDrive
+        status.isOnSessionDrive = BackupDiscovery.isOnSameDrive(
+            destination.backupURL, as: URL(fileURLWithPath: destination.primarySessionID)
+        )
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow
@@ -1004,6 +1140,9 @@ public enum WrapNotes {
         if !backups.isEmpty {
             lines.append("Backups (CR3):")
             for b in backups {
+                defer {
+                    if b.isConnected && b.isOnSessionDrive { lines[lines.count - 1] += " — same drive as the session" }
+                }
                 if !b.isConnected {
                     lines.append("  • \(b.destination.volumeName): not connected")
                 } else if b.isHashVerified && !b.hasBackupOnlyCaptures {

@@ -165,6 +165,10 @@ extension View {
 struct MenuFooterRow: View {
     let title: String
     var shortcut: String?
+    /// Shows a spinner in place of the shortcut while the action runs.
+    var isWorking = false
+    /// Shows a tick in place of the shortcut once the action has finished.
+    var isDone = false
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
@@ -174,7 +178,15 @@ struct MenuFooterRow: View {
             HStack {
                 Text(title)
                 Spacer()
-                if let shortcut {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                        .frame(height: 12)
+                } else if isDone {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(.green)
+                } else if let shortcut {
                     Text(shortcut)
                         .foregroundStyle(.secondary)
                 }
