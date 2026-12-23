@@ -386,8 +386,6 @@ public enum BackupSessionGuard {
     }
 }
 
-/// Result of an integrity check between a primary session and a backup destination: CR3 frames
-/// (matched by frame key, so renamed copies count) plus a checksum comparison of every other file.
 /// Proactive free-space assessment for a session or backup volume.
 public struct VolumeSpaceStatus: Sendable, Hashable {
     public enum Severity: Int, Sendable, Hashable, Comparable {
@@ -471,6 +469,8 @@ public struct VolumeSpaceStatus: Sendable, Hashable {
     }
 }
 
+/// Result of an integrity check between a primary session and a backup destination: CR3 frames
+/// (matched by frame key, so renamed copies count) plus a checksum comparison of every other file.
 public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
