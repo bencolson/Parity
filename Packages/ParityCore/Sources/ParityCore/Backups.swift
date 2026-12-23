@@ -52,6 +52,63 @@ extension Array where Element == BackupDestination {
     }
 }
 
+extension BackupStatus {
+    /// Resolves the live sync mode from current configured destinations rather than the status snapshot.
+    public func liveSyncMode(in destinations: [BackupDestination]) -> BackupSyncMode {
+        destinations.first(where: { $0.id == destination.id })?.syncMode ?? destination.syncMode
+    }
+}
+
+extension Array where Element == BackupStatus {
+    /// Reconciles each status snapshot's `destination` with the latest user-configured destination
+    /// matching its `id`, so settings edits (such as switching Sync ↔ Verify Only) take effect
+    /// immediately and survive in-flight refreshes.
+    public func applyingLiveDestinations(_ destinations: [BackupDestination]) -> [BackupStatus] {
+        let liveByID = Dictionary(destinations.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        return map { status in
+            guard let live = liveByID[status.destination.id], live != status.destination else { return status }
+            var copy = status
+            copy.destination = live
+            return copy
+        }
+    }
+}
+
+/// Presets, scheduling, and formatting for the idle pause before automatic backups and checksums start.
+public enum BackupIdleDelay {
+    public static let defaultSeconds: TimeInterval = 120
+    public static let presets: [TimeInterval] = [15, 30, 60, 120, 300]
+
+    public static func clamped(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return defaultSeconds }
+        return max(1, seconds)
+    }
+
+    /// Returns the exact date when idle backup work becomes due, or `nil` if it is already due at `now`.
+    public static func nextFireDate(lastActivity: Date, delay: TimeInterval, now: Date) -> Date? {
+        let effective = clamped(delay)
+        let deadline = lastActivity.addingTimeInterval(effective)
+        return now >= deadline ? nil : deadline
+    }
+
+    /// Human-readable label for Settings picker rows and footer copy ("15 seconds", "1 minute", "2 minutes").
+    public static func formatted(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        if total < 60 {
+            return total == 1 ? "1 second" : "\(total) seconds"
+        }
+        if total % 60 == 0 {
+            let mins = total / 60
+            return mins == 1 ? "1 minute" : "\(mins) minutes"
+        }
+        let mins = total / 60
+        let rem = total % 60
+        let mStr = mins == 1 ? "1 minute" : "\(mins) minutes"
+        let sStr = rem == 1 ? "1 second" : "\(rem) seconds"
+        return "\(mStr) \(sStr)"
+    }
+}
+
 /// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive,
 /// or a suggested destination path inferred from an existing backup pattern on that drive.
 public struct BackupSuggestion: Sendable, Hashable, Identifiable {

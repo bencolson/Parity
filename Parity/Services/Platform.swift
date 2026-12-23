@@ -167,13 +167,17 @@ enum Notifier {
 // MARK: - Sparkle (GitHub Releases appcast, auto-update on)
 
 @MainActor
-final class Updater {
-    let controller: SPUStandardUpdaterController?
+final class Updater: NSObject, SPUUpdaterDelegate {
+    nonisolated private static let defaultBetaFeedURL = "https://raw.githubusercontent.com/bencolson/Parity/beta-feed/appcast-beta.xml"
+    var controller: SPUStandardUpdaterController?
 
-    init() {
+    override init() {
+        super.init()
         let key = (Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? ""
         // Without a real EdDSA key Sparkle refuses to start; skip so dev builds run cleanly.
-        controller = key.count >= 40 ? SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil) : nil
+        controller = key.count >= 40
+            ? SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+            : nil
     }
 
     var isAvailable: Bool { controller != nil }
@@ -186,6 +190,18 @@ final class Updater {
     var automaticallyDownloads: Bool {
         get { controller?.updater.automaticallyDownloadsUpdates ?? false }
         set { controller?.updater.automaticallyDownloadsUpdates = newValue }
+    }
+
+    nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
+        guard UserDefaults.standard.bool(forKey: "receiveBetaUpdates") else { return nil }
+        if let url = Bundle.main.object(forInfoDictionaryKey: "SUBetaFeedURL") as? String, !url.isEmpty {
+            return url
+        }
+        return Self.defaultBetaFeedURL
+    }
+
+    nonisolated func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        UserDefaults.standard.bool(forKey: "receiveBetaUpdates") ? ["beta"] : []
     }
 }
 

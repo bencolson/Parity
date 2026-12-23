@@ -148,7 +148,17 @@ struct BackupSettingsView: View {
 
             Section {
                 Toggle("Continue backups when shooting pauses", isOn: $settings.autoSyncBackups)
-                    .onChange(of: settings.autoSyncBackups) { _, _ in model.invalidateBackupPreviews() }
+                    .onChange(of: settings.autoSyncBackups) { _, _ in
+                        model.invalidateBackupPreviews()
+                        model.scheduleIdleBackupTimer()
+                    }
+                Picker("Start backups after shooting pauses for", selection: $settings.autoBackupIdleDelay) {
+                    ForEach(BackupIdleDelay.presets, id: \.self) { seconds in
+                        Text(BackupIdleDelay.formatted(seconds)).tag(seconds)
+                    }
+                }
+                .disabled(!settings.autoSyncBackups && !settings.hashVerifyBackups)
+                .onChange(of: settings.autoBackupIdleDelay) { _, _ in model.scheduleIdleBackupTimer() }
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
                 Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
@@ -164,7 +174,7 @@ struct BackupSettingsView: View {
             } header: {
                 Text("Continuing Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(Int(AppModel.autoVerifyIdleDelay / 60)) minutes without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive. A drive you've just erased in Disk Utility is offered as a backup for the active session, with a notification.")
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive. A drive you've just erased in Disk Utility is offered as a backup for the active session, with a notification.")
             }
 
             Section {
@@ -180,6 +190,7 @@ struct BackupSettingsView: View {
 
             Section {
                 Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
+                    .onChange(of: settings.hashVerifyBackups) { _, _ in model.scheduleIdleBackupTimer() }
             } header: {
                 Text("Verification")
             } footer: {
@@ -288,6 +299,7 @@ struct UpdateSettingsView: View {
     }
 
     var body: some View {
+        @Bindable var settings = model.settings
         let updater = model.updater
         Form {
             Section {
@@ -296,6 +308,7 @@ struct UpdateSettingsView: View {
                 Toggle("Install updates automatically", isOn: $autoInstall)
                     .onChange(of: autoInstall) { _, v in updater.automaticallyDownloads = v }
                     .disabled(!autoCheck)
+                Toggle("Receive beta updates", isOn: $settings.receiveBetaUpdates)
                 LabeledContent("Version", value: version)
                 HStack {
                     Spacer()
@@ -304,6 +317,8 @@ struct UpdateSettingsView: View {
             } footer: {
                 if !updater.isAvailable {
                     Text("Automatic updates are unavailable in development builds.")
+                } else {
+                    Text("Beta updates include pre-release builds for testing. Turn off to return to stable releases on the next update.")
                 }
             }
         }
