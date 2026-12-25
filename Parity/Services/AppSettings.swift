@@ -51,6 +51,8 @@ final class AppSettings {
     var regeneratePreviews: Bool { didSet { d.set(regeneratePreviews, forKey: "regeneratePreviews") } }
     var sendDiagnostics: Bool { didSet { d.set(sendDiagnostics, forKey: "sendDiagnostics") } }
     var notify: Bool { didSet { d.set(notify, forKey: "notify") } }
+    /// Play a distinct system alert sound for critical issues even when Focus hides banners.
+    var playAlertSounds: Bool { didSet { d.set(playAlertSounds, forKey: "playAlertSounds") } }
     /// Opt in to Sparkle pre-release beta updates via the separate beta appcast feed.
     var receiveBetaUpdates: Bool { didSet { d.set(receiveBetaUpdates, forKey: "receiveBetaUpdates") } }
 
@@ -122,6 +124,7 @@ final class AppSettings {
             "regeneratePreviews": true,
             "sendDiagnostics": true,
             "notify": true,
+            "playAlertSounds": true,
             "receiveBetaUpdates": false,
         ])
         projectRoots = (d.stringArray(forKey: "projectRoots") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -146,6 +149,7 @@ final class AppSettings {
         regeneratePreviews = d.bool(forKey: "regeneratePreviews")
         sendDiagnostics = d.bool(forKey: "sendDiagnostics")
         notify = d.bool(forKey: "notify")
+        playAlertSounds = d.bool(forKey: "playAlertSounds")
         receiveBetaUpdates = d.bool(forKey: "receiveBetaUpdates")
         newBackupMode = d.string(forKey: "newBackupMode") ?? ""
         smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")

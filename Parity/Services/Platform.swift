@@ -164,6 +164,34 @@ enum Notifier {
     }
 }
 
+/// Plays distinct macOS system sounds directly through audio output so critical alerts are still heard
+/// when Focus / Do Not Disturb suppresses notification banners.
+@MainActor
+enum SoundAlerts {
+    enum Kind {
+        /// Wrong session opened in Capture One, backup-only captures, checksum mismatch, critical low space.
+        case critical
+        /// Slow backup drive or low disk space warning.
+        case warning
+
+        var soundName: String {
+            switch self {
+            case .critical: return "Basso"
+            case .warning: return "Sosumi"
+            }
+        }
+    }
+
+    static func play(_ kind: Kind, enabled: Bool) {
+        guard enabled else { return }
+        if let sound = NSSound(named: NSSound.Name(kind.soundName)) {
+            sound.play()
+        } else {
+            NSSound.beep()
+        }
+    }
+}
+
 // MARK: - Sparkle (GitHub Releases appcast, auto-update on)
 
 @MainActor
