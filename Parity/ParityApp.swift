@@ -102,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Keep Running")
         alert.addButton(withTitle: "Pause and Quit")
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn {
+        if Diagnostics.runModal(alert) == .alertSecondButtonReturn {
             model.pauseBackupSync()
             return .terminateNow
         }

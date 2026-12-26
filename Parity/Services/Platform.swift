@@ -279,6 +279,42 @@ enum Diagnostics {
         SentrySDK.capture(error: error) { scope in scope.setTag(value: context, key: "operation") }
     }
 
+    /// Reports only an error's domain and code, plus the underlying error's. File errors carry the
+    /// path in their description and userInfo, and folder names are client and shoot names.
+    static func captureCode(of error: Error, context: String) {
+        guard SentrySDK.isEnabled else { return }
+        let full = error as NSError
+        SentrySDK.capture(error: NSError(domain: full.domain, code: full.code)) { scope in
+            scope.setTag(value: context, key: "operation")
+            if let cause = full.userInfo[NSUnderlyingErrorKey] as? NSError {
+                scope.setTag(value: "\(cause.domain) \(cause.code)", key: "underlying_error")
+            }
+        }
+    }
+
+    /// Open modals, counted because one can open over another (quitting while an alert is up).
+    @MainActor private static var openModals = 0
+
+    /// Shows an alert or file panel. A modal holds the main thread until it's answered, which Sentry
+    /// would report as an app hang, so hang tracking is paused until the last one closes.
+    @MainActor @discardableResult static func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        pausingHangTracking { alert.runModal() }
+    }
+
+    @MainActor @discardableResult static func runModal(_ panel: NSSavePanel) -> NSApplication.ModalResponse {
+        pausingHangTracking { panel.runModal() }
+    }
+
+    @MainActor private static func pausingHangTracking<T>(_ body: () -> T) -> T {
+        if openModals == 0 { SentrySDK.pauseAppHangTracking() }
+        openModals += 1
+        defer {
+            openModals -= 1
+            if openModals == 0 { SentrySDK.resumeAppHangTracking() }
+        }
+        return body()
+    }
+
     static func breadcrumb(_ message: String, category: String = "parity") {
         guard SentrySDK.isEnabled else { return }
         let b = Breadcrumb(level: .info, category: category)

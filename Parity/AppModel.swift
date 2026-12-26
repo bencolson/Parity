@@ -1557,6 +1557,7 @@ final class AppModel {
                 do {
                     try FileManager.default.createDirectory(at: suggestion.backupSession.url, withIntermediateDirectories: true)
                 } catch {
+                    Diagnostics.captureCode(of: error, context: "create-backup-folder")
                     Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
                     return
                 }
@@ -1688,7 +1689,7 @@ final class AppModel {
         panel.prompt = "Add Backup"
         panel.message = "Choose a drive or folder for the backup of \(session.name). Parity uses the “\(session.name)” folder inside it."
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard Diagnostics.runModal(panel) == .OK, let url = panel.url else { return }
         Task { await addBackupDestination(for: session, in: url) }
     }
 
@@ -1707,6 +1708,7 @@ final class AppModel {
             do {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
             } catch {
+                Diagnostics.captureCode(of: error, context: "create-backup-folder")
                 Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
                 return
             }
@@ -1742,7 +1744,7 @@ final class AppModel {
             alert.informativeText = "It protects against files being changed or deleted by mistake, but not against the drive failing, being lost or being damaged. For a real backup, use a separate drive."
             alert.addButton(withTitle: "Add Anyway")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+            guard Diagnostics.runModal(alert) == .alertFirstButtonReturn else { return nil }
         }
         if let mode = settings.defaultNewBackupMode { return mode }
 
@@ -1763,7 +1765,7 @@ final class AppModel {
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Use this for new backup drives"
         let mode: BackupSyncMode
-        switch alert.runModal() {
+        switch Diagnostics.runModal(alert) {
         case .alertFirstButtonReturn: mode = .sync
         case .alertSecondButtonReturn: mode = .verifyOnly
         default: return nil
@@ -1776,7 +1778,7 @@ final class AppModel {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
-        alert.runModal()
+        Diagnostics.runModal(alert)
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
@@ -1874,7 +1876,7 @@ final class AppModel {
                 panel.directoryURL = session.url
             }
             NSApp.activate(ignoringOtherApps: true)
-            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard Diagnostics.runModal(panel) == .OK, let url = panel.url else { return }
             do {
                 try markdown.write(to: url, atomically: true, encoding: .utf8)
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -2223,7 +2225,7 @@ final class AppModel {
         panel.prompt = "Add"
         panel.message = "Select a Capture One session or a folder containing sessions."
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK else { return }
+        guard Diagnostics.runModal(panel) == .OK else { return }
         for url in panel.urls where !settings.projectRoots.contains(url) { settings.projectRoots.append(url) }
         Task { await rescanProject() }
     }
