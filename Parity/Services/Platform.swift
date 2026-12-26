@@ -4,6 +4,7 @@ import ServiceManagement
 import UserNotifications
 import Sparkle
 import Sentry
+import ParityCore
 
 // MARK: - Card mounts
 
@@ -259,10 +260,7 @@ enum Diagnostics {
             o.enableAppHangTracking = true
             // Paths contain client and shoot names: scrub them before anything leaves the Mac.
             o.beforeSend = { event in
-                event.user = nil
-                event.serverName = nil
-                event.exceptions?.forEach { e in e.value = e.value.map(scrub) }
-                if let m = event.message { event.message = SentryMessage(formatted: scrub(m.formatted)) }
+                redact(event)
                 return event
             }
             o.beforeBreadcrumb = { crumb in
@@ -274,9 +272,39 @@ enum Diagnostics {
 
     static func stop() { SentrySDK.close() }
 
+    /// Removes anything that could name a client, shoot or file. Sentry copies an error's text and
+    /// userInfo into the exception, its mechanism and a "user info" context. That text can hold bare
+    /// file names, which `scrub` can't recognise, so errors keep only their domain and code.
+    static func redact(_ event: Event) {
+        event.user = nil
+        event.serverName = nil
+        event.context?["user info"] = nil
+        event.exceptions?.forEach { e in
+            // `meta.error` is Sentry's own copy of just the domain and code, which it groups reports by.
+            if let error = e.mechanism?.meta?.error {
+                e.value = "Code: \(error.code)"
+                e.mechanism?.desc = nil
+                e.mechanism?.data = nil
+            } else {
+                e.value = e.value.map(scrub)
+                e.mechanism?.desc = e.mechanism?.desc.map(scrub)
+                // Crashes put the system's crash messages in here, next to addresses and durations.
+                e.mechanism?.data = e.mechanism?.data?.mapValues(scrubStrings)
+            }
+        }
+        if let m = event.message { event.message = SentryMessage(formatted: scrub(m.formatted)) }
+    }
+
     static func capture(_ error: Error, context: String) {
         guard SentrySDK.isEnabled else { return }
-        SentrySDK.capture(error: error) { scope in scope.setTag(value: context, key: "operation") }
+        SentrySDK.capture(error: error) { scope in
+            scope.setTag(value: context, key: "operation")
+            // `redact` drops the message, so keep the system error number, which names nothing.
+            switch error as? ParityError {
+            case .io(_, let code), .sourceIO(_, let code): scope.setTag(value: String(code), key: "errno")
+            default: break
+            }
+        }
     }
 
     /// Reports only an error's domain and code, plus the underlying error's. File errors carry the
@@ -322,7 +350,19 @@ enum Diagnostics {
         SentrySDK.addBreadcrumb(b)
     }
 
+    /// Cuts from the start of a path to the end of the line: names can contain spaces and
+    /// punctuation, so there's no telling where the path stops.
     static func scrub(_ s: String) -> String {
-        s.replacingOccurrences(of: #"(/Users|/Volumes|/private)/[^\s"':,]+"#, with: "<path>", options: .regularExpression)
+        s.replacingOccurrences(of: #"(/Users|/Volumes|/private|/tmp|/var|~)/.*"#, with: "<path>", options: .regularExpression)
+    }
+
+    /// `scrub` for every string inside a value, however deeply nested.
+    private static func scrubStrings(_ value: Any) -> Any {
+        switch value {
+        case let s as String: scrub(s)
+        case let a as [Any]: a.map(scrubStrings)
+        case let d as [String: Any]: d.mapValues(scrubStrings)
+        default: value
+        }
     }
 }
