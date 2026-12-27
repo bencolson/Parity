@@ -114,9 +114,8 @@ public enum TimelineBuilder {
             let f = project.files[i]
             guard let k = f.key, let m = f.metadata, let t = m.cameraTime, dedupe.insert(k).inserted else { continue }
             let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
-            let age = project.scannedAt.timeIntervalSince(f.modified)
             let isInFlightProxy = f.health == .proxyStub && proxyGracePeriod > 0
-                && age <= proxyGracePeriod && age >= -proxyGracePeriod
+                && project.scannedAt.timeIntervalSince(f.modified) <= proxyGracePeriod
             let cov: Coverage
             if f.health == .intact || isInFlightProxy {
                 let id = k.description
@@ -268,8 +267,7 @@ public enum GapDetector {
                       curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
                 if missing == 0 { steps[run.line, default: (0, 0)].single += 1; continue }
                 steps[run.line, default: (0, 0)].jumps += 1
-                let age = project.scannedAt.timeIntervalSince(curr.modified)
-                if gracePeriod > 0, age <= gracePeriod, age >= -gracePeriod { continue }
+                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod { continue }
                 found[run.line, default: []].append(FrameGap(
                     body: run.line.body, label: curr.label,
                     afterCounter: prev.counter, beforeCounter: curr.counter,

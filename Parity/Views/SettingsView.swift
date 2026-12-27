@@ -234,7 +234,7 @@ struct VerificationSettingsView: View {
             } header: {
                 Text("Integrity")
             } footer: {
-                Text("Compares CR3 files byte-for-byte against card copies during card scans. Repaired and recovered files are always verified.")
+                Text("Requires byte-for-byte xxHash64 verification before marking a card Safe to Format, and adds a Verify button on each card. Repaired and recovered files are always verified.")
             }
 
             Section {
@@ -280,7 +280,7 @@ struct VerificationSettingsView: View {
             } header: {
                 Text("Diagnostics")
             } footer: {
-                Text("File and folder names are removed before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
+                Text("File paths and known media or session filenames are stripped before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
             }
         }
         .formStyle(.grouped)

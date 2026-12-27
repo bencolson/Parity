@@ -35,13 +35,13 @@ final class CaptureOneMonitor {
     }
 
     nonisolated static func isCaptureOne(_ app: NSRunningApplication?) -> Bool {
-        guard let app, app.activationPolicy == .regular else { return false }
+        guard let app else { return false }
         let id = app.bundleIdentifier?.lowercased() ?? ""
         return id.contains("captureone") || (app.localizedName ?? "").hasPrefix("Capture One")
     }
 
     static func runningApp() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { isCaptureOne($0) }
+        NSWorkspace.shared.runningApplications.first { isCaptureOne($0) && $0.activationPolicy == .regular }
     }
 
     /// Resolves Capture One's currently open session via AppleScript (asks for Automation permission once).

@@ -123,8 +123,135 @@ struct AdversarialRegressionTests {
         // Next sync plan must NOT schedule an overwrite that destroys the intact backup.
         let p2 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
         #expect(p2.copies.filter(\.isRepair).isEmpty)
-        #expect(p2.preflightWarnings.contains { $0.contains("last synced checksum") })
+        #expect(p2.preflightWarnings.contains { $0.contains("last verified checksum") })
         #expect(try XXHash64.hashFile(backupFile, noCache: true) == originalHash)
+    }
+
+    @Test func otherShootCardCanBeConfirmedWhileEmptySessionCannot() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let sessionURL = tmp.appendingPathComponent("ShootMay", isDirectory: true)
+        try fm.createDirectory(at: sessionURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try Data().write(to: sessionURL.appendingPathComponent("ShootMay.cosessiondb"))
+        let mayFrame = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:10 10:00:00", fileNumber: 1000001, seed: 1))
+        try mayFrame.write(to: sessionURL.appendingPathComponent("Capture/A_0001.CR3"))
+
+        let cardRoot = tmp.appendingPathComponent("OldCard", isDirectory: true)
+        let dcim = cardRoot.appendingPathComponent("DCIM/100EOSR5", isDirectory: true)
+        try fm.createDirectory(at: dcim, withIntermediateDirectories: true)
+        let aprilFrame = SyntheticCR3.make(.init(dateTimeOriginal: "2026:04:01 10:00:00", fileNumber: 1000099, seed: 99))
+        try aprilFrame.write(to: dcim.appendingPathComponent("IMG_0099.CR3"))
+
+        let card = CardRef(id: "card-other-shoot", volumeURL: cardRoot, name: "EOS", capacity: nil, isRemovable: true)
+        let files = CardScanner.scan(card)
+        let project = ProjectScanner.scan(sessions: [SessionRef(url: sessionURL)], store: nil)
+        let report = Reconciler.reconcile(card: card, files: files, project: project)
+
+        // Blocked before explicit confirmation.
+        #expect(!Reconciler.gate(report, resolutions: [:], requireHashVerification: false).isSafe)
+
+        // Confirmed as another shoot -> Safe to Format.
+        let key = try #require(report.items(.ignored).first).resolutionKey(cardID: card.id)
+        #expect(Reconciler.gate(report, resolutions: [key: [.acknowledged]], requireHashVerification: false).isSafe)
+
+        // Empty session stays hard-blocked even if acknowledged.
+        let emptyReport = Reconciler.reconcile(card: card, files: files, project: ProjectSnapshot(sessions: [], files: []))
+        #expect(!Reconciler.gate(emptyReport, resolutions: [key: [.acknowledged]], requireHashVerification: false).isSafe)
+    }
+
+    @Test func thirdPartyBackupMismatchHeldWithoutKnownHashAndRepairedAfterVerify() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primary = tmp.appendingPathComponent("Primary/Shoot", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backup.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let audit = AuditLog(directory: tmp.appendingPathComponent("Audit", isDirectory: true))
+
+        let raw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:01 12:30:00", fileNumber: 1000055, payloadSize: 256 << 10, seed: 55))
+        let pFile = primary.appendingPathComponent("Capture/A_0055.CR3")
+        let bFile = backup.appendingPathComponent("Capture/A_0055.CR3")
+        let old = Date().addingTimeInterval(-120)
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "SSD", syncMode: .sync)
+
+        // Case A: Third-party copy already differs on first check (no manifest & no prior match) -> must hold, not auto-repair.
+        try raw.write(to: pFile)
+        var bad = raw
+        bad[100_000] ^= 0xFF
+        try bad.write(to: bFile)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: pFile.path)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: bFile.path)
+
+        let snapA = ProjectScanner.scan(sessions: [session], store: store)
+        let checkA = BackupVerifier.check(primary: snapA, destination: dest, store: store, verifyHash: true, settleWindow: 0)
+        #expect(checkA.hashMismatchCount == 1)
+        let planA = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(planA.copies.filter(\.isRepair).isEmpty)
+        #expect(planA.preflightWarnings.contains { $0.contains("no prior verified checksum") })
+
+        // Case B: Restore identical third-party copy, verify once (saves known-good hash), then alter backup -> auto-repairs.
+        Thread.sleep(forTimeInterval: 0.02)
+        try raw.write(to: bFile)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: bFile.path)
+        let checkGood = BackupVerifier.check(primary: snapA, destination: dest, store: store, verifyHash: true, settleWindow: 0)
+        #expect(checkGood.hashMismatchCount == 0)
+        #expect(checkGood.hashCheckedCount == 1)
+
+        Thread.sleep(forTimeInterval: 0.02)
+        try bad.write(to: bFile)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: bFile.path)
+        let checkB = BackupVerifier.check(primary: snapA, destination: dest, store: store, verifyHash: true, settleWindow: 0)
+        #expect(checkB.hashMismatchCount == 1)
+
+        let planB = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(planB.copies.filter(\.isRepair).count == 1)
+        let resB = BackupSyncer.execute(plan: planB, store: store, audit: audit)
+        #expect(resB.succeeded)
+        #expect(resB.repairedCount == 1)
+        #expect(try Data(contentsOf: bFile) == raw)
+    }
+
+    // MARK: - #58 Unreadable primary subfolder warns and preserves backup instead of failing whole plan
+
+    @Test func unreadablePrimarySubfolderWarnsPreservesBackupAndSyncsOtherFolders() throws {
+        guard geteuid() != 0 else { return } // root bypasses chmod 000
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primary = tmp.appendingPathComponent("Primary/Shoot", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/Shoot", isDirectory: true)
+        let lockedPrimary = primary.appendingPathComponent("Locked", isDirectory: true)
+        let lockedBackup = backup.appendingPathComponent("Locked", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: lockedPrimary, withIntermediateDirectories: true)
+        try fm.createDirectory(at: lockedBackup, withIntermediateDirectories: true)
+
+        let old = Date().addingTimeInterval(-120)
+        let okFile = primary.appendingPathComponent("Capture/ok.jpg")
+        try Data("ok".utf8).write(to: okFile)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: okFile.path)
+        try Data("secret".utf8).write(to: lockedPrimary.appendingPathComponent("secret.jpg"))
+        try Data("secret".utf8).write(to: lockedBackup.appendingPathComponent("secret.jpg"))
+
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedPrimary.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedPrimary.path) }
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "SSD", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: session, destination: dest, store: nil, policy: BackupSyncPolicy(settleWindow: 0))
+
+        #expect(plan.preflightIssue == nil)
+        #expect(plan.preflightWarnings.contains { $0.contains("Locked") })
+        #expect(plan.copies.map(\.relativePath) == ["Capture/ok.jpg"])
+        #expect(plan.archives.isEmpty)
     }
 
     // MARK: - #59 Resumable checkpoint ctime prevents Frankenstein corruption
@@ -218,6 +345,34 @@ struct AdversarialRegressionTests {
         #expect(plan.backupOnlyCaptureArchives.map(\.relativePath) == ["Capture/Orig_0060.CR3"])
     }
 
+    @Test func settlingPrimaryStubStillProtectsIntactBackupOnlyCopy() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primary = tmp.appendingPathComponent("Primary/Shoot", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backup.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+
+        let raw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:01 13:05:00", fileNumber: 1000061, payloadSize: 64 << 10, seed: 61))
+        let stub = SyntheticCR3.stub(of: raw)
+        let primaryStub = primary.appendingPathComponent("Capture/Renamed_0061.CR3")
+        let backupIntact = backup.appendingPathComponent("Capture/Orig_0061.CR3")
+        try stub.write(to: primaryStub) // mtime = now -> hits settling branch
+        try raw.write(to: backupIntact)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-120)], ofItemAtPath: backupIntact.path)
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "SSD", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 60))
+
+        #expect(plan.skipped.contains { $0.relativePath == "Capture/Renamed_0061.CR3" && $0.reason == .settling })
+        #expect(plan.requiresBackupOnlyConfirmation)
+        #expect(plan.backupOnlyCaptureArchives.map(\.relativePath) == ["Capture/Orig_0061.CR3"])
+    }
+
     // MARK: - #65 AlignedSlabPool deallocates cleanly after close()
 
     @Test func alignedSlabPoolBreaksRetainCycleOnClose() {
@@ -300,6 +455,51 @@ struct AdversarialRegressionTests {
         #expect(!fm.fileExists(atPath: backup.appendingPathComponent("Capture/Shot_001.CR3").path))
         let captureContents = try fm.contentsOfDirectory(atPath: backup.appendingPathComponent("Capture").path)
         #expect(!captureContents.contains { $0.hasSuffix(".parity-stage") })
+    }
+
+    @Test func caseOnlyFolderRenameConvergesInOneSync() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        // Only meaningful on a case-insensitive filesystem (default macOS APFS).
+        let probe = BackupVolumeProfile.probe(at: tmp)
+        guard !probe.isCaseSensitive else { return }
+
+        let fm = FileManager.default
+        let primary = tmp.appendingPathComponent("Primary/Shoot", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Output/Day1"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backup.appendingPathComponent("Output/day1"), withIntermediateDirectories: true)
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let audit = AuditLog(directory: tmp.appendingPathComponent("Audit", isDirectory: true))
+
+        let old = Date().addingTimeInterval(-120)
+        let payload = Data("exported-image".utf8)
+        let pFile = primary.appendingPathComponent("Output/Day1/a.jpg")
+        let bFile = backup.appendingPathComponent("Output/day1/a.jpg")
+        try payload.write(to: pFile)
+        try payload.write(to: bFile)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: pFile.path)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: bFile.path)
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "SSD", syncMode: .sync)
+
+        let p1 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(p1.moves.count == 1)
+        #expect(p1.moves[0].isCaseOnlyRename)
+
+        let res1 = BackupSyncer.execute(plan: p1, store: store, audit: audit)
+        #expect(res1.succeeded)
+        #expect(res1.movedCount == 1)
+
+        let dirs = try fm.contentsOfDirectory(atPath: backup.appendingPathComponent("Output").path)
+        #expect(dirs.contains("Day1"))
+        #expect(!dirs.contains("day1"))
+
+        let p2 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(p2.moves.isEmpty)
+        #expect(p2.copies.isEmpty)
+        #expect(p2.archives.isEmpty)
     }
 
     // MARK: - #70 Symlink escape on backup destination is rejected
@@ -398,6 +598,29 @@ struct AdversarialRegressionTests {
         #expect(missing.plan?.neighborFolder == "Capture/LookA")
     }
 
+    @Test func cr3ZeroFilledTailFlaggedCorruptWhileIsolatedZeroBlockStaysIntact() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let intact = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:01 15:30:00", fileNumber: 1000072, payloadSize: 2 << 20, seed: 72))
+
+        // Variant A: zero the last 4% (only the 0.98 sample hits in the initial 10-point pass, then neighbor probe confirms zero run).
+        var tailZeroed = intact
+        let tailLen = tailZeroed.count / 25
+        tailZeroed.replaceSubrange((tailZeroed.count - tailLen)..<tailZeroed.count, with: Data(count: tailLen))
+        let tailURL = tmp.appendingPathComponent("tail_zero.CR3")
+        try tailZeroed.write(to: tailURL)
+        #expect(try CR3Inspector.inspect(url: tailURL).health == .corrupt)
+
+        // Variant B: zero only a single isolated 4 KB block at the 50% sample offset -> stays intact.
+        var oneBlockZeroed = intact
+        let midOff = Int((UInt64(Double(oneBlockZeroed.count) * 0.5)) & ~4095)
+        oneBlockZeroed.replaceSubrange(midOff..<(midOff + 4096), with: Data(count: 4096))
+        let oneBlockURL = tmp.appendingPathComponent("one_zero_block.CR3")
+        try oneBlockZeroed.write(to: oneBlockURL)
+        #expect(try CR3Inspector.inspect(url: oneBlockURL).health == .intact)
+    }
+
     // MARK: - #74 WrapNotes non-CR3 mismatch never prints "intact ()" & applyingLiveDestinations drops removed
 
     @Test func wrapNotesReportsNonCR3MismatchAndLiveDestinationsFiltersRemoved() {
@@ -456,5 +679,19 @@ struct AdversarialRegressionTests {
         base.skipsVerification = true
         let applied = IoTuningOverrides(slabBytes: 4 << 20).applied(to: base)
         #expect(applied.skipsVerification)
+    }
+
+    @Test func backupFolderDoesNotSelectAnotherShootsSession() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let otherShoot = tmp.appendingPathComponent("OtherShoot", isDirectory: true)
+        try fm.createDirectory(at: otherShoot, withIntermediateDirectories: true)
+        try Data().write(to: otherShoot.appendingPathComponent("OtherShoot.cosessiondb"))
+
+        let myShoot = SessionRef(url: tmp.appendingPathComponent("MyShoot", isDirectory: true))
+        let picked = BackupDiscovery.backupFolder(for: myShoot, in: otherShoot)
+        #expect(picked.standardizedFileURL == otherShoot.appendingPathComponent("MyShoot", isDirectory: true).standardizedFileURL)
     }
 }

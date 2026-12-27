@@ -789,17 +789,20 @@ public enum BackupPlanner {
             return caseSensitive ? nfc : nfc.lowercased()
         }
 
-        // 7. Scan primary tree (detecting case/Unicode collisions, enumerator errors, and filesystem incompatibilities).
+        // 7. Scan primary tree (detecting case/Unicode collisions, unreadable folders, and filesystem incompatibilities).
         var primaryEntries: [String: FileEntry] = [:] // canonicalKey -> FileEntry
         var skipped: [BackupSyncPlan.SkippedItem] = []
         var skippedPrimaryFrameKeys = Set<String>()
         var incompatiblePaths: [String] = []
+        var unreadablePrimaryPrefixes: [String] = []
         var preflightWarnings: [String] = []
         if let readErr = scanPrimary(
             root: primaryRoot, store: store, policy: policy, sourceProfile: sourceProfile, profile: profile, now: now,
             canonicalKey: canonicalKey, entries: &primaryEntries, skipped: &skipped,
             skippedPrimaryFrameKeys: &skippedPrimaryFrameKeys,
-            incompatiblePaths: &incompatiblePaths
+            incompatiblePaths: &incompatiblePaths,
+            unreadablePrefixes: &unreadablePrimaryPrefixes,
+            warnings: &preflightWarnings
         ) {
             return fail(.permissionDenied(readErr), srcProfile: sourceProfile, profile: profile)
         }
@@ -813,7 +816,8 @@ public enum BackupPlanner {
         if dstExists {
             if let readErr = scanDestination(
                 root: backupRoot, store: store, primaryTopLevelNames: primaryTopLevelNames,
-                canonicalKey: canonicalKey, entries: &dstEntries, tempFiles: &staleTemps
+                canonicalKey: canonicalKey, entries: &dstEntries, tempFiles: &staleTemps,
+                warnings: &preflightWarnings
             ) {
                 return fail(.permissionDenied(readErr), srcProfile: sourceProfile, profile: profile)
             }
@@ -830,13 +834,14 @@ public enum BackupPlanner {
         let manifest = store?.backupManifest(destinationID: destination.id) ?? [:]
         let frameChecks = store?.backupHashes(destinationID: destination.id) ?? [:]
         let fileChecks = store?.backupFileChecks(destinationID: destination.id) ?? [:]
-        /// True when a checksum comparison found this backup copy differs from the session copy and
-        /// neither file has changed since: it was altered without its size or date changing.
-        func hasKnownMismatch(_ src: FileEntry, _ dst: FileEntry) -> Bool {
+        /// Returns the current mismatch record when a checksum comparison found this backup copy differs
+        /// from the session copy and neither file has changed since (altered without size/date changing).
+        func knownMismatchRecord(_ src: FileEntry, _ dst: FileEntry) -> BackupHashRecord? {
             let record = src.isCR3 ? src.frameKey.flatMap { frameChecks[$0] } : fileChecks[src.relativePath]
             guard let record, !record.matched,
-                  let ps = FileStamp.of(src.url), let bs = FileStamp.of(dst.url) else { return false }
-            return record.isCurrent(primary: ps, backup: bs)
+                  let ps = FileStamp.of(src.url), let bs = FileStamp.of(dst.url),
+                  record.isCurrent(primary: ps, backup: bs) else { return nil }
+            return record
         }
         var activePartialPaths = Set<String>()
 
@@ -876,17 +881,28 @@ public enum BackupPlanner {
                 } else {
                     needsUpdate = src.size != dst.size || abs(src.mtime - dst.mtime) > effectiveTolerance
                 }
-                var isRepair = !needsUpdate && !src.isSQLiteSessionDB && hasKnownMismatch(src, dst)
-                // Guard against self-healing overwriting an intact backup with a silently corrupted primary:
-                // if the backup still matches the last synced `xxh64` in `backup_manifest` and the primary
-                // diverged, keep the intact backup copy and warn instead of overwriting it.
-                if isRepair, let knownHash = manifest[src.relativePath]?.xxh64,
-                   let backupHash = try? XXHash64.hashFile(dst.url, noCache: true).hex16,
-                   backupHash == knownHash,
-                   let primaryHash = try? XXHash64.hashFile(src.url, noCache: true).hex16,
-                   primaryHash != knownHash {
-                    isRepair = false
-                    preflightWarnings.append("\(src.relativePath): primary copy no longer matches its last synced checksum while the backup copy still matches; backup copy was left untouched.")
+                var isRepair = false
+                if !needsUpdate && !src.isSQLiteSessionDB, let mismatch = knownMismatchRecord(src, dst) {
+                    // Self-healing guard: only overwrite the backup copy automatically when a prior
+                    // known-good checksum (from sync manifest or a prior verified match) proves the
+                    // primary still matches it and the backup diverged. Otherwise hold the copy and warn
+                    // so a corrupted primary or unverified third-party copy is never silently overwritten.
+                    if let knownHash = manifest[src.relativePath]?.xxh64 ?? mismatch.xxh64 {
+                        if let primaryHash = try? XXHash64.hashFile(src.url, noCache: true).hex16,
+                           let backupHash = try? XXHash64.hashFile(dst.url, noCache: true).hex16 {
+                            if primaryHash == knownHash && backupHash != knownHash {
+                                isRepair = true
+                            } else if backupHash == knownHash && primaryHash != knownHash {
+                                preflightWarnings.append("\(src.relativePath): primary copy no longer matches its last verified checksum while the backup copy still matches; backup copy was left untouched.")
+                            } else {
+                                preflightWarnings.append("\(src.relativePath): primary and backup copies differ and neither matches the last verified checksum; backup copy was left untouched.")
+                            }
+                        } else {
+                            preflightWarnings.append("\(src.relativePath): could not re-read copies to determine which side diverged; backup copy was left untouched.")
+                        }
+                    } else {
+                        preflightWarnings.append("\(src.relativePath): primary and backup copies differ with no prior verified checksum; backup copy was left untouched.")
+                    }
                 }
                 if needsUpdate || isRepair {
                     let dstURL = backupRoot.appendingPathComponent(src.relativePath)
@@ -916,6 +932,7 @@ public enum BackupPlanner {
 
         for (key, dst) in dstEntries where primaryEntries[key] == nil {
             if skippedKeys.contains(key) { continue }
+            if unreadablePrimaryPrefixes.contains(where: { key == $0 || key.hasPrefix($0 + "/") }) { continue }
             let comps = dst.relativePath.split(separator: "/").map(String.init)
             if BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: comps, primaryTopLevelNames: primaryTopLevelNames) {
                 continue
@@ -976,30 +993,38 @@ public enum BackupPlanner {
 
         if !remainingPrimaries.isEmpty && !remainingOrphans.isEmpty {
             // B1: Inode match via manifest (instant when file was renamed/moved on primary).
-            var orphanByInode: [UInt64: [FileEntry]] = [:]
-            for o in remainingOrphans {
-                if let inode = manifest[o.relativePath]?.primaryInode {
-                    orphanByInode[inode, default: []].append(o)
+            // Require persistent source inodes and matching mtime so a renamed + mid-file-edited file
+            // isn't blindly moved without checking its contents.
+            if sourceProfile.supportsPersistentInodes {
+                var orphanByInode: [UInt64: [FileEntry]] = [:]
+                for o in remainingOrphans {
+                    if let inode = manifest[o.relativePath]?.primaryInode {
+                        orphanByInode[inode, default: []].append(o)
+                    }
                 }
-            }
-            for src in remainingPrimaries {
-                guard let inode = src.inode, let candidates = orphanByInode[inode] else { continue }
-                if let orphan = candidates.first(where: { !matchedOrphanKeys.contains($0.canonicalKey) && $0.size == src.size }),
-                   quickHashesMatch(src.url, orphan.url, size: src.size) {
-                    matchedPrimaryKeys.insert(src.canonicalKey)
-                    matchedOrphanKeys.insert(orphan.canonicalKey)
-                    moves.append(BackupSyncPlan.MoveItem(
-                        fromRelativePath: orphan.relativePath,
-                        toRelativePath: src.relativePath,
-                        sourceURL: src.url,
-                        fromDestinationURL: orphan.url,
-                        toDestinationURL: backupRoot.appendingPathComponent(src.relativePath),
-                        size: src.size,
-                        sourceMtime: src.mtime,
-                        sourceInode: src.inode,
-                        frameKey: nil,
-                        isCaseOnlyRename: false
-                    ))
+                for src in remainingPrimaries {
+                    guard let inode = src.inode, let candidates = orphanByInode[inode] else { continue }
+                    if let orphan = candidates.first(where: {
+                        !matchedOrphanKeys.contains($0.canonicalKey)
+                            && $0.size == src.size
+                            && abs($0.mtime - src.mtime) <= effectiveTolerance
+                    }),
+                       quickHashesMatch(src.url, orphan.url, size: src.size) {
+                        matchedPrimaryKeys.insert(src.canonicalKey)
+                        matchedOrphanKeys.insert(orphan.canonicalKey)
+                        moves.append(BackupSyncPlan.MoveItem(
+                            fromRelativePath: orphan.relativePath,
+                            toRelativePath: src.relativePath,
+                            sourceURL: src.url,
+                            fromDestinationURL: orphan.url,
+                            toDestinationURL: backupRoot.appendingPathComponent(src.relativePath),
+                            size: src.size,
+                            sourceMtime: src.mtime,
+                            sourceInode: src.inode,
+                            frameKey: nil,
+                            isCaseOnlyRename: false
+                        ))
+                    }
                 }
             }
 
@@ -1167,18 +1192,40 @@ public enum BackupPlanner {
         entries: inout [String: FileEntry],
         skipped: inout [BackupSyncPlan.SkippedItem],
         skippedPrimaryFrameKeys: inout Set<String>,
-        incompatiblePaths: inout [String]
+        incompatiblePaths: inout [String],
+        unreadablePrefixes: inout [String],
+        warnings: inout [String]
     ) -> String? {
         let rootParts = root.pathComponents
         let fm = FileManager.default
-        var readError: String?
+        do {
+            _ = try fm.contentsOfDirectory(atPath: root.path)
+        } catch {
+            return "Could not open session folder for reading: \(error.localizedDescription)"
+        }
+        var fatalReadError: String?
+        var localUnreadableRelPaths: [String] = []
+        var localWarnings: [String] = []
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: scanKeys,
             options: [.skipsPackageDescendants],
             errorHandler: { url, error in
-                readError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
-                return false
+                let std = url.standardizedFileURL
+                if std == root.standardizedFileURL || BackupVolumeCheck.mountedVolume(for: root) == nil {
+                    fatalReadError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+                    return false
+                }
+                let parts = std.pathComponents
+                if parts.starts(with: rootParts), parts.count > rootParts.count {
+                    let relPath = Array(parts.dropFirst(rootParts.count)).joined(separator: "/")
+                    localUnreadableRelPaths.append(relPath)
+                    localWarnings.append("Skipped unreadable folder '\(relPath)' on session drive (backup copies under it were left untouched): \(error.localizedDescription)")
+                } else {
+                    fatalReadError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+                    return false
+                }
+                return true
             }
         ) else { return "Could not open session folder for reading." }
 
@@ -1213,7 +1260,8 @@ public enum BackupPlanner {
 
             // Skip offline/dataless cloud placeholders without forcing a download.
             if ProjectScanner.isDataless(url) {
-                if isCR3, let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), let fk = cached.key?.description {
+                if isCR3, let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime),
+                   cached.header != .crxpStub, cached.health == .intact, let fk = cached.key?.description {
                     skippedPrimaryFrameKeys.insert(fk)
                 }
                 skipped.append(.init(relativePath: relPath, reason: .offlinePlaceholder))
@@ -1226,9 +1274,13 @@ public enum BackupPlanner {
             let age = now.timeIntervalSince1970 - mtime
             if !isDB, policy.settleWindow > 0, age < policy.settleWindow, age > -policy.settleWindow {
                 if isCR3 {
-                    if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime), let fk = cached.key?.description {
+                    // Only mask backup-only status when the settling primary copy is already an intact CR3;
+                    // a settling `crxp` stub must never hide an intact backup-only original.
+                    if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime),
+                       cached.header != .crxpStub, cached.health == .intact, let fk = cached.key?.description {
                         skippedPrimaryFrameKeys.insert(fk)
-                    } else if let ins = try? CR3Inspector.inspect(url: url), let fk = ins.key?.description {
+                    } else if let ins = try? CR3Inspector.inspect(url: url),
+                              ins.health == .intact, let fk = ins.key?.description {
                         skippedPrimaryFrameKeys.insert(fk)
                     }
                 }
@@ -1342,7 +1394,9 @@ public enum BackupPlanner {
                 store?.storeInspections(toCache)
             }
         }
-        return readError
+        unreadablePrefixes.append(contentsOf: localUnreadableRelPaths.map(canonicalKey))
+        warnings.append(contentsOf: localWarnings)
+        return fatalReadError
     }
 
     private struct PendingCR3: Sendable {
@@ -1426,17 +1480,30 @@ public enum BackupPlanner {
         primaryTopLevelNames: Set<String>,
         canonicalKey: (String) -> String,
         entries: inout [String: FileEntry],
-        tempFiles: inout [URL]
+        tempFiles: inout [URL],
+        warnings: inout [String]
     ) -> String? {
         let rootParts = root.pathComponents
         let fm = FileManager.default
-        var readError: String?
+        var fatalReadError: String?
+        var localWarnings: [String] = []
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: scanKeys,
             options: [.skipsPackageDescendants],
             errorHandler: { url, error in
-                readError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+                let std = url.standardizedFileURL
+                if std == root.standardizedFileURL || BackupVolumeCheck.mountedVolume(for: root) == nil {
+                    fatalReadError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+                    return false
+                }
+                let parts = std.pathComponents
+                if parts.starts(with: rootParts), parts.count > rootParts.count {
+                    let relPath = Array(parts.dropFirst(rootParts.count)).joined(separator: "/")
+                    localWarnings.append("Skipped unreadable folder '\(relPath)' on backup drive: \(error.localizedDescription)")
+                    return true
+                }
+                fatalReadError = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
                 return false
             }
         ) else { return "Could not open backup folder for reading." }
@@ -1493,7 +1560,8 @@ public enum BackupPlanner {
                 archivePath: archivePath
             )
         }
-        return readError
+        warnings.append(contentsOf: localWarnings)
+        return fatalReadError
     }
 
     private static func fileInode(_ url: URL) -> UInt64? {
@@ -1823,6 +1891,86 @@ public enum BackupSyncer {
             }
             let toKeys = Set(plan.moves.map { key($0.toRelativePath) })
             let existingManifest = store?.backupManifest(destinationID: plan.destination.id) ?? [:]
+
+            // On case-insensitive destinations, renaming a parent folder in case only (`Output/day1` -> `Output/Day1`)
+            // cannot be done by `createDirectory(Output/Day1)` + file moves, because the existing `Output/day1`
+            // directory keeps its old spelling and the next sync would emit the same case-only move forever.
+            // Rename any case-changed parent directories top-down through a temporary staging name first.
+            var failedDirRenameKeys = Set<String>()
+            if !destCaseSensitive {
+                struct DirCaseRename {
+                    let depth: Int
+                    let canonicalFull: String
+                    let parentComponents: [String]
+                    let fromComponent: String
+                    let toComponent: String
+                }
+                var dirRenamesByKey: [String: DirCaseRename] = [:]
+                for m in plan.moves {
+                    let fromDirs = Array(m.fromRelativePath.split(separator: "/").map(String.init).dropLast())
+                    let toDirs = Array(m.toRelativePath.split(separator: "/").map(String.init).dropLast())
+                    let common = min(fromDirs.count, toDirs.count)
+                    for d in 0..<common {
+                        let fc = fromDirs[d].precomposedStringWithCanonicalMapping
+                        let tc = toDirs[d].precomposedStringWithCanonicalMapping
+                        guard fc.lowercased() == tc.lowercased() else { break }
+                        if fc != tc {
+                            let canonicalFull = toDirs[0...d].map { $0.precomposedStringWithCanonicalMapping.lowercased() }.joined(separator: "/")
+                            if dirRenamesByKey[canonicalFull] == nil {
+                                dirRenamesByKey[canonicalFull] = DirCaseRename(
+                                    depth: d,
+                                    canonicalFull: canonicalFull,
+                                    parentComponents: Array(toDirs[0..<d]),
+                                    fromComponent: fromDirs[d],
+                                    toComponent: toDirs[d]
+                                )
+                            }
+                        }
+                    }
+                }
+                for dr in dirRenamesByKey.values.sorted(by: { ($0.depth, $0.canonicalFull) < ($1.depth, $1.canonicalFull) }) {
+                    if stopped() {
+                        result.interrupted = true; result.finishedAt = Date(); return result
+                    }
+                    var parentURL = backupRoot
+                    for c in dr.parentComponents { parentURL = parentURL.appendingPathComponent(c, isDirectory: true) }
+                    let oldDirURL = parentURL.appendingPathComponent(dr.fromComponent, isDirectory: true)
+                    let newDirURL = parentURL.appendingPathComponent(dr.toComponent, isDirectory: true)
+                    let stageDirURL = parentURL.appendingPathComponent(".\(dr.fromComponent).\(UUID().uuidString.prefix(8))\(BackupExclusions.stagedMoveSuffix)", isDirectory: true)
+                    guard fm.fileExists(atPath: oldDirURL.path) else { continue }
+                    do {
+                        try ensureInsideRoot(newDirURL, root: backupRoot)
+                        try fm.moveItem(at: oldDirURL, to: stageDirURL)
+                        do {
+                            try fm.moveItem(at: stageDirURL, to: newDirURL)
+                            let parentRel = dr.parentComponents.joined(separator: "/")
+                            if !parentRel.isEmpty { noteTouchedParent("\(parentRel)/\(dr.toComponent)", newDirURL) }
+                        } catch {
+                            try? fm.moveItem(at: stageDirURL, to: oldDirURL)
+                            throw error
+                        }
+                    } catch {
+                        failedDirRenameKeys.insert(dr.canonicalFull)
+                        if checkDisconnected(error) { result.disconnected = true; result.finishedAt = Date(); return result }
+                        let rel = (dr.parentComponents + [dr.toComponent]).joined(separator: "/")
+                        result.errors.append("\(rel): Couldn't rename backup folder. \(error.localizedDescription)")
+                    }
+                }
+            }
+
+            func isHandledByDirRenameOnly(_ m: BackupSyncPlan.MoveItem) -> Bool {
+                guard !destCaseSensitive, m.isCaseOnlyRename else { return false }
+                let fromName = m.fromDestinationURL.lastPathComponent.precomposedStringWithCanonicalMapping
+                let toName = m.toDestinationURL.lastPathComponent.precomposedStringWithCanonicalMapping
+                guard fromName == toName else { return false }
+                let dirComps = Array(m.toRelativePath.split(separator: "/").map(String.init).dropLast())
+                for d in 0..<dirComps.count {
+                    let canonicalPrefix = dirComps[0...d].map { $0.precomposedStringWithCanonicalMapping.lowercased() }.joined(separator: "/")
+                    if failedDirRenameKeys.contains(canonicalPrefix) { return false }
+                }
+                return fm.fileExists(atPath: m.toDestinationURL.path)
+            }
+
             var stagedPaths: [Int: URL] = [:]
 
             // Put every staged file back at its original path (used when the run stops mid-stage).
@@ -1841,6 +1989,7 @@ public enum BackupSyncer {
                     rollbackStaged(from: 0)
                     result.interrupted = true; result.finishedAt = Date(); return result
                 }
+                if isHandledByDirRenameOnly(m) { continue }
                 let needsStage = m.isCaseOnlyRename || toKeys.contains(key(m.fromRelativePath))
                 if needsStage && fm.fileExists(atPath: m.fromDestinationURL.path) {
                     let stageURL = m.fromDestinationURL.deletingLastPathComponent()
@@ -1863,6 +2012,22 @@ public enum BackupSyncer {
                     rollbackStaged(from: i)
                     result.interrupted = true
                     break
+                }
+                if isHandledByDirRenameOnly(m) {
+                    noteTouchedParent(m.toRelativePath, m.toDestinationURL)
+                    result.movedCount += 1
+                    addProgressFiles(1)
+                    manifestRemoves.append(m.fromRelativePath)
+                    manifestAdds.append(BackupManifestRecord(
+                        relativePath: m.toRelativePath, size: m.size, mtime: m.sourceMtime,
+                        xxh64: existingManifest[m.fromRelativePath]?.xxh64,
+                        primaryInode: m.sourceInode, frameKey: m.frameKey
+                    ))
+                    audit?.append(.init(action: "backup-move", source: m.fromDestinationURL.path,
+                                        destination: m.toDestinationURL.path, frameKey: m.frameKey,
+                                        note: "dest=\(plan.destination.volumeName)"))
+                    emit("Moving renamed files", m.toRelativePath)
+                    continue
                 }
                 let currentSource = stagedPaths[i] ?? m.fromDestinationURL
                 guard fm.fileExists(atPath: currentSource.path) else { continue }
@@ -1933,7 +2098,7 @@ public enum BackupSyncer {
                 relativePath: c.item.relativePath, size: c.item.sourceSize, mtime: c.item.sourceMtime,
                 xxh64: c.hash.hex16, primaryInode: c.item.sourceInode, frameKey: c.item.frameKey
             ))
-            if !tuning.skipsVerification, let record = verifiedCopyRecord(for: c.item, expectedSourceStamp: c.sourceStamp) {
+            if !tuning.skipsVerification, let record = verifiedCopyRecord(for: c.item, expectedSourceStamp: c.sourceStamp, xxh64: c.hash.hex16) {
                 if c.item.isCR3, let fk = c.item.frameKey {
                     hashBatch[fk] = record
                 } else {
@@ -2863,7 +3028,7 @@ public enum BackupSyncer {
                                     relativePath: relPath, size: srcSize, mtime: srcMtime,
                                     xxh64: expectedHash.hex16, primaryInode: lane.item.sourceInode, frameKey: lane.item.frameKey
                                 )])
-                                if !lane.tuning.skipsVerification, let record = verifiedCopyRecord(for: lane.item, expectedSourceStamp: readStamp) {
+                                if !lane.tuning.skipsVerification, let record = verifiedCopyRecord(for: lane.item, expectedSourceStamp: readStamp, xxh64: expectedHash.hex16) {
                                     if lane.item.isCR3, let fk = lane.item.frameKey {
                                         store?.recordBackupHashes(destinationID: id, [fk: record])
                                     } else {
@@ -3092,6 +3257,7 @@ public enum BackupSyncer {
     static func verifiedCopyRecord(
         for item: BackupSyncPlan.CopyItem,
         expectedSourceStamp: FileStamp? = nil,
+        xxh64: String? = nil,
         at: Date = Date()
     ) -> BackupHashRecord? {
         guard !item.isSQLiteSessionDB,
@@ -3101,7 +3267,7 @@ public enum BackupSyncer {
            !(ps.size == expected.size && FileStamp.same(ps.mtime, expected.mtime) && FileStamp.same(ps.ctime, expected.ctime)) {
             return nil
         }
-        return BackupHashRecord(primary: ps, backup: bs, at: at, matched: true)
+        return BackupHashRecord(primary: ps, backup: bs, at: at, matched: true, xxh64: xxh64)
     }
 
     // MARK: Path B — Small-File Cached Staging Copy

@@ -13,7 +13,7 @@ Parity reads memory cards and writes into Capture One sessions, so the most seri
 - delete, overwrite or corrupt photos on a card or in a session
 - report a card as Safe to Format when it isn't
 - tamper with or bypass update signature checks (Sparkle)
-- send file names, paths or other personal data off the Mac when diagnostics are meant to strip them
+- send file paths, media/session filenames, or other personal data off the Mac when diagnostics are meant to strip them
 
 ## Supported versions
 

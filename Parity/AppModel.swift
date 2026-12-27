@@ -2020,7 +2020,10 @@ final class AppModel {
     /// Runs `work` for each item off the main thread with progress, then rescans.
     private func run(_ card: CardModel, label: String, items: [CardItem],
                      _ work: @escaping @Sendable (Operator, CardItem, String) throws -> OperationRecord?) async -> [OperationRecord] {
-        guard let op, !items.isEmpty else { return [] }
+        guard let op, !items.isEmpty else {
+            card.phase = .ready
+            return []
+        }
         card.phase = .working(label: label, done: 0, total: items.count)
         let cardID = card.ref.id
         let (records, errors) = await Task.detached(priority: .userInitiated) { () -> ([OperationRecord], [String]) in
@@ -2169,7 +2172,23 @@ final class AppModel {
     /// Clears verified frames and skipped frames, so the card can return to the camera empty.
     func deleteVerified(_ card: CardModel, items snapshot: [CardItem]? = nil) {
         guard !card.isBusy else { return }
-        let toDelete = snapshot ?? (deletableItems(card) + skippedItems(card))
+        let liveClearable = deletableItems(card) + skippedItems(card)
+        let toDelete: [CardItem]
+        if let snapshot {
+            let liveByID = Dictionary(uniqueKeysWithValues: liveClearable.map { ($0.id, $0) })
+            let matched = snapshot.compactMap { snap -> CardItem? in
+                guard let live = liveByID[snap.id], live.verdict == snap.verdict else { return nil }
+                if snap.verdict == .missing, !isResolved(live, .skipped, cardID: card.id) { return nil }
+                return live
+            }
+            guard matched.count == snapshot.count else {
+                card.lastResult = "Card status changed while confirming — review and try again."
+                return
+            }
+            toDelete = matched
+        } else {
+            toDelete = liveClearable
+        }
         let total = toDelete.count
         guard total > 0 else { return }
         card.phase = .working(label: "Clearing card", done: 0, total: total)
@@ -2192,7 +2211,22 @@ final class AppModel {
 
     func deleteOtherShoots(_ card: CardModel, items snapshot: [CardItem]? = nil) {
         guard !card.isBusy else { return }
-        let items = snapshot ?? otherShootItems(card)
+        let liveOthers = otherShootItems(card)
+        let items: [CardItem]
+        if let snapshot {
+            let liveByID = Dictionary(uniqueKeysWithValues: liveOthers.map { ($0.id, $0) })
+            let matched = snapshot.compactMap { snap -> CardItem? in
+                guard let live = liveByID[snap.id], live.verdict == .ignored else { return nil }
+                return live
+            }
+            guard matched.count == snapshot.count else {
+                card.lastResult = "Card status changed while confirming — review and try again."
+                return
+            }
+            items = matched
+        } else {
+            items = liveOthers
+        }
         guard !items.isEmpty else { return }
         card.phase = .working(label: "Removing other shoots", done: 0, total: items.count)
         card.lastRecoveredURLs = []

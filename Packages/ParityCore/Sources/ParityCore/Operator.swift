@@ -351,21 +351,18 @@ public final class Operator: Sendable {
         guard err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL else {
             throw ParityError.io(label, err)
         }
-        // Fallback 1: atomic hard-link + unlink on filesystems that support link(2).
-        if link(tmp.path, dst.path) == 0 {
-            unlink(tmp.path)
-            return
-        }
-        let linkErr = errno
-        guard linkErr == ENOTSUP || linkErr == EOPNOTSUPP || linkErr == EPERM || linkErr == EINVAL else {
-            throw ParityError.io(label, linkErr)
-        }
-        // Fallback 2 (exFAT / SMB without hard links): verify destination doesn't exist, then rename.
-        if FileManager.default.fileExists(atPath: dst.path) {
-            throw ParityError.io(label, EEXIST)
-        }
-        guard rename(tmp.path, dst.path) == 0 else {
+        // Fallback for filesystems without RENAME_EXCL (e.g. exFAT, FAT32, SMB/NFS):
+        // atomically claim the final name with O_CREAT|O_EXCL so we can never overwrite an
+        // existing file, then rename the verified temp file over the empty placeholder.
+        let fd = open(dst.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
             throw ParityError.io(label, errno)
+        }
+        close(fd)
+        guard rename(tmp.path, dst.path) == 0 else {
+            let renameErr = errno
+            unlink(dst.path)
+            throw ParityError.io(label, renameErr)
         }
     }
 

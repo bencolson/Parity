@@ -219,7 +219,10 @@ public enum Reconciler {
         if r.sessionFrameCount == 0 && ignored > 0 {
             blockers.append("No frames in the active session to compare this card against")
         } else if ignored > 0 && inSession == 0 && r.count(.repair) == 0 && r.count(.missing) == 0 {
-            blockers.append("\(ignored) \(ignored == 1 ? "frame" : "frames") on this card did not match the active session")
+            let unackedIgnored = r.items(.ignored).filter { !resolved($0, .acknowledged) }.count
+            if unackedIgnored > 0 {
+                blockers.append("\(unackedIgnored) \(unackedIgnored == 1 ? "frame" : "frames") on this card did not match the active session")
+            }
         }
         let repair = r.count(.repair)
         if repair > 0 { blockers.append("\(repair) incomplete \(repair == 1 ? "file" : "files") to repair") }

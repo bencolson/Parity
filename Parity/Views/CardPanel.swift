@@ -318,14 +318,32 @@ struct CardPanel: View {
         let skipped = model.skippedItems(card)
         let others = model.otherShootItems(card)
         let clearable = deletable.count + skipped.count
+        let needsOtherShootConfirm = r.sessionFrameCount > 0
+            && !others.isEmpty
+            && r.count(.intact) + r.count(.trashed) == 0
+            && repair == 0
+            && r.count(.missing) == 0
+            && others.contains { !model.isResolved($0, .acknowledged, cardID: card.id) }
 
         let hasAnyAction = repair > 0
             || !missing.isEmpty
+            || needsOtherShootConfirm
             || (model.settings.hashVerifyAll && !unverified.isEmpty)
             || (model.settings.allowCardDeletion && (clearable > 0 || !others.isEmpty))
 
         if hasAnyAction {
             VStack(alignment: .leading, spacing: 6) {
+                if needsOtherShootConfirm {
+                    Button {
+                        model.acknowledge(others, on: card)
+                    } label: {
+                        Text("Confirm Other Shoot")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Confirm these frames belong to another shoot so this card can be marked Safe to Format.")
+                }
+
                 if repair > 0 {
                     Button {
                         model.repairAll(card)

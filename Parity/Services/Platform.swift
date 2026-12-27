@@ -256,9 +256,8 @@ enum Diagnostics {
             o.environment = "production"
             #endif
             o.sendDefaultPii = false
-            // Never generate/upload persistent session UUIDs (`did`), swizzle FileIO, or inject
-            // `sentry-trace` / `baggage` headers into outgoing HTTP requests (such as Sparkle updates).
-            o.enableAutoSessionTracking = false
+            // Never swizzle FileIO or inject `sentry-trace` / `baggage` headers into outgoing HTTP
+            // requests (such as Sparkle updates). Keep default release-health session tracking enabled.
             o.enableFileIOTracing = false
             o.enableNetworkTracking = false
             o.enableNetworkBreadcrumbs = false
@@ -369,10 +368,29 @@ enum Diagnostics {
         SentrySDK.addBreadcrumb(b)
     }
 
-    /// Cuts from the start of a path to the end of the line: names can contain spaces and
-    /// punctuation, so there's no telling where the path stops.
+    /// Known camera, media, sidecar, and Capture One extensions whose bare filenames may name a client
+    /// or shoot (including spaces before the extension). Any line containing one is replaced whole.
+    private static let sensitiveExtensionPattern =
+        #"(?i)\.(?:cr3|cr2|nef|arw|raf|iiq|dng|orf|rw2|pef|srw|jpe?g|png|heic|hif|tiff?|psd|mov|mp4|m4v|mxf|crm|r3d|braw|wav|cos|comask|cosessiondb|xmp|cop|cot|cof|mhl)(?![A-Za-z0-9_])"#
+
+    /// Cuts from the start of a path to the end of the line, and redacts any line naming a known
+    /// camera, media, sidecar, or session file (since bare filenames may contain spaces and client names).
     static func scrub(_ s: String) -> String {
-        s.replacingOccurrences(of: #"(/Users|/Volumes|/private|/tmp|/var|~)/.*"#, with: "<path>", options: .regularExpression)
+        let pathScrubbed = s.replacingOccurrences(
+            of: #"(/Users|/Volumes|/private|/tmp|/var|~)/.*"#,
+            with: "<path>",
+            options: .regularExpression
+        )
+        return pathScrubbed
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line -> String in
+                let text = String(line)
+                if text.range(of: sensitiveExtensionPattern, options: .regularExpression) != nil {
+                    return "<redacted>"
+                }
+                return text
+            }
+            .joined(separator: "\n")
     }
 
     /// `scrub` for every string inside a value, however deeply nested.

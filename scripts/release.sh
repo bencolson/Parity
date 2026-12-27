@@ -50,8 +50,46 @@ SENTRY_DSN="${SENTRY_DSN:-$(read_xcconfig SENTRY_DSN)}"
 SENTRY_ORG="${SENTRY_ORG:-$(read_xcconfig SENTRY_ORG)}"
 SENTRY_PROJECT="${SENTRY_PROJECT:-$(read_xcconfig SENTRY_PROJECT)}"
 
+# Fail if a candidate Sparkle build number isn't strictly greater than every version already
+# published in the given appcast file(s), so Sparkle never silently skips an update.
+verify_build_number_monotonic() {
+  local candidate="$1"
+  shift
+  case "$candidate" in
+    ''|*[!0-9]*)
+      echo "error: BUILD_NUMBER ($candidate) must be numeric" >&2
+      exit 1
+      ;;
+  esac
+  local max_pub=0
+  local xml v
+  for xml in "$@"; do
+    [ -f "$xml" ] || continue
+    v=$(grep -oE 'sparkle:version(=["'\'']|>)([0-9]+)' "$xml" 2>/dev/null \
+      | grep -oE '[0-9]+$' | sort -n | tail -1 || true)
+    if [ -n "$v" ] && [ "$v" -gt "$max_pub" ]; then
+      max_pub="$v"
+    fi
+  done
+  if [ "$max_pub" -gt 0 ] && [ "$candidate" -le "$max_pub" ]; then
+    echo "error: build number $candidate is not higher than published appcast max ($max_pub); set a higher BUILD_NUMBER" >&2
+    exit 1
+  fi
+}
+
+check_published_build_number() {
+  local candidate="$1"
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$tmpdir/stable.xml" || true
+  curl -sfL "https://raw.githubusercontent.com/$REPO/beta-feed/appcast-beta.xml" -o "$tmpdir/beta.xml" || true
+  verify_build_number_monotonic "$candidate" "$tmpdir/stable.xml" "$tmpdir/beta.xml"
+  rm -rf "$tmpdir"
+}
+
 build() {
   : "${TEAM_ID:?set TEAM_ID or install a Developer ID Application certificate in your keychain}"
+  check_published_build_number "$BUILD_NUMBER"
   mkdir -p "$OUT"
   xcodegen generate
 
@@ -186,6 +224,11 @@ appcast() {
   cp "$DMG" "$stage/"
   # Keep history: start from the currently published appcast if there is one.
   curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$stage/appcast.xml" || true
+  local app_build="$BUILD_NUMBER"
+  if [ -f "$APP/Contents/Info.plist" ]; then
+    app_build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || echo "$BUILD_NUMBER")
+  fi
+  verify_build_number_monotonic "$app_build" "$stage/appcast.xml"
   if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
     printf '%s' "$SPARKLE_PRIVATE_KEY" | "$bin" --ed-key-file - \
       --download-url-prefix "https://github.com/$REPO/releases/download/$VERSION/" \
@@ -237,6 +280,11 @@ appcast_beta() {
   curl -sfL "https://raw.githubusercontent.com/$REPO/beta-feed/appcast-beta.xml" -o "$stage/appcast.xml" \
     || curl -sfL "https://github.com/$REPO/releases/latest/download/appcast.xml" -o "$stage/appcast.xml" \
     || true
+  local app_build="$BUILD_NUMBER"
+  if [ -f "$APP/Contents/Info.plist" ]; then
+    app_build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || echo "$BUILD_NUMBER")
+  fi
+  verify_build_number_monotonic "$app_build" "$stage/appcast.xml"
   local channel_args=()
   case "$MARKETING" in
     *b|*beta*|*rc*) channel_args=(--channel beta) ;;
