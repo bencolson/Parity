@@ -81,6 +81,11 @@ extension ProjectScanner {
                   let rv = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                   let fileSize = rv.fileSize, fileSize >= 0,
                   UInt64(fileSize) == old.size, rv.contentModificationDate == old.modified else { continue }
+            if let oldStamp = old.stamp,
+               let curStamp = FileStamp.of(URL(fileURLWithPath: path)),
+               !(curStamp.size == oldStamp.size && FileStamp.same(curStamp.mtime, oldStamp.mtime) && FileStamp.same(curStamp.ctime, oldStamp.ctime)) {
+                continue
+            }
             touched[path] = nil
         }
 

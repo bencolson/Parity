@@ -61,13 +61,19 @@ public struct CardMediaFile: Sendable, Identifiable, Hashable {
     public var relativePath: String
     public var ext: String
     public var size: UInt64
+    public var modified: Date
     public var category: CardMediaCategory
+
+    public init(url: URL, relativePath: String, ext: String, size: UInt64, modified: Date = .distantPast, category: CardMediaCategory) {
+        self.url = url; self.relativePath = relativePath; self.ext = ext
+        self.size = size; self.modified = modified; self.category = category
+    }
 
     public var id: String { url.path }
     public var name: String { url.lastPathComponent }
 
     public func resolutionKey(cardID: String) -> String {
-        "media|\(cardID)|\(relativePath)|\(size)"
+        "media|\(cardID)|\(relativePath)|\(size)|\(Int64(modified.timeIntervalSince1970))"
     }
 }
 
@@ -111,7 +117,7 @@ public enum CardScanner {
     }
 
     public static func scanMediaWithErrors(_ card: CardRef) -> (media: [CardMediaFile], hadErrors: Bool) {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         var hadErrors = false
         guard let e = FileManager.default.enumerator(
             at: card.volumeURL,
@@ -153,6 +159,7 @@ public enum CardScanner {
                 relativePath: rel,
                 ext: lower.uppercased(),
                 size: UInt64(rv.fileSize ?? 0),
+                modified: rv.contentModificationDate ?? .distantPast,
                 category: category
             ))
         }

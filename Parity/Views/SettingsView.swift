@@ -280,7 +280,7 @@ struct VerificationSettingsView: View {
             } header: {
                 Text("Diagnostics")
             } footer: {
-                Text("File paths and known media or session filenames are stripped before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
+                Text("Includes anonymous release-health session counts; file paths and known media or session filenames are stripped before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
             }
         }
         .formStyle(.grouped)

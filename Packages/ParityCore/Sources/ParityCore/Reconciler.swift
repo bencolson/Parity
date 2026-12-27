@@ -61,6 +61,32 @@ public struct CardItem: Sendable, Identifiable, Hashable {
     public func resolutionKey(cardID: String) -> String {
         file.key?.description ?? "unreadable|\(cardID)|\(file.relativePath)|\(file.size)"
     }
+
+    /// Action-scoped resolution key:
+    /// - `.verified` binds to the matched session and its file stamp (`mtime` + `ctime`), so rewriting the
+    ///   session copy in place or checking against another session requires re-verification.
+    /// - `.skipped` binds to the target recovery session (`plan.session.id`), so skipping frames while one
+    ///   session is open never suppresses them in another session.
+    public func resolutionKey(for action: ResolutionAction, cardID: String) -> String {
+        let base = resolutionKey(cardID: cardID)
+        switch action {
+        case .verified:
+            guard let match else { return "verified|unmatched|\(base)" }
+            guard let stamp = match.stamp ?? FileStamp.of(match.url) else {
+                return "verified|\(match.session.id)|\(base)|nostamp"
+            }
+            let ms = Int64((stamp.mtime * 1000).rounded())
+            let cs = Int64((stamp.ctime * 1000).rounded())
+            return "verified|\(match.session.id)|\(base)|\(ms)|\(cs)"
+        case .skipped:
+            if let sessionID = plan?.session.id {
+                return "skipped|\(sessionID)|\(base)"
+            }
+            return base
+        default:
+            return base
+        }
+    }
 }
 
 public struct CardReport: Sendable {
@@ -209,7 +235,7 @@ public enum Reconciler {
                             requireHashVerification: Bool, flagNonCR3Media: Bool = true) -> FormatGate {
         var blockers: [String] = []
         func resolved(_ i: CardItem, _ a: ResolutionAction) -> Bool {
-            resolutions[i.resolutionKey(cardID: r.card.id)]?.contains(a) == true
+            resolutions[i.resolutionKey(for: a, cardID: r.card.id)]?.contains(a) == true
         }
         if r.scanHadErrors {
             blockers.append("Parts of the card could not be read")

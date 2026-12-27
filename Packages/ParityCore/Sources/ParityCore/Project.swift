@@ -29,6 +29,9 @@ public struct SessionFile: Hashable, Sendable, Identifiable {
     public var size: UInt64
     public var created: Date?
     public var modified: Date
+    /// `lstat(2)` stamp captured during scanning (including `ctime`) so card checksum verifications
+    /// invalidate automatically if the session copy is rewritten in place.
+    public var stamp: FileStamp? = nil
     /// nil when the file is an online-only cloud placeholder (not read, to avoid triggering a download).
     public var inspection: Inspection?
 
@@ -280,8 +283,9 @@ public enum ProjectScanner {
             DispatchQueue.concurrentPerform(iterations: total) { i in
                 let p = pending[i]
                 let mtime = p.mtime?.timeIntervalSince1970 ?? 0
+                let info = lstatInfo(p.url)
                 var inspection: Inspection?
-                if isDataless(p.url) {
+                if info.dataless {
                     inspection = nil
                 } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime),
                           c.health == .intact,
@@ -294,7 +298,7 @@ public enum ProjectScanner {
                     }
                 }
                 out[i] = SessionFile(url: p.url, session: p.session, bucket: p.bucket, relativeFolder: p.relativeFolder, size: p.size,
-                                     created: p.created, modified: p.mtime ?? .distantPast, inspection: inspection)
+                                     created: p.created, modified: p.mtime ?? .distantPast, stamp: info.stamp, inspection: inspection)
                 acc.lock.lock(); acc.done += 1; let d = acc.done; acc.lock.unlock()
                 if d % 200 == 0 { progress?(Progress(done: d, total: total)) }
             }
@@ -314,12 +318,24 @@ public enum ProjectScanner {
         }
     }
 
+    /// Single `lstat(2)` returning both the dataless placeholder flag and the file's `FileStamp`.
+    static func lstatInfo(_ url: URL) -> (dataless: Bool, stamp: FileStamp?) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return (false, nil) }
+        let SF_DATALESS: UInt32 = 0x4000_0000
+        let dataless = st.st_flags & SF_DATALESS != 0
+        let stamp: FileStamp? = (st.st_mode & S_IFMT) == S_IFREG
+            ? FileStamp(
+                size: UInt64(st.st_size),
+                mtime: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9,
+                ctime: Double(st.st_ctimespec.tv_sec) + Double(st.st_ctimespec.tv_nsec) / 1e9)
+            : nil
+        return (dataless, stamp)
+    }
+
     /// True for online-only placeholders (iCloud, Dropbox/LucidLink File Provider): reading would download.
     static func isDataless(_ url: URL) -> Bool {
-        var st = stat()
-        guard lstat(url.path, &st) == 0 else { return false }
-        let SF_DATALESS: UInt32 = 0x4000_0000
-        return st.st_flags & SF_DATALESS != 0
+        lstatInfo(url).dataless
     }
 }
 

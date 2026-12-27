@@ -51,7 +51,7 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 ## Verification & Privacy
 
 - **Structural validation, preflight checks & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Before syncing, Parity probes destination volumes for free space, FAT32 4 GB limits, case-sensitivity collisions, and open Capture One backup sessions. Every repaired, recovered, or synced file is streamed to a temporary file, flushed to disk, verified with native `xxHash64`, and atomically committed into place, with `ctime`-tracked records to detect later tampering.
-- **Diagnostics.** Optional crash reports and diagnostics can be disabled in **Settings › Verification**. File paths and known media or session filenames are stripped before anything leaves your Mac.
+- **Diagnostics.** Optional crash reports and anonymous release-health session counts can be disabled in **Settings › Verification**. File paths and known media or session filenames are stripped before anything leaves your Mac.
 
 ## Contributing
 

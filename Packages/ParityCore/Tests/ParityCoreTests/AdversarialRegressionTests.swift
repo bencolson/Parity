@@ -694,4 +694,108 @@ struct AdversarialRegressionTests {
         let picked = BackupDiscovery.backupFolder(for: myShoot, in: otherShoot)
         #expect(picked.standardizedFileURL == otherShoot.appendingPathComponent("MyShoot", isDirectory: true).standardizedFileURL)
     }
+
+    // MARK: - #79 Scoped .verified, per-session .skipped, and mtime in CardMediaFile.resolutionKey
+
+    @Test func verifiedResolutionInvalidatesOnSessionRewriteAndSessionSwitch() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let sessionA = tmp.appendingPathComponent("ShootA", isDirectory: true)
+        let sessionB = tmp.appendingPathComponent("ShootB", isDirectory: true)
+        try fm.createDirectory(at: sessionA.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sessionB.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try Data().write(to: sessionA.appendingPathComponent("ShootA.cosessiondb"))
+        try Data().write(to: sessionB.appendingPathComponent("ShootB.cosessiondb"))
+
+        let raw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:10 10:00:00", fileNumber: 1000079, payloadSize: 64 << 10, seed: 79))
+        let fixedDate = Date().addingTimeInterval(-120)
+        let fileA = sessionA.appendingPathComponent("Capture/A_0079.CR3")
+        let fileB = sessionB.appendingPathComponent("Capture/A_0079.CR3")
+        try raw.write(to: fileA)
+        try raw.write(to: fileB)
+        try fm.setAttributes([.modificationDate: fixedDate], ofItemAtPath: fileA.path)
+        try fm.setAttributes([.modificationDate: fixedDate], ofItemAtPath: fileB.path)
+
+        let cardRoot = tmp.appendingPathComponent("Card", isDirectory: true)
+        let dcim = cardRoot.appendingPathComponent("DCIM/100EOSR5", isDirectory: true)
+        try fm.createDirectory(at: dcim, withIntermediateDirectories: true)
+        try raw.write(to: dcim.appendingPathComponent("IMG_0079.CR3"))
+
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let op = Operator(store: store, audit: AuditLog(directory: tmp.appendingPathComponent("Audit", isDirectory: true)))
+        let card = CardRef(id: "card-79", volumeURL: cardRoot, name: "EOS", capacity: nil, isRemovable: true)
+        let cardFiles = CardScanner.scan(card)
+
+        // Verify against ShootA -> Safe to Format with hash verification enabled.
+        let projA1 = ProjectScanner.scan(sessions: [SessionRef(url: sessionA)], store: store)
+        let repA1 = Reconciler.reconcile(card: card, files: cardFiles, project: projA1)
+        #expect(!Reconciler.gate(repA1, resolutions: store.resolutions(), requireHashVerification: true).isSafe)
+        let itemA = try #require(repA1.items(.intact).first)
+        #expect(try op.verify(itemA, cardID: card.id))
+        #expect(Reconciler.gate(repA1, resolutions: store.resolutions(), requireHashVerification: true).isSafe)
+
+        // Switching to ShootB (different session) must require re-verification.
+        let projB = ProjectScanner.scan(sessions: [SessionRef(url: sessionB)], store: store)
+        let repB = Reconciler.reconcile(card: card, files: cardFiles, project: projB)
+        #expect(!Reconciler.gate(repB, resolutions: store.resolutions(), requireHashVerification: true).isSafe)
+
+        // Rewriting ShootA's copy in place (same size, restored mtime, NEW ctime) must invalidate .verified.
+        Thread.sleep(forTimeInterval: 0.02)
+        var modified = raw
+        modified[modified.count - 128] ^= 0xFF
+        try modified.write(to: fileA)
+        try fm.setAttributes([.modificationDate: fixedDate], ofItemAtPath: fileA.path)
+
+        let projA2 = ProjectScanner.scan(sessions: [SessionRef(url: sessionA)], store: store)
+        let repA2 = Reconciler.reconcile(card: card, files: cardFiles, project: projA2)
+        #expect(!Reconciler.gate(repA2, resolutions: store.resolutions(), requireHashVerification: true).isSafe)
+    }
+
+    @Test func skippedMissingFramesAreScopedPerSessionAndZeroByteMediaKeysIncludeMtime() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let sessionA = tmp.appendingPathComponent("ShootA", isDirectory: true)
+        let sessionB = tmp.appendingPathComponent("ShootB", isDirectory: true)
+        try fm.createDirectory(at: sessionA.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sessionB.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try Data().write(to: sessionA.appendingPathComponent("ShootA.cosessiondb"))
+        try Data().write(to: sessionB.appendingPathComponent("ShootB.cosessiondb"))
+
+        let anchor = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:10 10:00:00", fileNumber: 1000001, seed: 1))
+        let missingRaw = SyntheticCR3.make(.init(dateTimeOriginal: "2026:05:10 10:00:05", fileNumber: 1000002, seed: 2))
+        try anchor.write(to: sessionA.appendingPathComponent("Capture/A_0001.CR3"))
+        try anchor.write(to: sessionB.appendingPathComponent("Capture/B_0001.CR3"))
+
+        let cardRoot = tmp.appendingPathComponent("Card", isDirectory: true)
+        let dcim = cardRoot.appendingPathComponent("DCIM/100EOSR5", isDirectory: true)
+        try fm.createDirectory(at: dcim, withIntermediateDirectories: true)
+        try anchor.write(to: dcim.appendingPathComponent("IMG_0001.CR3"))
+        try missingRaw.write(to: dcim.appendingPathComponent("IMG_0002.CR3"))
+
+        let card = CardRef(id: "card-skip-scope", volumeURL: cardRoot, name: "EOS", capacity: nil, isRemovable: true)
+        let cardFiles = CardScanner.scan(card)
+
+        let projA = ProjectScanner.scan(sessions: [SessionRef(url: sessionA)], store: nil)
+        let repA = Reconciler.reconcile(card: card, files: cardFiles, project: projA)
+        let missA = try #require(repA.items(.missing).first)
+        let skipKeyA = missA.resolutionKey(for: .skipped, cardID: card.id)
+        let resA: [String: Set<ResolutionAction>] = [skipKeyA: [.skipped]]
+
+        // Safe in ShootA once skipped, but still blocks in ShootB.
+        #expect(Reconciler.gate(repA, resolutions: resA, requireHashVerification: false).isSafe)
+        let projB = ProjectScanner.scan(sessions: [SessionRef(url: sessionB)], store: nil)
+        let repB = Reconciler.reconcile(card: card, files: cardFiles, project: projB)
+        #expect(!Reconciler.gate(repB, resolutions: resA, requireHashVerification: false).isSafe)
+
+        // Zero-byte non-CR3 media files with different mtimes get distinct resolution keys.
+        let m1 = CardMediaFile(url: cardRoot.appendingPathComponent("CLIP.MP4"), relativePath: "CLIP.MP4",
+                               ext: "MP4", size: 0, modified: Date(timeIntervalSince1970: 1_700_000_000), category: .video)
+        let m2 = CardMediaFile(url: cardRoot.appendingPathComponent("CLIP.MP4"), relativePath: "CLIP.MP4",
+                               ext: "MP4", size: 0, modified: Date(timeIntervalSince1970: 1_700_000_120), category: .video)
+        #expect(m1.resolutionKey(cardID: card.id) != m2.resolutionKey(cardID: card.id))
+    }
 }

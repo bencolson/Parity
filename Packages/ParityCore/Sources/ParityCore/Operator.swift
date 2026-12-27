@@ -287,10 +287,20 @@ public final class Operator: Sendable {
     /// Full xxHash64 of card file and its session copy.
     public func verify(_ item: CardItem, cardID: String) throws -> Bool {
         guard let match = item.match, let key = item.file.key, match.health == .intact else { return false }
+        guard let beforeStamp = FileStamp.of(match.url) else { return false }
         let a = try XXHash64.hashFile(item.file.url)
         let b = try XXHash64.hashFile(match.url)
+        guard let afterStamp = FileStamp.of(match.url),
+              afterStamp.size == beforeStamp.size,
+              FileStamp.same(afterStamp.mtime, beforeStamp.mtime),
+              FileStamp.same(afterStamp.ctime, beforeStamp.ctime) else {
+            return false
+        }
         if a == b {
-            store.setResolution(Resolution(frameKey: key.description, action: .verified, detail: a.hex16, at: Date()))
+            var stamped = item
+            stamped.match?.stamp = afterStamp
+            let resKey = stamped.resolutionKey(for: .verified, cardID: cardID)
+            store.setResolution(Resolution(frameKey: resKey, action: .verified, detail: a.hex16, at: Date()))
             log("verify", cardID: cardID, src: item.file.url, dst: match.url, key: key, hash: a)
         } else {
             log("verify-mismatch", cardID: cardID, src: item.file.url, dst: match.url, key: key, hash: nil,

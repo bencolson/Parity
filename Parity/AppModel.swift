@@ -477,8 +477,7 @@ final class AppModel {
     }
 
     func isResolved(_ item: CardItem, _ action: ResolutionAction, cardID: String? = nil) -> Bool {
-        let key = cardID.map { item.resolutionKey(cardID: $0) } ?? item.file.key?.description
-        guard let key else { return false }
+        let key = item.resolutionKey(for: action, cardID: cardID ?? "")
         return resolutions[key]?.contains(action) == true
     }
 
@@ -2131,7 +2130,7 @@ final class AppModel {
     }
 
     private func mark(_ item: CardItem, _ action: ResolutionAction, cardID: String) {
-        let k = item.resolutionKey(cardID: cardID)
+        let k = item.resolutionKey(for: action, cardID: cardID)
         store?.setResolution(Resolution(frameKey: k, action: action, detail: nil, at: Date()))
         resolutions[k, default: []].insert(action)
     }
