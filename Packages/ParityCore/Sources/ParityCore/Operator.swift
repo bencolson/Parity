@@ -368,10 +368,21 @@ public final class Operator: Sendable {
         guard fd >= 0 else {
             throw ParityError.io(label, errno)
         }
+        var placeholderStat = stat()
+        let hasPlaceholderStat = fstat(fd, &placeholderStat) == 0
         close(fd)
         guard rename(tmp.path, dst.path) == 0 else {
             let renameErr = errno
-            unlink(dst.path)
+            // Only remove dst.path if it is still the exact 0-byte placeholder we created,
+            // so a file placed there by another process in the meantime can never be deleted.
+            var currentStat = stat()
+            if hasPlaceholderStat,
+               lstat(dst.path, &currentStat) == 0,
+               currentStat.st_dev == placeholderStat.st_dev,
+               currentStat.st_ino == placeholderStat.st_ino,
+               currentStat.st_size == 0 {
+                unlink(dst.path)
+            }
             throw ParityError.io(label, renameErr)
         }
     }

@@ -798,4 +798,39 @@ struct AdversarialRegressionTests {
                                ext: "MP4", size: 0, modified: Date(timeIntervalSince1970: 1_700_000_120), category: .video)
         #expect(m1.resolutionKey(cardID: card.id) != m2.resolutionKey(cardID: card.id))
     }
+
+    // MARK: - ShotSequence constant vs varying unresolved bit 0
+
+    @Test func shotSequenceBridgesConstantUnresolvedBit0AndBlocksVaryingUnresolvedBit0() {
+        let keyBytes: [UInt8] = [0xA5, 0x5A, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        func makeMeta(shot: UInt32, sec: Int) -> CaptureMetadata {
+            var m = CaptureMetadata()
+            m.model = "Canon EOS R5"
+            m.bodySerial = "999"
+            m.dateTimeOriginal = String(format: "2026:05:10 10:00:%02d", sec)
+            m.subSecTimeOriginal = "00"
+            let t = m.cameraTime!
+            let v = UInt64(shot & 0x1FFFF) | UInt64(t) << 17
+            var plain = (0..<6).map { UInt8(truncatingIfNeeded: v >> UInt64($0 * 8)) }
+            plain += [UInt8](repeating: 0, count: 10)
+            let id = Data(zip(plain, keyBytes).map { $0 ^ $1 })
+            m.shotCounter = .canonImageID(id, cameraTime: t)
+            return m
+        }
+
+        // Case 1: Constant bit 0 (even shots 0, 2, 4, 6) -> bit 0 has no votes but is constant across the line,
+        // so ShotSequence bridges through it and measures exact distance = 2 (and rejects an odd out-of-line shot).
+        let evenMetas = [0, 2, 4, 6].enumerated().map { makeMeta(shot: UInt32($1), sec: $0 * 5) }
+        let evenSeq = ShotSequence(evenMetas)
+        #expect(evenSeq.distance(from: evenMetas[0], to: evenMetas[1]) == 2)
+        #expect(evenSeq.distance(from: evenMetas[1], to: evenMetas[2]) == 2)
+        #expect(evenSeq.position(makeMeta(shot: 1, sec: 2)) == nil)
+
+        // Case 2: Varying unresolved bit 0 (0, 3, 4, 7: adjacent XORs are 0b11, 0b111, 0b11 so bit 0 never gets
+        // a highest-bit vote, yet varies across frames) -> position() must return nil to avoid fake gaps.
+        let varyingMetas = [0, 3, 4, 7].enumerated().map { makeMeta(shot: UInt32($1), sec: $0 * 5) }
+        let varyingSeq = ShotSequence(varyingMetas)
+        #expect(varyingSeq.position(varyingMetas[0]) == nil)
+        #expect(varyingSeq.distance(from: varyingMetas[0], to: varyingMetas[2]) == nil)
+    }
 }
