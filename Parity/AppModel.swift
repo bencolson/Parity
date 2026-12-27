@@ -16,6 +16,7 @@ final class CardModel: Identifiable {
     let ref: CardRef
     var files: [CardFile] = []
     var otherMedia: [CardMediaFile] = []
+    var scanHadErrors = false
     var report: CardReport?
     var phase: Phase = .scanning(done: 0, total: 0)
     var errors: [String] = []
@@ -270,6 +271,12 @@ final class AppModel {
     private func backgroundTick() {
         startAutoBackupWorkIfIdle()
         checkPrimaryVolumeSpace()
+        // Keep watching Capture One during manual syncs too so opening a backup session mid-sync
+        // surfaces the wrong-session alert and cancels the run immediately.
+        if isSyncingBackups && !isAutoSyncing {
+            Task { await refreshCaptureOneSessionState() }
+            return
+        }
         // An automatic backup/checksum pass yields to scanning: a rescan is how polled (network) sessions
         // notice new frames, which is what pauses it.
         guard !isScanningProject, !cards.contains(where: \.isBusy),
@@ -470,8 +477,7 @@ final class AppModel {
     }
 
     func isResolved(_ item: CardItem, _ action: ResolutionAction, cardID: String? = nil) -> Bool {
-        let key = cardID.map { item.resolutionKey(cardID: $0) } ?? item.file.key?.description
-        guard let key else { return false }
+        let key = item.resolutionKey(for: action, cardID: cardID ?? "")
         return resolutions[key]?.contains(action) == true
     }
 
@@ -498,13 +504,18 @@ final class AppModel {
         }
 
         let opened = await captureOne.currentSession()
-        rawCaptureOneSessionURL = opened?.url
-
         guard let opened else {
-            wrongSessionAlert = nil
-            lastNotifiedWrongSessionPath = nil
+            // Only clear tracked Capture One session state when Capture One actually confirmed no
+            // document is open. A transient AppleScript timeout (e.g., modal dialog) must preserve
+            // the previous state so we never drop the active session or open-backup guard.
+            if captureOne.confirmedNoDocument {
+                rawCaptureOneSessionURL = nil
+                wrongSessionAlert = nil
+                lastNotifiedWrongSessionPath = nil
+            }
             return
         }
+        rawCaptureOneSessionURL = opened.url
 
         var knownMasters = sessions
         if let currentMaster = c1Session, !knownMasters.contains(where: { $0.id == currentMaster.id }) {
@@ -563,9 +574,9 @@ final class AppModel {
         guard settings.notify else { return }
         let body: String
         if let master = match.expectedMaster {
-            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)) instead of master session at \(master.url.path)."
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) instead of master session \"\(master.name)\"."
         } else {
-            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName) (\(match.openedSession.url.path)). Switch back to the master session on internal storage."
+            body = "Capture One opened backup session \"\(match.openedSession.name)\" on \(match.volumeName). Switch back to the master session on internal storage."
         }
         Notifier.post("Backup Session Open in Capture One", body, id: "parity.wrong-session.\(match.openedSession.id)")
     }
@@ -832,8 +843,11 @@ final class AppModel {
     func refreshDerived() {
         guard let project else { return }
         resolutions = store?.resolutions() ?? [:]
-        for card in cards where !card.files.isEmpty || !card.otherMedia.isEmpty {
-            card.report = Reconciler.reconcile(card: card.ref, files: card.files, project: project, otherMedia: card.otherMedia)
+        for card in cards where !card.files.isEmpty || !card.otherMedia.isEmpty || card.scanHadErrors {
+            card.report = Reconciler.reconcile(
+                card: card.ref, files: card.files, project: project,
+                otherMedia: card.otherMedia, scanHadErrors: card.scanHadErrors
+            )
         }
         let seen = store?.seenFrameKeys() ?? []
         let mounted = Set(cards.flatMap { $0.files.compactMap { $0.key?.description } })
@@ -1159,25 +1173,8 @@ final class AppModel {
         onlyDestinationID: String? = nil
     ) async {
         guard !isSyncingBackups, !isVerifyingBackups, !isRecoveringBackupCaptures else { return }
-        if !auto {
-            await refreshCaptureOneSessionState()
-        }
-        guard let project else { return }
-        let dests: [BackupDestination] = {
-            if let onlyDestinationID {
-                return activeSyncDestinations.filter { $0.id == onlyDestinationID }
-            }
-            return activeSyncDestinations
-        }()
-        guard !dests.isEmpty else { return }
-
-        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
-        let policy = backupSyncPolicy
-        let store = self.store
-        let audit = AuditLog(directory: Self.supportDirectory)
-        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
-        let simultaneous = settings.syncBackupsSimultaneously
-
+        // Claim the sync lock synchronously BEFORE any `await` so concurrent callers (double-click,
+        // idle timer, auto-verify) can never overlap on the same backup drive.
         let gate = ExecutionGate()
         activeSyncGate = gate
         isSyncingBackups = true
@@ -1194,6 +1191,25 @@ final class AppModel {
             backupSyncProgressByDestination = [:]
             activeSyncGate = nil
         }
+
+        // Always verify Capture One's currently open session (even on auto-sync) so we never write
+        // into a backup session that was just opened in Capture One.
+        await refreshCaptureOneSessionState()
+        guard !gate.isCancelled, let project else { return }
+        let dests: [BackupDestination] = {
+            if let onlyDestinationID {
+                return activeSyncDestinations.filter { $0.id == onlyDestinationID }
+            }
+            return activeSyncDestinations
+        }()
+        guard !dests.isEmpty else { return }
+
+        let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let policy = backupSyncPolicy
+        let store = self.store
+        let audit = AuditLog(directory: Self.supportDirectory)
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
+        let simultaneous = settings.syncBackupsSimultaneously
 
         let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
             Task { @MainActor in
@@ -1645,10 +1661,14 @@ final class AppModel {
 
     func offerFreshDrive(_ fresh: FreshDrive, for session: SessionRef) {
         let volumePath = fresh.volumeURL.standardizedFileURL.path
-        // Same name as one of this session's backups: that drive was erased, so offer to copy the
-        // session back into the same folder rather than add a second backup.
-        let erased = settings.backupDestinations.first {
-            $0.primarySessionID == session.id && $0.volumeName == fresh.volumeName
+        // Same name as an offline/missing backup of this session (whose drive UUID differs or folder
+        // vanished): that drive was erased, so offer to re-point it rather than add a duplicate.
+        // Never treat a still-mounted drive sharing a generic name like "Untitled" as erased.
+        let erased = settings.backupDestinations.first { dest in
+            guard dest.primarySessionID == session.id, dest.volumeName == fresh.volumeName else { return false }
+            let sameUUID = (dest.volumeUUID != nil && dest.volumeUUID == fresh.volumeUUID)
+            let stillPresent = FileManager.default.fileExists(atPath: dest.backupURL.path)
+            return !stillPresent && !sameUUID
         }
         let folder: URL
         if let erased, erased.backupURL.standardizedFileURL.path.hasPrefix(volumePath + "/") {
@@ -1726,7 +1746,9 @@ final class AppModel {
         }
         // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         await refreshBackups(verifyHash: false)
-        if isNew && mode == .sync { await previewBackupSync() }
+        if isNew && mode == .sync {
+            await runBackupSync(auto: false, approvals: [:], onlyDestinationID: dest.id)
+        }
     }
 
     /// Before a backup is added: warns if it's on the same drive as the session, then asks whether to
@@ -1808,6 +1830,8 @@ final class AppModel {
 
     private func prepareWrapBackups() async {
         guard !activeBackupDestinations.isEmpty else { return }
+        // Don't run concurrent verification against drives currently being synced.
+        if isSyncingBackups { return }
         // Only one checksum run goes at a time. An idle check is stopped (checksums already
         // compared are kept, so this run carries on from there); any other run gets a short
         // while to finish. Past that, the notes report what is known rather than wait on a
@@ -1817,6 +1841,7 @@ final class AppModel {
         while isVerifyingBackups, Date() < deadline {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
         }
+        guard !isSyncingBackups else { return }
         await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
     }
 
@@ -1943,17 +1968,20 @@ final class AppModel {
         let ref = card.ref
         Task {
             if project == nil { await rescanProject() }
-            let (files, otherMedia) = await Task.detached(priority: .userInitiated) { () -> ([CardFile], [CardMediaFile]) in
-                let raws = CardScanner.scan(ref, progress: { done, total in
+            let (files, otherMedia, hadErrors) = await Task.detached(priority: .userInitiated) { () -> ([CardFile], [CardMediaFile], Bool) in
+                let rawScan = CardScanner.scanWithErrors(ref, progress: { done, total in
                     Task { @MainActor in card.phase = .scanning(done: done, total: total) }
                 })
-                let media = CardScanner.scanMedia(ref)
-                return (raws, media)
+                let mediaScan = CardScanner.scanMediaWithErrors(ref)
+                return (rawScan.files, mediaScan.media, rawScan.hadErrors || mediaScan.hadErrors)
             }.value
+            // Card may have been ejected/unmounted while scanning.
+            guard cards.contains(where: { $0.id == card.id }) else { return }
             card.files = files
             card.otherMedia = otherMedia
+            card.scanHadErrors = hadErrors
             guard let project else { card.phase = .failed("No project loaded"); return }
-            let report = Reconciler.reconcile(card: ref, files: files, project: project, otherMedia: otherMedia)
+            let report = Reconciler.reconcile(card: ref, files: files, project: project, otherMedia: otherMedia, scanHadErrors: hadErrors)
             card.report = report
             card.phase = .ready
             let keys = report.relevant.filter { $0.verdict != .unreadable }.compactMap { $0.file.key?.description }
@@ -1967,7 +1995,8 @@ final class AppModel {
         guard settings.notify, let r = card.report else { return }
         let repair = r.count(.repair), missing = r.count(.missing)
         let otherMedia = settings.flagNonCR3Media ? r.otherMedia.count : 0
-        if repair + missing + otherMedia == 0 {
+        let gateResult = gate(for: card)
+        if repair + missing + otherMedia == 0 && (gateResult?.isSafe ?? false) {
             let intact = r.count(.intact)
             let ignored = r.count(.ignored)
             var body = "\(intact.formatted()) \(intact == 1 ? "frame" : "frames") in session."
@@ -1980,6 +2009,9 @@ final class AppModel {
             if repair > 0 { parts.append("\(repair.formatted()) incomplete \(repair == 1 ? "file" : "files") to repair") }
             if missing > 0 { parts.append("\(missing.formatted()) missing \(missing == 1 ? "frame" : "frames")") }
             if otherMedia > 0 { parts.append("\(otherMedia.formatted()) non-CR3 media \(otherMedia == 1 ? "file" : "files")") }
+            if parts.isEmpty, let blocker = gateResult?.blockers.first {
+                parts.append(blocker)
+            }
             Notifier.post("\(card.ref.name) Needs Attention", parts.joined(separator: ", ") + ".")
         }
     }
@@ -1987,7 +2019,10 @@ final class AppModel {
     /// Runs `work` for each item off the main thread with progress, then rescans.
     private func run(_ card: CardModel, label: String, items: [CardItem],
                      _ work: @escaping @Sendable (Operator, CardItem, String) throws -> OperationRecord?) async -> [OperationRecord] {
-        guard let op, !items.isEmpty else { return [] }
+        guard let op, !items.isEmpty else {
+            card.phase = .ready
+            return []
+        }
         card.phase = .working(label: label, done: 0, total: items.count)
         let cardID = card.ref.id
         let (records, errors) = await Task.detached(priority: .userInitiated) { () -> ([OperationRecord], [String]) in
@@ -2010,7 +2045,8 @@ final class AppModel {
     }
 
     func repairAll(_ card: CardModel) {
-        guard !card.isBusy, let items = card.report?.items(.repair) else { return }
+        guard !card.isBusy, let items = card.report?.items(.repair), !items.isEmpty else { return }
+        card.phase = .working(label: "Repairing files", done: 0, total: items.count)
         card.lastRecoveredURLs = []
         Task {
             let done = await run(card, label: "Repairing files", items: items) { op, item, id in try op.repair(item, cardID: id) }
@@ -2024,6 +2060,7 @@ final class AppModel {
 
     func recover(_ items: [CardItem], from card: CardModel) {
         guard !card.isBusy, !items.isEmpty else { return }
+        card.phase = .working(label: "Recovering frames", done: 0, total: items.count)
         let preferNeighbor = settings.recoverToNeighborFolder
         Task {
             let done = await run(card, label: "Recovering frames", items: items) { op, item, id in
@@ -2093,15 +2130,17 @@ final class AppModel {
     }
 
     private func mark(_ item: CardItem, _ action: ResolutionAction, cardID: String) {
-        let k = item.resolutionKey(cardID: cardID)
+        let k = item.resolutionKey(for: action, cardID: cardID)
         store?.setResolution(Resolution(frameKey: k, action: action, detail: nil, at: Date()))
         resolutions[k, default: []].insert(action)
     }
 
     func verifyAll(_ card: CardModel) {
         guard !card.isBusy, let r = card.report else { return }
-        card.lastRecoveredURLs = []
         let items = r.items.filter { $0.isHashVerifiable && !isResolved($0, .verified, cardID: card.id) }
+        guard !items.isEmpty else { return }
+        card.phase = .working(label: "Verifying checksums", done: 0, total: items.count)
+        card.lastRecoveredURLs = []
         Task {
             let done = await run(card, label: "Verifying checksums", items: items) { op, item, id in
                 try op.verify(item, cardID: id) ? OperationRecord(action: .verified, source: item.file.url) : nil
@@ -2130,16 +2169,32 @@ final class AppModel {
     }
 
     /// Clears verified frames and skipped frames, so the card can return to the camera empty.
-    func deleteVerified(_ card: CardModel) {
+    func deleteVerified(_ card: CardModel, items snapshot: [CardItem]? = nil) {
         guard !card.isBusy else { return }
-        let verified = deletableItems(card)
-        let skipped = skippedItems(card)
-        let total = verified.count + skipped.count
+        let liveClearable = deletableItems(card) + skippedItems(card)
+        let toDelete: [CardItem]
+        if let snapshot {
+            let liveByID = Dictionary(uniqueKeysWithValues: liveClearable.map { ($0.id, $0) })
+            let matched = snapshot.compactMap { snap -> CardItem? in
+                guard let live = liveByID[snap.id], live.verdict == snap.verdict else { return nil }
+                if snap.verdict == .missing, !isResolved(live, .skipped, cardID: card.id) { return nil }
+                return live
+            }
+            guard matched.count == snapshot.count else {
+                card.lastResult = "Card status changed while confirming — review and try again."
+                return
+            }
+            toDelete = matched
+        } else {
+            toDelete = liveClearable
+        }
+        let total = toDelete.count
         guard total > 0 else { return }
+        card.phase = .working(label: "Clearing card", done: 0, total: total)
         card.lastRecoveredURLs = []
         let hash = settings.hashBeforeDelete
         Task {
-            let done = await run(card, label: "Clearing card", items: verified + skipped) { op, item, id in
+            let done = await run(card, label: "Clearing card", items: toDelete) { op, item, id in
                 item.verdict == .missing
                     ? try op.deleteUnmatchedFromCard(item, cardID: id)
                     : try op.deleteFromCard(item, cardID: id, hashVerify: hash)
@@ -2147,21 +2202,41 @@ final class AppModel {
             card.lastResult = done.count == total
                 ? "Cleared \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") from \(card.ref.name)."
                 : "Cleared \(done.count.formatted()) of \(total.formatted()) frames from \(card.ref.name)."
-            scan(card, preserveErrors: true)
+            if cards.contains(where: { $0.id == card.id }) {
+                scan(card, preserveErrors: true)
+            }
         }
     }
 
-    func deleteOtherShoots(_ card: CardModel) {
+    func deleteOtherShoots(_ card: CardModel, items snapshot: [CardItem]? = nil) {
         guard !card.isBusy else { return }
-        let items = otherShootItems(card)
+        let liveOthers = otherShootItems(card)
+        let items: [CardItem]
+        if let snapshot {
+            let liveByID = Dictionary(uniqueKeysWithValues: liveOthers.map { ($0.id, $0) })
+            let matched = snapshot.compactMap { snap -> CardItem? in
+                guard let live = liveByID[snap.id], live.verdict == .ignored else { return nil }
+                return live
+            }
+            guard matched.count == snapshot.count else {
+                card.lastResult = "Card status changed while confirming — review and try again."
+                return
+            }
+            items = matched
+        } else {
+            items = liveOthers
+        }
         guard !items.isEmpty else { return }
+        card.phase = .working(label: "Removing other shoots", done: 0, total: items.count)
         card.lastRecoveredURLs = []
         Task {
             let done = await run(card, label: "Removing other shoots", items: items) { op, item, id in
                 try op.deleteUnmatchedFromCard(item, cardID: id)
             }
             card.lastResult = "Removed \(done.count.formatted()) \(done.count == 1 ? "file" : "files") from other shoots."
-            scan(card, preserveErrors: true)
+            if cards.contains(where: { $0.id == card.id }) {
+                scan(card, preserveErrors: true)
+            }
         }
     }
 

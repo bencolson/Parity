@@ -4,8 +4,8 @@ import ParityCore
 struct CardPanel: View {
     @Environment(AppModel.self) private var model
     let card: CardModel
-    @State private var confirmDelete = false
-    @State private var confirmOther = false
+    @State private var pendingClearItems: [CardItem]?
+    @State private var pendingOtherItems: [CardItem]?
     @State private var showAnomalies = false
     @State private var showOtherMedia = false
     @State private var diagnosedRow: String?
@@ -318,14 +318,32 @@ struct CardPanel: View {
         let skipped = model.skippedItems(card)
         let others = model.otherShootItems(card)
         let clearable = deletable.count + skipped.count
+        let needsOtherShootConfirm = r.sessionFrameCount > 0
+            && !others.isEmpty
+            && r.count(.intact) + r.count(.trashed) == 0
+            && repair == 0
+            && r.count(.missing) == 0
+            && others.contains { !model.isResolved($0, .acknowledged, cardID: card.id) }
 
         let hasAnyAction = repair > 0
             || !missing.isEmpty
+            || needsOtherShootConfirm
             || (model.settings.hashVerifyAll && !unverified.isEmpty)
             || (model.settings.allowCardDeletion && (clearable > 0 || !others.isEmpty))
 
         if hasAnyAction {
             VStack(alignment: .leading, spacing: 6) {
+                if needsOtherShootConfirm {
+                    Button {
+                        model.acknowledge(others, on: card)
+                    } label: {
+                        Text("Confirm Other Shoot")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Confirm these frames belong to another shoot so this card can be marked Safe to Format.")
+                }
+
                 if repair > 0 {
                     Button {
                         model.repairAll(card)
@@ -365,36 +383,46 @@ struct CardPanel: View {
 
                 if model.settings.allowCardDeletion && clearable > 0 {
                     Button(role: .destructive) {
-                        confirmDelete = true
+                        // Snapshot the exact items shown in the confirmation dialog so live report
+                        // updates while the dialog is open can never delete unconfirmed files.
+                        pendingClearItems = deletable + skipped
                     } label: {
                         Text("Clear \(Fmt.plural(clearable, "Frame")) from Card…")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .confirmationDialog(
-                        "Clear \(Fmt.plural(clearable, "Frame")) from \(card.ref.name)?",
-                        isPresented: $confirmDelete
-                    ) {
-                        Button("Clear Card", role: .destructive) { model.deleteVerified(card) }
-                    } message: {
-                        Text(deleteMessage(verified: deletable.count, skipped: skipped.count))
+                        "Clear \(Fmt.plural(pendingClearItems?.count ?? clearable, "Frame")) from \(card.ref.name)?",
+                        isPresented: Binding(get: { pendingClearItems != nil }, set: { if !$0 { pendingClearItems = nil } }),
+                        presenting: pendingClearItems
+                    ) { items in
+                        Button("Clear Card", role: .destructive) {
+                            model.deleteVerified(card, items: items)
+                        }
+                    } message: { items in
+                        let vCount = items.filter { $0.verdict != .missing }.count
+                        let sCount = items.filter { $0.verdict == .missing }.count
+                        Text(deleteMessage(verified: vCount, skipped: sCount))
                     }
                 }
 
                 if model.settings.allowCardDeletion && !others.isEmpty && clearable == 0 {
                     Button(role: .destructive) {
-                        confirmOther = true
+                        pendingOtherItems = others
                     } label: {
                         Text("Remove \(Fmt.plural(others.count, "File")) from Other Shoots…")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .confirmationDialog(
-                        "Remove \(Fmt.plural(others.count, "File")) from Other Shoots?",
-                        isPresented: $confirmOther
-                    ) {
-                        Button("Remove Permanently", role: .destructive) { model.deleteOtherShoots(card) }
-                    } message: {
+                        "Remove \(Fmt.plural(pendingOtherItems?.count ?? others.count, "File")) from Other Shoots?",
+                        isPresented: Binding(get: { pendingOtherItems != nil }, set: { if !$0 { pendingOtherItems = nil } }),
+                        presenting: pendingOtherItems
+                    ) { items in
+                        Button("Remove Permanently", role: .destructive) {
+                            model.deleteOtherShoots(card, items: items)
+                        }
+                    } message: { _ in
                         Text("These files are outside this project's shoot days and cannot be verified. Make sure they are backed up elsewhere before continuing.")
                     }
                 }

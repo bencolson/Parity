@@ -348,11 +348,31 @@ public enum CR3Inspector {
         // Payload sampling: catches zero-filled files that still carry an `ftyp` header.
         if kind == .cr3, size > 1 << 20 {
             let fractions: [Double] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.98]
+            var singleZeroOffset: UInt64?
             for f in fractions {
                 let off = UInt64(Double(size) * f) & ~4095
                 let block = try src.read(at: off, count: 4096)
                 result.samples += 1
-                if block.isAllZero { result.zeroSamples += 1 }
+                if block.isAllZero {
+                    result.zeroSamples += 1
+                    singleZeroOffset = off
+                }
+            }
+            // If exactly one sample was all zeros (e.g. a zero-filled tail smaller than 10% of the file),
+            // probe neighboring 4 KB blocks around it and only confirm corruption if the zero run continues.
+            if result.zeroSamples == 1, let off = singleZeroOffset {
+                var probes: [UInt64] = []
+                if off >= (16 << 10) { probes.append(off - (16 << 10)) }
+                if off + (8 << 10) + 4096 <= size { probes.append(off + (8 << 10)) }
+                if off + (16 << 10) + 4096 <= size { probes.append(off + (16 << 10)) }
+                for probeOff in probes {
+                    let block = try src.read(at: probeOff, count: 4096)
+                    result.samples += 1
+                    if block.isAllZero {
+                        result.zeroSamples += 1
+                        break
+                    }
+                }
             }
         }
         return result

@@ -95,18 +95,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.isSyncingBackups else { return .terminateNow }
+        let syncing = model.isSyncingBackups
+        let cardBusy = model.cards.contains(where: \.isBusy)
+        let recovering = model.isRecoveringBackupCaptures
+        guard syncing || cardBusy || recovering else { return .terminateNow }
+
         let alert = NSAlert()
-        alert.messageText = "Backup in Progress"
-        alert.informativeText = "Quitting now will pause the active backup transfer. Large files will resume from where they stopped next time Parity runs."
-        alert.addButton(withTitle: "Keep Running")
-        alert.addButton(withTitle: "Pause and Quit")
-        NSApp.activate(ignoringOtherApps: true)
-        if Diagnostics.runModal(alert) == .alertSecondButtonReturn {
-            model.pauseBackupSync()
-            return .terminateNow
+        if syncing {
+            alert.messageText = "Backup in Progress"
+            alert.informativeText = "Quitting now will pause the active backup transfer and save its checkpoint so large files resume next time Parity runs."
+            alert.addButton(withTitle: "Keep Running")
+            alert.addButton(withTitle: "Pause and Quit")
+        } else {
+            alert.messageText = "File Operation in Progress"
+            alert.informativeText = "Parity is currently repairing, recovering, or clearing files. Wait for it to finish, or quit once the current file completes."
+            alert.addButton(withTitle: "Keep Running")
+            alert.addButton(withTitle: "Quit After Current File")
         }
-        return .terminateCancel
+        NSApp.activate(ignoringOtherApps: true)
+        guard Diagnostics.runModal(alert) == .alertSecondButtonReturn else { return .terminateCancel }
+
+        if syncing { model.pauseBackupSync() }
+        // Wait for background workers to flush checkpoints and finish atomic commits before exiting.
+        Task { @MainActor in
+            let deadline = Date().addingTimeInterval(15)
+            while (model.isSyncingBackups || model.cards.contains(where: \.isBusy) || model.isRecoveringBackupCaptures),
+                  Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     // MARK: Status Item & Popover

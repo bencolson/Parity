@@ -62,7 +62,7 @@ public struct IoTuningOverrides: Sendable, Hashable {
     }
 
     public func applied(to p: IoTuningProfile) -> IoTuningProfile {
-        IoTuningProfile(
+        var out = IoTuningProfile(
             slabBytes: min(slabBytes ?? p.slabBytes, 64 << 20),
             ringSlabCount: p.ringSlabCount,
             smallFileThresholdBytes: min(smallFileThresholdBytes ?? p.smallFileThresholdBytes, Self.maxSmallFileThresholdBytes),
@@ -73,6 +73,8 @@ public struct IoTuningOverrides: Sendable, Hashable {
             smallFileFlushBatch: smallFileFlushBatch ?? p.smallFileFlushBatch,
             pipelineVerification: pipelineVerification ?? p.pipelineVerification
         )
+        out.skipsVerification = p.skipsVerification
+        return out
     }
 }
 
@@ -173,14 +175,17 @@ public final class AlignedSlabPool: @unchecked Sendable {
 
     fileprivate func recycle(_ slab: SlabRef) {
         condition.lock()
-        freeList.append(slab)
-        condition.signal()
+        if !closed {
+            freeList.append(slab)
+            condition.signal()
+        }
         condition.unlock()
     }
 
     public func close() {
         condition.lock()
         closed = true
+        freeList.removeAll()
         condition.broadcast()
         condition.unlock()
     }
@@ -422,7 +427,10 @@ final class PipelinedVerifier: @unchecked Sendable {
         /// lands after the read leaves the backup visibly older (and recopied next pass) rather than
         /// carrying the new mtime over stale content.
         var sourceMtime: Double?
-        var archiveExisting: @Sendable (URL) throws -> Void
+        /// Exact source stamp (size, mtime, ctime) captured from the descriptor the bytes were read through.
+        var sourceStamp: FileStamp? = nil
+        /// Archives the existing file at `destinationURL` before replacing it, returning the archive URL if moved.
+        var archiveExisting: @Sendable (URL) throws -> URL?
     }
 
     struct CompletedCommit: Sendable {
@@ -430,6 +438,7 @@ final class PipelinedVerifier: @unchecked Sendable {
         var hash: UInt64
         var copiedBytes: UInt64
         var backupMtime: Double
+        var sourceStamp: FileStamp?
         var datesPreserved: Bool
         var metadataDegraded: Bool
         var resumeModeWasZeroReread: Bool
@@ -623,19 +632,24 @@ final class PipelinedVerifier: @unchecked Sendable {
                 overrideMtime: job.sourceMtime
             )
 
-            // 3. Archive previous copy before replacing if overwriting.
-            if item.isOverwrite && fm.fileExists(atPath: item.destinationURL.path) {
+            // 3. Archive previous copy before replacing if any file exists at destinationURL
+            //    (including a file created after planning when `isOverwrite` was false).
+            var archivedOriginalURL: URL?
+            if fm.fileExists(atPath: item.destinationURL.path) {
                 var existingStat = stat()
-                if lstat(item.destinationURL.path, &existingStat) == 0 && (existingStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
-                    _ = chflags(item.destinationURL.path, existingStat.st_flags & ~UInt32(UF_IMMUTABLE))
+                if lstat(item.destinationURL.path, &existingStat) == 0 && (existingStat.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND)) != 0 {
+                    _ = chflags(item.destinationURL.path, existingStat.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND))
                 }
-                try job.archiveExisting(item.destinationURL)
+                archivedOriginalURL = try job.archiveExisting(item.destinationURL)
             }
 
-            // 4. Atomic commit via rename(2).
+            // 4. Atomic commit via rename(2). If rename fails after archiving the prior copy, restore it.
             guard rename(tmpURL.path, item.destinationURL.path) == 0 else {
                 let err = errno
                 unlink(tmpURL.path)
+                if let archived = archivedOriginalURL, fm.fileExists(atPath: archived.path), !fm.fileExists(atPath: item.destinationURL.path) {
+                    try? fm.moveItem(at: archived, to: item.destinationURL)
+                }
                 throw ParityError.io("Commit \(item.relativePath)", err)
             }
             store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
@@ -649,6 +663,7 @@ final class PipelinedVerifier: @unchecked Sendable {
                 hash: job.expectedHash,
                 copiedBytes: job.copiedBytes,
                 backupMtime: finalMtime,
+                sourceStamp: job.sourceStamp,
                 datesPreserved: deferredMeta.datesPreserved,
                 metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
                 resumeModeWasZeroReread: job.resumeModeWasZeroReread,

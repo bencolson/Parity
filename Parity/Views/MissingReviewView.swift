@@ -9,7 +9,11 @@ struct MissingReviewView: View {
     @State private var selected = Set<String>()
     @State private var initialized = false
 
-    private var card: CardModel? { model.cards.first { $0.id == model.reviewCardID } ?? model.cards.first }
+    /// Strictly matches the card opened for review; never falls back to another mounted card on unmount.
+    private var card: CardModel? {
+        guard let id = model.reviewCardID else { return nil }
+        return model.cards.first { $0.id == id }
+    }
     private var items: [CardItem] {
         (card?.report?.items(.missing) ?? []).filter { !model.isResolved($0, .skipped, cardID: card?.id) }
             .sorted { ($0.realTime ?? .distantPast) < ($1.realTime ?? .distantPast) }
@@ -49,6 +53,15 @@ struct MissingReviewView: View {
         }
         .onAppear(perform: selectAll)
         .onChange(of: model.reviewCardID) { initialized = false; selectAll() }
+        .onChange(of: card?.id) {
+            if card == nil {
+                selected = []
+                initialized = false
+            } else {
+                initialized = false
+                selectAll()
+            }
+        }
     }
 
     private var subtitle: String {

@@ -108,7 +108,7 @@ public enum TimelineBuilder {
 
         // One entry per unique frame; prefer the healthiest session copy. Bucketed by rank (a stable
         // order) rather than sorted, because each comparison would copy the files' inspections.
-        var byRank: [[Int]] = Array(repeating: [], count: 4)
+        var byRank: [[Int]] = Array(repeating: [], count: 5)
         for (i, f) in project.files.enumerated() { byRank[rank(f)].append(i) }
         for i in byRank.joined() {
             let f = project.files[i]
@@ -177,7 +177,7 @@ public enum TimelineBuilder {
                 for fr in frames {
                     let settled = fr.coverage == .verified || fr.coverage == .waived || fr.coverage == .exempt
                     if settled || fr.available {
-                        if settled, let c = current { requests.append(c); current = nil }
+                        if let c = current { requests.append(c); current = nil }
                         continue
                     }
                     let proxy = fr.coverage == .proxy ? 1 : 0
@@ -200,9 +200,9 @@ public enum TimelineBuilder {
 
     private static func rank(_ f: SessionFile) -> Int {
         switch f.health {
-        case .intact: return f.bucket == .trash ? 1 : 0
-        case .proxyStub: return 2
-        default: return 3
+        case .intact: return f.bucket == .trash ? 2 : 0
+        case .proxyStub: return f.bucket == .trash ? 3 : 1
+        default: return 4
         }
     }
 }

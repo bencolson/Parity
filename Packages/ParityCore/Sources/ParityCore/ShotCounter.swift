@@ -57,7 +57,13 @@ public struct ShotCounter: Codable, Sendable, Hashable {
 /// Bits the frames don't settle, or disagree on, make a distance unknown rather than a guess.
 struct ShotSequence {
     struct Line: Hashable { var body: String; var encoding: ShotCounter.Encoding; var series: String }
-    private struct Key { var bits: UInt32 = 0; var known: UInt32 = 0 }
+    private struct Key {
+        var bits: UInt32 = 0
+        var known: UInt32 = 0
+        /// Counter bits that held the same value on every frame in the line.
+        var constantMask: UInt32 = 0
+        var constantValue: UInt32 = 0
+    }
     private var keys: [Line: Key] = [:]
 
     static func line(_ m: CaptureMetadata) -> Line? {
@@ -86,6 +92,13 @@ struct ShotSequence {
             if a.value >> UInt32(bit) & 1 == 0 { votes[bit].zero += 1 } else { votes[bit].one += 1 }
         }
         var key = Key()
+        let fullMask: UInt32 = (1 << UInt32(ShotCounter.imageIDBits)) - 1
+        if let first = frames.first?.value {
+            var varying: UInt32 = 0
+            for f in frames.dropFirst() { varying |= (f.value ^ first) }
+            key.constantMask = (~varying) & fullMask
+            key.constantValue = first & key.constantMask
+        }
         for (bit, v) in votes.enumerated() where max(v.zero, v.one) > 4 * min(v.zero, v.one) {
             // A camera can repeat numbers after losing power, so accept a few contrary votes.
             key.known |= 1 << UInt32(bit)
@@ -106,7 +119,24 @@ struct ShotSequence {
             return ShotCounter.linearFileNumber(c.value).map { Position(line: line, group: 0, index: $0) }
         case .canonImageID:
             guard let key = keys[line], key.known != 0 else { return nil }
-            return Position(line: line, group: c.value & ~key.known, index: Int64((c.value ^ key.bits) & key.known))
+            // Only the contiguous low-bit prefix forms a continuous counter: a varying unknown bit
+            // below a known bit would split consecutive shots into separate groups with fake gaps.
+            // Unresolved bits below the highest known bit that are constant across the entire line
+            // cancel out in `(b ^ key) - (a ^ key)`, so bridging through them preserves exact distances.
+            let fullMask: UInt32 = (1 << UInt32(ShotCounter.imageIDBits)) - 1
+            let highestKnown = 31 - key.known.leadingZeroBitCount
+            let lowBitsMask: UInt32 = highestKnown >= ShotCounter.imageIDBits
+                ? fullMask
+                : (1 << UInt32(highestKnown + 1)) - 1
+            let effectiveKnown = key.known | (key.constantMask & lowBitsMask)
+            let lowestUnknown = (~effectiveKnown).trailingZeroBitCount
+            let contiguousMask: UInt32 = lowestUnknown >= ShotCounter.imageIDBits
+                ? fullMask
+                : (1 << UInt32(lowestUnknown)) - 1
+            guard contiguousMask != 0 else { return nil }
+            let bridgedConstant = (key.constantMask & contiguousMask) & ~key.known
+            guard (c.value & bridgedConstant) == (key.constantValue & bridgedConstant) else { return nil }
+            return Position(line: line, group: c.value & ~contiguousMask, index: Int64((c.value ^ key.bits) & contiguousMask))
         }
     }
 

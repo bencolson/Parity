@@ -61,12 +61,12 @@ extension BackupStatus {
 
 extension Array where Element == BackupStatus {
     /// Reconciles each status snapshot's `destination` with the latest user-configured destination
-    /// matching its `id`, so settings edits (such as switching Sync ↔ Verify Only) take effect
-    /// immediately and survive in-flight refreshes.
+    /// matching its `id`, dropping any destinations that were removed while a refresh was in flight.
     public func applyingLiveDestinations(_ destinations: [BackupDestination]) -> [BackupStatus] {
         let liveByID = Dictionary(destinations.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
-        return map { status in
-            guard let live = liveByID[status.destination.id], live != status.destination else { return status }
+        return compactMap { status in
+            guard let live = liveByID[status.destination.id] else { return nil }
+            guard live != status.destination else { return status }
             var copy = status
             copy.destination = live
             return copy
@@ -444,14 +444,10 @@ public struct VolumeSpaceStatus: Sendable, Hashable {
             .volumeTotalCapacityKey,
         ]
         guard let rv = try? url.resourceValues(forKeys: keys) else { return nil }
-        let available: UInt64?
-        if let imp = rv.volumeAvailableCapacityForImportantUsage, imp >= 0 {
-            available = UInt64(imp)
-        } else if let plain = rv.volumeAvailableCapacity, plain >= 0 {
-            available = UInt64(plain)
-        } else {
-            available = nil
-        }
+        let available = BackupVolumeCheck.availableCapacity(
+            important: rv.volumeAvailableCapacityForImportantUsage,
+            plain: rv.volumeAvailableCapacity
+        )
         guard let avail = available, let total = rv.volumeTotalCapacity, total > 0 else { return nil }
         return assess(availableBytes: avail, totalBytes: UInt64(total))
     }
@@ -588,14 +584,17 @@ public struct BackupChecksumSummary: Sendable, Equatable {
     }
 
     /// The summary to show after a refresh that compared nothing itself. A sync replaces bad copies and
-    /// verifies what it writes, so an earlier problem must not outlive its cause.
+    /// verifies what it writes, so an earlier problem must not outlive its cause—and a previously matched
+    /// summary must not hide newly discovered damage, mismatches, or unverified files.
     public func updated(for statuses: [BackupStatus]) -> BackupChecksumSummary? {
         switch kind {
         case .mismatched, .damaged:
             return BackupChecksumSummary(statuses)
         case .paused:
             return statuses.contains { $0.isConnected && $0.checksumPendingCount > 0 } ? self : BackupChecksumSummary(statuses)
-        case .matched, .unreadable:  // read errors aren't stored, so only another run can clear them
+        case .matched:
+            return BackupChecksumSummary(statuses)
+        case .unreadable:  // read errors aren't stored, so only another run can clear them
             return self
         }
     }
@@ -753,13 +752,30 @@ public enum BackupDiscovery {
     public static func backupFolder(for session: SessionRef, in chosen: URL) -> URL {
         let chosen = chosen.standardizedFileURL
         if !isVolumeRoot(chosen) {
-            if let picked = SessionLocator.session(containing: chosen)?.url, !isVolumeRoot(picked) { return picked }
+            if let picked = SessionLocator.session(containing: chosen)?.url, !isVolumeRoot(picked),
+               sessionFolderMatches(picked, session: session) {
+                return picked
+            }
             if chosen.lastPathComponent.lowercased() == session.name.lowercased() { return chosen }
         }
         let direct = chosen.appendingPathComponent(session.name, isDirectory: true).standardizedFileURL
         if FileManager.default.fileExists(atPath: direct.path) { return direct }
         let copies = discover(for: [session], under: [chosen]).map(\.backupSession.url)
         return copies.min { ($0.pathComponents.count, $0.path) < ($1.pathComponents.count, $1.path) } ?? direct
+    }
+
+    /// True when a Capture One session folder belongs to `session` (folder name or `.cosessiondb`
+    /// stem matches case-insensitively), preventing another shoot's session folder from being chosen.
+    private static func sessionFolderMatches(_ dir: URL, session: SessionRef) -> Bool {
+        let target = session.name.lowercased()
+        if dir.lastPathComponent.lowercased() == target { return true }
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return false }
+        return items.contains {
+            $0.pathExtension.lowercased() == "cosessiondb"
+                && $0.deletingPathExtension().lastPathComponent.lowercased() == target
+        }
     }
 
     /// True when a change on a connected drive could mean a backup of one of `sessions` just appeared (or went
@@ -876,7 +892,16 @@ public enum BackupVerifier {
             }
         }
 
-        guard FileManager.default.fileExists(atPath: destination.backupURL.path) else {
+        let mountedVol = BackupVolumeCheck.mountedVolume(for: destination.backupURL)
+        let uuidMismatch: Bool = {
+            guard let expectedUUID = destination.volumeUUID else { return false }
+            guard let vol = mountedVol,
+                  let actualUUID = try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
+                return true
+            }
+            return expectedUUID != actualUUID
+        }()
+        guard mountedVol != nil, !uuidMismatch, FileManager.default.fileExists(atPath: destination.backupURL.path) else {
             return BackupStatus(
                 destination: destination,
                 isConnected: false,
@@ -1026,7 +1051,7 @@ public enum BackupVerifier {
                     case .changed:
                         // Written to while being read (an edit, or a sync in progress): no verdict, retry later.
                         break
-                    case .compared(let matched, let ps, let bs):
+                    case .compared(let matched, let ps, let bs, let xxh64):
                         if isFrame {
                             hashChecked += 1
                             if matched { frames[p.key] = .checksumVerified } else { hashMismatches += 1; frames[p.key] = .problem }
@@ -1035,7 +1060,8 @@ public enum BackupVerifier {
                             filesComparedNow += 1
                             if !matched { fileMismatches.append(p.key) }
                         }
-                        records[p.key] = BackupHashRecord(primary: ps, backup: bs, at: now, matched: matched)
+                        let knownHash = xxh64 ?? (isFrame ? stored[p.key]?.xxh64 : storedFiles[p.key]?.xxh64)
+                        records[p.key] = BackupHashRecord(primary: ps, backup: bs, at: now, matched: matched, xxh64: knownHash)
                         if records.count >= 25 { flush() }
                     }
                 }
@@ -1077,7 +1103,7 @@ public enum BackupVerifier {
     }
 
     enum Comparison {
-        case compared(matched: Bool, primary: FileStamp, backup: FileStamp)
+        case compared(matched: Bool, primary: FileStamp, backup: FileStamp, xxh64: String?)
         case unreadable
         case changed
         case stopped
@@ -1096,7 +1122,7 @@ public enum BackupVerifier {
             return .unreadable
         }
         guard FileStamp.of(p.primary) == ps, FileStamp.of(p.backup) == bs else { return .changed }
-        return .compared(matched: h1 == h2, primary: ps, backup: bs)
+        return .compared(matched: h1 == h2, primary: ps, backup: bs, xxh64: h1 == h2 ? h1.hex16 : nil)
     }
 
     /// Regular files under `root` that a sync copies, other than CR3s and the session database,
@@ -1106,7 +1132,6 @@ public enum BackupVerifier {
         let rootParts = root.pathComponents
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                      options: [.skipsPackageDescendants]) else { return [] }
-        let cutoff = settledBefore.timeIntervalSince1970
         var out: [(String, URL, FileStamp)] = []
         for case let raw as URL in e {
             let url = raw.standardizedFileURL
@@ -1122,7 +1147,8 @@ public enum BackupVerifier {
             if ext == "cr3" || ext == "cosessiondb" || BackupExclusions.shouldSkipFile(name: name) { continue }
             // Online-only placeholders: hashing would download them (the sync skips them too).
             if ProjectScanner.isDataless(url) { continue }
-            guard let stamp = FileStamp.of(url), stamp.size > 0, stamp.mtime < cutoff else { continue }
+            guard let stamp = FileStamp.of(url), stamp.size > 0,
+                  stamp.mtime < settledBefore.timeIntervalSince1970 else { continue }
             out.append((relParts.joined(separator: "/"), url, stamp))
         }
         return out
@@ -1239,11 +1265,15 @@ public enum WrapNotes {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact")
                 } else {
                     var details: [String] = []
+                    if b.isWholeDrive { details.append("whole drive — not synced") }
                     if b.missingCount > 0 { details.append("\(b.missingCount.formatted()) missing") }
                     if b.damagedCount > 0 { details.append("\(b.damagedCount.formatted()) damaged") }
-                    if b.hashMismatchCount > 0 { details.append("\(b.hashMismatchCount.formatted()) checksum mismatch") }
+                    if b.hashMismatchCount > 0 { details.append("\(b.hashMismatchCount.formatted()) CR3 checksum mismatch") }
+                    if b.fileMismatchCount > 0 { details.append("\(b.fileMismatchCount.formatted()) other \(b.fileMismatchCount == 1 ? "file" : "files") checksum mismatch") }
+                    if b.hashReadErrorCount > 0 { details.append("\(b.hashReadErrorCount.formatted()) unreadable") }
                     if b.backupOnlyCount > 0 { details.append("\(b.backupOnlyCount.formatted()) backup-only") }
-                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (\(details.joined(separator: ", ")))")
+                    let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact\(suffix)")
                 }
             }
         }
