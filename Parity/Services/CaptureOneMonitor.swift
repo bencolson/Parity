@@ -35,7 +35,7 @@ final class CaptureOneMonitor {
     }
 
     nonisolated static func isCaptureOne(_ app: NSRunningApplication?) -> Bool {
-        guard let app else { return false }
+        guard let app, app.activationPolicy == .regular else { return false }
         let id = app.bundleIdentifier?.lowercased() ?? ""
         return id.contains("captureone") || (app.localizedName ?? "").hasPrefix("Capture One")
     }
@@ -49,7 +49,8 @@ final class CaptureOneMonitor {
     /// or modal Capture One instance never blocks Parity's UI or its scans.
     func currentSession() async -> SessionRef? {
         confirmedNoDocument = false
-        guard let id = Self.runningApp()?.bundleIdentifier else { return nil }
+        guard let id = Self.runningApp()?.bundleIdentifier,
+              id.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else { return nil }
         let outcome = await Task.detached(priority: .utility) { () -> (session: SessionRef?, denied: Bool, noDocument: Bool) in
             // In Capture One 16+, `path of current document` returns the session's parent folder
             // (e.g. /Users/.../Pictures/) while `name` is "<Session>.cosessiondb" and `captures` is
@@ -170,9 +171,14 @@ enum OSAScriptRunner {
         DispatchQueue.global(qos: .utility).async(group: reader) { captured.err = err.fileHandleForReading.readDataToEndOfFile() }
         if done.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            done.wait()
+            if done.wait(timeout: .now() + 2.0) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 2.0)
+            }
+            _ = reader.wait(timeout: .now() + 1.0)
+            return Result(output: nil, automationDenied: false)
         }
-        reader.wait()
+        _ = reader.wait(timeout: .now() + 2.0)
         let stderr = String(decoding: captured.err, as: UTF8.self)
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             return Result(output: nil, automationDenied: stderr.contains("-1743"))

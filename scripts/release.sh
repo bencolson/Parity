@@ -39,7 +39,7 @@ detect_team_id() {
 
 VERSION="${VERSION:-v$(awk -F'"' '/MARKETING_VERSION:/ { print $2; exit }' project.yml)}"
 MARKETING="${VERSION#v}"
-BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(date +%Y%m%d%H%M)}}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 DMG="$OUT/Parity-$MARKETING.dmg"
 
 TEAM_ID="${TEAM_ID:-$(read_xcconfig DEVELOPMENT_TEAM)}"
@@ -124,8 +124,8 @@ notary_submit() {
   else
     : "${ASC_KEY_ID:?set NOTARY_PROFILE or ASC_KEY_ID/ASC_ISSUER_ID/ASC_KEY_P8}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_P8:?}"
     local key="$OUT/AuthKey.p8"
-    printf '%s' "$ASC_KEY_P8" > "$key"
-    trap 'rm -f "$key"' RETURN
+    (umask 077 && printf '%s' "$ASC_KEY_P8" > "$key")
+    trap 'rm -f "$key"' RETURN EXIT INT TERM
     xcrun notarytool submit "$file" --key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
   fi
 }

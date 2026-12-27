@@ -256,21 +256,35 @@ enum Diagnostics {
             o.environment = "production"
             #endif
             o.sendDefaultPii = false
-            o.tracesSampleRate = 0.2
+            // Never generate/upload persistent session UUIDs (`did`), swizzle FileIO, or inject
+            // `sentry-trace` / `baggage` headers into outgoing HTTP requests (such as Sparkle updates).
+            o.enableAutoSessionTracking = false
+            o.enableFileIOTracing = false
+            o.enableNetworkTracking = false
+            o.enableNetworkBreadcrumbs = false
+            o.tracePropagationTargets = []
+            o.tracesSampleRate = nil
             o.enableAppHangTracking = true
             // Paths contain client and shoot names: scrub them before anything leaves the Mac.
             o.beforeSend = { event in
+                guard UserDefaults.standard.bool(forKey: "sendDiagnostics") else { return nil }
                 redact(event)
                 return event
             }
             o.beforeBreadcrumb = { crumb in
+                guard UserDefaults.standard.bool(forKey: "sendDiagnostics") else { return nil }
                 if let m = crumb.message { crumb.message = scrub(m) }
+                if let d = crumb.data { crumb.data = d.mapValues(scrubStrings) }
                 return crumb
             }
         }
     }
 
-    static func stop() { SentrySDK.close() }
+    static func stop() {
+        // `beforeSend` drops queued events once `sendDiagnostics` is false; close off-main so
+        // SentrySDK.close()'s flush timeout never stalls the UI.
+        DispatchQueue.global(qos: .utility).async { SentrySDK.close() }
+    }
 
     /// Removes anything that could name a client, shoot or file. Sentry copies an error's text and
     /// userInfo into the exception, its mechanism and a "user info" context. That text can hold bare
@@ -279,6 +293,11 @@ enum Diagnostics {
         event.user = nil
         event.serverName = nil
         event.context?["user info"] = nil
+        if let extra = event.extra { event.extra = extra.mapValues(scrubStrings) }
+        event.breadcrumbs?.forEach { crumb in
+            if let m = crumb.message { crumb.message = scrub(m) }
+            if let d = crumb.data { crumb.data = d.mapValues(scrubStrings) }
+        }
         event.exceptions?.forEach { e in
             // `meta.error` is Sentry's own copy of just the domain and code, which it groups reports by.
             if let error = e.mechanism?.meta?.error {

@@ -556,7 +556,7 @@ struct TrialSyncView: View {
             }
             .keyboardShortcut(.cancelAction)
 
-            let canRun = plan.preflightIssue == nil && plan.hasWork && !model.isSyncingBackups && !model.isRecoveringBackupCaptures
+            let canRun = plan.preflightIssue == nil && plan.hasWork && !model.isSyncingBackups && !model.isVerifyingBackups && !model.isRecoveringBackupCaptures
             Button(runButtonTitle(plan)) {
                 if requiresDestructiveConfirmation(plan) {
                     confirmDestructivePlan = plan
