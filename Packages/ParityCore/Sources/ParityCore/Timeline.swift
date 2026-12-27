@@ -108,14 +108,15 @@ public enum TimelineBuilder {
 
         // One entry per unique frame; prefer the healthiest session copy. Bucketed by rank (a stable
         // order) rather than sorted, because each comparison would copy the files' inspections.
-        var byRank: [[Int]] = Array(repeating: [], count: 4)
+        var byRank: [[Int]] = Array(repeating: [], count: 5)
         for (i, f) in project.files.enumerated() { byRank[rank(f)].append(i) }
         for i in byRank.joined() {
             let f = project.files[i]
             guard let k = f.key, let m = f.metadata, let t = m.cameraTime, dedupe.insert(k).inserted else { continue }
             let real = project.clock.realTime(cameraTime: t, body: m.bodyID)
+            let age = project.scannedAt.timeIntervalSince(f.modified)
             let isInFlightProxy = f.health == .proxyStub && proxyGracePeriod > 0
-                && project.scannedAt.timeIntervalSince(f.modified) <= proxyGracePeriod
+                && age <= proxyGracePeriod && age >= -proxyGracePeriod
             let cov: Coverage
             if f.health == .intact || isInFlightProxy {
                 let id = k.description
@@ -177,7 +178,7 @@ public enum TimelineBuilder {
                 for fr in frames {
                     let settled = fr.coverage == .verified || fr.coverage == .waived || fr.coverage == .exempt
                     if settled || fr.available {
-                        if settled, let c = current { requests.append(c); current = nil }
+                        if let c = current { requests.append(c); current = nil }
                         continue
                     }
                     let proxy = fr.coverage == .proxy ? 1 : 0
@@ -200,9 +201,9 @@ public enum TimelineBuilder {
 
     private static func rank(_ f: SessionFile) -> Int {
         switch f.health {
-        case .intact: return f.bucket == .trash ? 1 : 0
-        case .proxyStub: return 2
-        default: return 3
+        case .intact: return f.bucket == .trash ? 2 : 0
+        case .proxyStub: return f.bucket == .trash ? 3 : 1
+        default: return 4
         }
     }
 }
@@ -267,7 +268,8 @@ public enum GapDetector {
                       curr.realTime >= prev.realTime.addingTimeInterval(-5) else { continue }
                 if missing == 0 { steps[run.line, default: (0, 0)].single += 1; continue }
                 steps[run.line, default: (0, 0)].jumps += 1
-                if gracePeriod > 0, project.scannedAt.timeIntervalSince(curr.modified) <= gracePeriod { continue }
+                let age = project.scannedAt.timeIntervalSince(curr.modified)
+                if gracePeriod > 0, age <= gracePeriod, age >= -gracePeriod { continue }
                 found[run.line, default: []].append(FrameGap(
                     body: run.line.body, label: curr.label,
                     afterCounter: prev.counter, beforeCounter: curr.counter,

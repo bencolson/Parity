@@ -89,6 +89,9 @@ public struct BackupPartialRecord: Sendable, Hashable {
     public var relativePath: String
     public var sourceSize: UInt64
     public var sourceMtime: Double
+    /// Source status-change time (`ctime`) when the checkpoint was written, catching same-size
+    /// same-mtime edits before resuming. Nil on legacy checkpoints written before this was tracked.
+    public var sourceCtime: Double?
     public var bytesWritten: UInt64
     public var prefixXXH64: String
     /// True when the staging descriptor was flushed cleanly before pausing.
@@ -99,9 +102,11 @@ public struct BackupPartialRecord: Sendable, Hashable {
     public var tailXXH64: String?
 
     public init(relativePath: String, sourceSize: UInt64, sourceMtime: Double,
+                sourceCtime: Double? = nil,
                 bytesWritten: UInt64, prefixXXH64: String,
                 cleanFlush: Bool = false, hashState: Data? = nil, tailXXH64: String? = nil) {
         self.relativePath = relativePath; self.sourceSize = sourceSize; self.sourceMtime = sourceMtime
+        self.sourceCtime = sourceCtime
         self.bytesWritten = bytesWritten; self.prefixXXH64 = prefixXXH64
         self.cleanFlush = cleanFlush; self.hashState = hashState; self.tailXXH64 = tailXXH64
     }
@@ -176,6 +181,7 @@ public final class IndexStore: @unchecked Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent("parity.sqlite").path
         guard sqlite3_open(path, &db) == SQLITE_OK else { throw ParityError.io("Open index database", EIO) }
+        sqlite3_busy_timeout(db, 5000)
         try exec("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS file_cache(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, inspection BLOB);
@@ -230,6 +236,9 @@ public final class IndexStore: @unchecked Sendable {
         }
         if !partialCols.contains("tail_xxh64") {
             try exec("ALTER TABLE backup_partials ADD COLUMN tail_xxh64 TEXT")
+        }
+        if !partialCols.contains("source_ctime") {
+            try exec("ALTER TABLE backup_partials ADD COLUMN source_ctime REAL")
         }
 
         // Status-change times on checksum records (older records have none and are re-checked once).
@@ -293,10 +302,13 @@ public final class IndexStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !pendingTouches.isEmpty else { return }
         let t = now().timeIntervalSince1970
-        try? execLocked("BEGIN")
-        for p in pendingTouches { run("UPDATE file_cache SET seen=? WHERE path=?", [.real(t), .text(p)]) }
-        try? execLocked("COMMIT")
-        pendingTouches.removeAll()
+        let ok = inTransaction {
+            for p in pendingTouches {
+                if !run("UPDATE file_cache SET seen=? WHERE path=?", [.real(t), .text(p)]) { return false }
+            }
+            return true
+        }
+        if ok { pendingTouches.removeAll() }
     }
 
     public var fileCacheCount: Int {
@@ -309,14 +321,17 @@ public final class IndexStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let enc = JSONEncoder()
         let t = now().timeIntervalSince1970
-        try? execLocked("BEGIN")
-        for i in items {
-            fileCache[i.path] = (i.size, i.mtime, i.inspection, t)
-            guard let blob = try? enc.encode(i.inspection) else { continue }
-            run("INSERT OR REPLACE INTO file_cache(path, size, mtime, inspection, seen) VALUES(?,?,?,?,?)",
-                [.text(i.path), .int(Int64(i.size)), .real(i.mtime), .blob(blob), .real(t)])
+        let ok = inTransaction {
+            for i in items {
+                guard let blob = try? enc.encode(i.inspection) else { continue }
+                if !run("INSERT OR REPLACE INTO file_cache(path, size, mtime, inspection, seen) VALUES(?,?,?,?,?)",
+                        [.text(i.path), .int(Int64(i.size)), .real(i.mtime), .blob(blob), .real(t)]) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for i in items { fileCache[i.path] = (i.size, i.mtime, i.inspection, t) }
+        }
     }
 
     private func loadFileCache() {
@@ -347,14 +362,17 @@ public final class IndexStore: @unchecked Sendable {
 
     public func recordCardScan(cardID: String, name: String, bodies: [String], frameKeys: [String]) {
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
         let sorted = frameKeys.sorted()
-        run("INSERT OR REPLACE INTO cards VALUES(?,?,?,?,?,?)",
-            [.text(cardID), .text(name), .text(bodies.joined(separator: ",")),
-             .text(sorted.first ?? ""), .text(sorted.last ?? ""), .real(Date().timeIntervalSince1970)])
-        for k in frameKeys { run("INSERT OR IGNORE INTO card_frames VALUES(?,?)", [.text(cardID), .text(k)]) }
-        try? execLocked("COMMIT")
-        seenKeys.formUnion(frameKeys)
+        let ok = inTransaction {
+            guard run("INSERT OR REPLACE INTO cards VALUES(?,?,?,?,?,?)",
+                      [.text(cardID), .text(name), .text(bodies.joined(separator: ",")),
+                       .text(sorted.first ?? ""), .text(sorted.last ?? ""), .real(Date().timeIntervalSince1970)]) else { return false }
+            for k in frameKeys {
+                if !run("INSERT OR IGNORE INTO card_frames VALUES(?,?)", [.text(cardID), .text(k)]) { return false }
+            }
+            return true
+        }
+        if ok { seenKeys.formUnion(frameKeys) }
     }
 
     public func seenFrameKeys() -> Set<String> {
@@ -386,13 +404,16 @@ public final class IndexStore: @unchecked Sendable {
 
     public func setResolutions(_ rs: [Resolution]) {
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
-        for r in rs {
-            run("INSERT OR REPLACE INTO resolutions VALUES(?,?,?,?)",
-                [.text(r.frameKey), .text(r.action.rawValue), r.detail.map { .text($0) } ?? .null, .real(r.at.timeIntervalSince1970)])
-            resolutionCache[r.frameKey, default: []].insert(r.action)
+        let ok = inTransaction {
+            for r in rs {
+                if !run("INSERT OR REPLACE INTO resolutions VALUES(?,?,?,?)",
+                        [.text(r.frameKey), .text(r.action.rawValue), r.detail.map { .text($0) } ?? .null, .real(r.at.timeIntervalSince1970)]) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for r in rs { resolutionCache[r.frameKey, default: []].insert(r.action) }
+        }
     }
 
     public func removeResolutions(action: ResolutionAction) {
@@ -514,13 +535,16 @@ public final class IndexStore: @unchecked Sendable {
     public func recordBackupHashes(destinationID: String, _ records: [String: BackupHashRecord]) {
         guard !records.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
-        for (k, r) in records {
-            run("INSERT OR REPLACE INTO backup_hashes(dest_id, frame_key, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime) VALUES(?,?,?,?,?,?,?,?)",
-                [.text(destinationID), .text(k)] + Self.hashRecordValues(r))
-            backupHashCache[destinationID, default: [:]][k] = r
+        let ok = inTransaction {
+            for (k, r) in records {
+                if !run("INSERT OR REPLACE INTO backup_hashes(dest_id, frame_key, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime) VALUES(?,?,?,?,?,?,?,?)",
+                        [.text(destinationID), .text(k)] + Self.hashRecordValues(r)) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for (k, r) in records { backupHashCache[destinationID, default: [:]][k] = r }
+        }
     }
 
     /// Stored checksum comparisons of every other session file (video, sidecars, exports) on one
@@ -533,13 +557,16 @@ public final class IndexStore: @unchecked Sendable {
     public func recordBackupFileChecks(destinationID: String, _ records: [String: BackupHashRecord]) {
         guard !records.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
-        for (k, r) in records {
-            run("INSERT OR REPLACE INTO backup_file_checks(dest_id, rel_path, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime) VALUES(?,?,?,?,?,?,?,?)",
-                [.text(destinationID), .text(k)] + Self.hashRecordValues(r))
-            backupFileCheckCache[destinationID, default: [:]][k] = r
+        let ok = inTransaction {
+            for (k, r) in records {
+                if !run("INSERT OR REPLACE INTO backup_file_checks(dest_id, rel_path, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime) VALUES(?,?,?,?,?,?,?,?)",
+                        [.text(destinationID), .text(k)] + Self.hashRecordValues(r)) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for (k, r) in records { backupFileCheckCache[destinationID, default: [:]][k] = r }
+        }
     }
 
     public func removeBackupHashes(destinationID: String) {
@@ -581,35 +608,41 @@ public final class IndexStore: @unchecked Sendable {
     public func recordBackupManifest(destinationID: String, _ records: [BackupManifestRecord]) {
         guard !records.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
-        for r in records {
-            run("INSERT OR REPLACE INTO backup_manifest VALUES(?,?,?,?,?,?,?)", [
-                .text(destinationID),
-                .text(r.relativePath),
-                .int(Int64(r.size)),
-                .real(r.mtime),
-                r.xxh64.map { .text($0) } ?? .null,
-                r.primaryInode.map { .int(Int64(bitPattern: $0)) } ?? .null,
-                r.frameKey.map { .text($0) } ?? .null,
-            ])
-            backupManifestCache[destinationID, default: [:]][r.relativePath] = r
+        let ok = inTransaction {
+            for r in records {
+                if !run("INSERT OR REPLACE INTO backup_manifest VALUES(?,?,?,?,?,?,?)", [
+                    .text(destinationID),
+                    .text(r.relativePath),
+                    .int(Int64(r.size)),
+                    .real(r.mtime),
+                    r.xxh64.map { .text($0) } ?? .null,
+                    r.primaryInode.map { .int(Int64(bitPattern: $0)) } ?? .null,
+                    r.frameKey.map { .text($0) } ?? .null,
+                ]) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for r in records { backupManifestCache[destinationID, default: [:]][r.relativePath] = r }
+        }
     }
 
     public func removeBackupManifestEntries(destinationID: String, relativePaths: [String]) {
         guard !relativePaths.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        try? execLocked("BEGIN")
-        for p in relativePaths {
-            run("DELETE FROM backup_manifest WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(p)])
-            backupManifestCache[destinationID]?[p] = nil
+        let ok = inTransaction {
+            for p in relativePaths {
+                if !run("DELETE FROM backup_manifest WHERE dest_id=? AND rel_path=?", [.text(destinationID), .text(p)]) { return false }
+            }
+            return true
         }
-        try? execLocked("COMMIT")
+        if ok {
+            for p in relativePaths { backupManifestCache[destinationID]?[p] = nil }
+        }
     }
 
     private func loadBackupPartials() {
-        query("SELECT dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64, clean_flush, hash_state, tail_xxh64 FROM backup_partials") { s in
+        query("SELECT dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64, clean_flush, hash_state, tail_xxh64, source_ctime FROM backup_partials") { s in
             guard let d = sqlite3_column_text(s, 0), let p = sqlite3_column_text(s, 1),
                   let h = sqlite3_column_text(s, 5) else { return }
             let destID = String(cString: d)
@@ -621,10 +654,12 @@ public final class IndexStore: @unchecked Sendable {
                 if len > 0 { hashState = Data(bytes: blob, count: len) }
             }
             let tail = sqlite3_column_text(s, 8).map { String(cString: $0) }
+            let ctime: Double? = sqlite3_column_type(s, 9) == SQLITE_NULL ? nil : sqlite3_column_double(s, 9)
             backupPartialCache[destID, default: [:]][relPath] = BackupPartialRecord(
                 relativePath: relPath,
                 sourceSize: UInt64(max(0, sqlite3_column_int64(s, 2))),
                 sourceMtime: sqlite3_column_double(s, 3),
+                sourceCtime: ctime,
                 bytesWritten: UInt64(max(0, sqlite3_column_int64(s, 4))),
                 prefixXXH64: String(cString: h),
                 cleanFlush: cleanFlush,
@@ -641,7 +676,7 @@ public final class IndexStore: @unchecked Sendable {
 
     public func recordBackupPartial(destinationID: String, _ record: BackupPartialRecord) {
         lock.lock(); defer { lock.unlock() }
-        run("INSERT OR REPLACE INTO backup_partials VALUES(?,?,?,?,?,?,?,?,?)", [
+        let ok = run("INSERT OR REPLACE INTO backup_partials(dest_id, rel_path, source_size, source_mtime, bytes_written, prefix_xxh64, clean_flush, hash_state, tail_xxh64, source_ctime) VALUES(?,?,?,?,?,?,?,?,?,?)", [
             .text(destinationID),
             .text(record.relativePath),
             .int(Int64(record.sourceSize)),
@@ -651,8 +686,9 @@ public final class IndexStore: @unchecked Sendable {
             .int(record.cleanFlush ? 1 : 0),
             record.hashState.map { .blob($0) } ?? .null,
             record.tailXXH64.map { .text($0) } ?? .null,
+            record.sourceCtime.map { .real($0) } ?? .null,
         ])
-        backupPartialCache[destinationID, default: [:]][record.relativePath] = record
+        if ok { backupPartialCache[destinationID, default: [:]][record.relativePath] = record }
     }
 
     public func removeBackupPartial(destinationID: String, relativePath: String) {
@@ -770,10 +806,24 @@ public final class IndexStore: @unchecked Sendable {
         return stmt
     }
 
-    private func run(_ sql: String, _ binds: [Bind]) {
-        guard let stmt = prepare(sql, binds) else { return }
-        sqlite3_step(stmt)
+    @discardableResult
+    private func run(_ sql: String, _ binds: [Bind]) -> Bool {
+        guard let stmt = prepare(sql, binds) else { return false }
+        let rc = sqlite3_step(stmt)
         sqlite3_finalize(stmt)
+        return rc == SQLITE_DONE || rc == SQLITE_ROW
+    }
+
+    /// Executes `body` inside a SQLite transaction, rolling back cleanly if any statement or COMMIT fails
+    /// so the connection can never be left stuck inside an uncommitted transaction.
+    @discardableResult
+    private func inTransaction(_ body: () -> Bool) -> Bool {
+        guard (try? execLocked("BEGIN")) != nil else { return false }
+        if body(), (try? execLocked("COMMIT")) != nil {
+            return true
+        }
+        try? execLocked("ROLLBACK")
+        return false
     }
 
     private func query(_ sql: String, _ binds: [Bind] = [], row: (OpaquePointer) -> Void) {

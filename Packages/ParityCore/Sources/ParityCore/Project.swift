@@ -159,11 +159,13 @@ public struct ProjectSnapshot: Sendable {
         var bodies = Set<String>()
         for f in files {
             if f.health == .proxyStub { stubs.append(f) }
-            if let m = f.metadata { bodies.insert(m.bodyID) }
+            if let m = f.metadata {
+                bodies.insert(m.bodyID)
+                if f.bucket != .trash, f.key != nil { byBody[m.bodyID, default: []].append(f) }
+            }
             guard let k = f.key else { continue }
             byKey[k, default: []].append(f)
             byMoment[k.moment, default: []].append(f)
-            if f.bucket != .trash { byBody[k.body, default: []].append(f) }
         }
         for (b, list) in byBody {
             // Sort on times read once: reading them in the comparator copies each file's metadata.
@@ -281,7 +283,8 @@ public enum ProjectScanner {
                 var inspection: Inspection?
                 if isDataless(p.url) {
                     inspection = nil
-                } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime), c.header != .crxpStub,
+                } else if !bypassCache, let c = store?.cachedInspection(path: p.url.path, size: p.size, mtime: mtime),
+                          c.health == .intact,
                           c.revision == Inspection.currentRevision {
                     inspection = c
                 } else {

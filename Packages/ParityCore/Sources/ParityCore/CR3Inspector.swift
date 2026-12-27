@@ -262,8 +262,8 @@ public struct FrameKey: Hashable, Codable, Sendable, CustomStringConvertible {
     public init?(metadata: CaptureMetadata?, size: UInt64) {
         guard let m = metadata, let dto = m.dateTimeOriginal, !dto.isEmpty else { return nil }
         time = dto + "." + (m.subSecTimeOriginal ?? "")
-        // Fallback when a body writes no serial: include exposure settings to reduce collisions.
-        if m.bodySerial?.isEmpty == false {
+        // Fallback when a body writes no valid serial: include exposure settings to reduce collisions.
+        if let s = m.bodySerial, !s.isEmpty, s.trimmingCharacters(in: CharacterSet(charactersIn: "0")) != "" {
             body = m.bodyID
         } else {
             body = [m.bodyID, m.exposureTime.map { String($0) }, m.fNumber.map { String($0) }, m.iso.map { String($0) }]

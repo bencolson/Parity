@@ -66,6 +66,11 @@ public final class Operator: Sendable {
 
         let hash = try copyVerified(from: item.file.url, to: tmp, expectedKey: key)
         if let perms = attrs?[.posixPermissions] { try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp.path) }
+        // Re-verify right before replacing: Capture One may have finished the transfer while we read the card.
+        let beforeReplace = try CR3Inspector.inspect(url: stub.url, noCache: true)
+        guard beforeReplace.header == .crxpStub, beforeReplace.key == key else {
+            throw ParityError.preflight("\(stub.url.lastPathComponent) changed during repair and was left unchanged")
+        }
         guard rename(tmp.path, stub.url.path) == 0 else { throw ParityError.io("Replace \(stub.url.lastPathComponent)", errno) }
         // Keep the stub's creation date so Capture One's sort order and Parity's clock calibration hold.
         if let created = attrs?[.creationDate] { try? FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: stub.url.path) }
@@ -110,7 +115,7 @@ public final class Operator: Sendable {
         defer { unlink(tmp.path) }
         let hash = try copyVerified(from: item.file.url, to: tmp, expectedKey: key)
         if let created = item.file.created { try? FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: tmp.path) }
-        guard renamex_np(tmp.path, dst.path, UInt32(RENAME_EXCL)) == 0 else { throw ParityError.io("Move into \(dir.lastPathComponent)", errno) }
+        try Self.moveExclusive(from: tmp, to: dst, label: "Move into \(dir.lastPathComponent)")
         guard try XXHash64.hashFile(dst) == hash else { throw ParityError.verification("\(dst.lastPathComponent) hash mismatch after copy") }
 
         log("recover", cardID: cardID, src: item.file.url, dst: dst, key: key, hash: hash)
@@ -181,9 +186,7 @@ public final class Operator: Sendable {
                 if let modified = srcAttrs?[.modificationDate] { attrsToSet[.modificationDate] = modified }
                 if !attrsToSet.isEmpty { try? fm.setAttributes(attrsToSet, ofItemAtPath: tmp.path) }
 
-                guard renamex_np(tmp.path, dst.path, UInt32(RENAME_EXCL)) == 0 else {
-                    throw ParityError.io("Move into \(targetDir.lastPathComponent)", errno)
-                }
+                try Self.moveExclusive(from: tmp, to: dst, label: "Move into \(targetDir.lastPathComponent)")
                 guard try XXHash64.hashFile(dst) == hash else {
                     throw ParityError.verification("\(dst.lastPathComponent) hash mismatch after copy")
                 }
@@ -235,8 +238,11 @@ public final class Operator: Sendable {
                         if let modified = attrs[.modificationDate] { copyAttrs[.modificationDate] = modified }
                         if !copyAttrs.isEmpty { try? fm.setAttributes(copyAttrs, ofItemAtPath: tmp.path) }
                     }
-                    guard renamex_np(tmp.path, dstSidecar.path, UInt32(RENAME_EXCL)) == 0 else { continue }
-                    guard (try? XXHash64.hashFile(dstSidecar)) == hash else { continue }
+                    try Self.moveExclusive(from: tmp, to: dstSidecar, label: "Move sidecar")
+                    guard (try? XXHash64.hashFile(dstSidecar)) == hash else {
+                        unlink(dstSidecar.path)
+                        continue
+                    }
                     copied += 1
                 } catch {
                     continue
@@ -337,24 +343,52 @@ public final class Operator: Sendable {
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
     }
 
-    /// Streams source → temp while hashing, F_FULLFSYNCs, re-reads the temp from disk and compares.
+    /// Exclusive rename that works across APFS/HFS+ (`RENAME_EXCL`) as well as exFAT and SMB/NFS
+    /// where `renamex_np(..., RENAME_EXCL)` returns `ENOTSUP`.
+    static func moveExclusive(from tmp: URL, to dst: URL, label: String) throws {
+        if renamex_np(tmp.path, dst.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let err = errno
+        guard err == ENOTSUP || err == EOPNOTSUPP || err == EINVAL else {
+            throw ParityError.io(label, err)
+        }
+        // Fallback 1: atomic hard-link + unlink on filesystems that support link(2).
+        if link(tmp.path, dst.path) == 0 {
+            unlink(tmp.path)
+            return
+        }
+        let linkErr = errno
+        guard linkErr == ENOTSUP || linkErr == EOPNOTSUPP || linkErr == EPERM || linkErr == EINVAL else {
+            throw ParityError.io(label, linkErr)
+        }
+        // Fallback 2 (exFAT / SMB without hard links): verify destination doesn't exist, then rename.
+        if FileManager.default.fileExists(atPath: dst.path) {
+            throw ParityError.io(label, EEXIST)
+        }
+        guard rename(tmp.path, dst.path) == 0 else {
+            throw ParityError.io(label, errno)
+        }
+    }
+
+    /// Streams source → temp while hashing, F_FULLFSYNCs, evicts from cache, re-reads from disk and compares.
     func copyVerified(from src: URL, to tmp: URL, expectedKey: FrameKey) throws -> UInt64 {
         let reader = try FileReader(url: src, noCache: true)
         let out = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
         guard out >= 0 else { throw ParityError.io("Create temp file", errno) }
         var h = XXHash64()
+        var totalWritten: UInt64 = 0
         do {
             try reader.stream { buf in
                 h.update(buf)
                 var written = 0
                 while written < buf.count {
                     let w = write(out, buf.baseAddress! + written, buf.count - written)
-                    if w < 0 {
-                        if errno == EINTR { continue }
-                        throw ParityError.io("Write \(tmp.lastPathComponent)", errno)
+                    if w <= 0 {
+                        if w < 0 && errno == EINTR { continue }
+                        throw ParityError.io("Write \(tmp.lastPathComponent)", w < 0 ? errno : EIO)
                     }
                     written += w
                 }
+                totalWritten &+= UInt64(written)
             }
             guard fcntl(out, F_FULLFSYNC) == 0 || fsync(out) == 0 else { throw ParityError.io("Flush to disk", errno) }
             close(out)
@@ -362,8 +396,13 @@ public final class Operator: Sendable {
             close(out)
             throw error
         }
+        let evictFD = open(tmp.path, O_RDONLY | O_NOFOLLOW)
+        if evictFD >= 0 {
+            PosixIOHints.evictFromCache(fd: evictFD, size: totalWritten)
+            close(evictFD)
+        }
         let srcHash = h.digest()
-        let tmpHash = try XXHash64.hashFile(tmp)
+        let tmpHash = try XXHash64.hashFile(tmp, noCache: true)
         guard srcHash == tmpHash else { throw ParityError.verification("Copy of \(src.lastPathComponent) doesn't match the card") }
         let ins = try CR3Inspector.inspect(url: tmp, noCache: true)
         guard ins.health == .intact, ins.key == expectedKey else { throw ParityError.verification("Copied file isn't an intact CR3") }

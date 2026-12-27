@@ -71,14 +71,16 @@ extension ProjectScanner {
         }
 
         // FSEvents flags on a path stay set for a while after the change that caused them, so a later
-        // xattr or Spotlight touch can still look like a write. Keep files whose size and modification
-        // date are unchanged, unless they're proxy stubs (those are always re-read, as in `scan`).
+        // xattr or Spotlight touch can still look like a write. Keep intact files whose size and modification
+        // date are unchanged; non-intact files (proxy stubs, corrupt/truncated, or offline placeholders)
+        // are always re-read so a finished write or cloud download is never stuck stale.
         let tracked = snapshot.files + snapshot.otherImages
         let known = Dictionary(tracked.map { (normalize($0.url.path), $0) }, uniquingKeysWith: { a, _ in a })
         for (path, _) in touched {
-            guard let old = known[path], old.health != .proxyStub,
+            guard let old = known[path], old.health == .intact,
                   let rv = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  UInt64(rv.fileSize ?? -1) == old.size, rv.contentModificationDate == old.modified else { continue }
+                  let fileSize = rv.fileSize, fileSize >= 0,
+                  UInt64(fileSize) == old.size, rv.contentModificationDate == old.modified else { continue }
             touched[path] = nil
         }
 

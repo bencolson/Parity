@@ -106,7 +106,14 @@ struct ShotSequence {
             return ShotCounter.linearFileNumber(c.value).map { Position(line: line, group: 0, index: $0) }
         case .canonImageID:
             guard let key = keys[line], key.known != 0 else { return nil }
-            return Position(line: line, group: c.value & ~key.known, index: Int64((c.value ^ key.bits) & key.known))
+            // Only the contiguous low-bit prefix of `key.known` forms a continuous counter; an unknown
+            // bit below a known bit would split consecutive shots into separate groups with fake gaps.
+            let lowestUnknown = (~key.known).trailingZeroBitCount
+            let contiguousMask: UInt32 = lowestUnknown >= ShotCounter.imageIDBits
+                ? (1 << UInt32(ShotCounter.imageIDBits)) - 1
+                : (1 << UInt32(lowestUnknown)) - 1
+            guard contiguousMask != 0 else { return nil }
+            return Position(line: line, group: c.value & ~contiguousMask, index: Int64((c.value ^ key.bits) & contiguousMask))
         }
     }
 

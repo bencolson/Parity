@@ -72,6 +72,10 @@ public struct CardReport: Sendable {
     public var otherMedia: [CardMediaFile]
     public var bodies: [String]
     public var span: ClosedRange<Date>?
+    /// True if any directory read error occurred while enumerating the card.
+    public var scanHadErrors: Bool = false
+    /// Number of identified CR3 frames in the project this card was reconciled against.
+    public var sessionFrameCount: Int = 0
 
     public func items(_ v: Verdict) -> [CardItem] { items.filter { $0.verdict == v } }
     public func count(_ v: Verdict) -> Int { items.reduce(0) { $0 + ($1.verdict == v ? 1 : 0) } }
@@ -99,7 +103,7 @@ public enum Reconciler {
     }
 
     public static func reconcile(card: CardRef, files: [CardFile], project: ProjectSnapshot,
-                                 otherMedia: [CardMediaFile] = []) -> CardReport {
+                                 otherMedia: [CardMediaFile] = [], scanHadErrors: Bool = false) -> CardReport {
         var items: [CardItem] = []
         items.reserveCapacity(files.count)
 
@@ -126,6 +130,8 @@ public enum Reconciler {
                 }
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket != .trash }) {
                 item.verdict = .intact; item.match = hit
+            } else if let stub = candidates.first(where: { $0.health == .proxyStub && $0.bucket != .trash }) {
+                item.verdict = .repair; item.match = stub
             } else if let hit = candidates.first(where: { $0.health == .intact && $0.bucket == .trash }) {
                 item.verdict = .trashed; item.match = hit
             } else if let stub = candidates.first(where: { $0.health == .proxyStub }) {
@@ -138,9 +144,6 @@ public enum Reconciler {
                 let s1 = ByteCountFormatter.string(fromByteCount: Int64(other.size), countStyle: .file)
                 let s2 = ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)
                 item.note = "Size mismatch with session copy (\(s1) vs. \(s2))"
-            } else if !candidates.isEmpty, let offline = candidates.first(where: \.isOffline) {
-                item.verdict = .anomaly; item.match = offline
-                item.note = "Session copy is stored online only"
             } else if !inShoot {
                 item.verdict = .ignored
             } else {
@@ -159,14 +162,16 @@ public enum Reconciler {
             spans[m.bodyID] = s.map { min($0.lowerBound, t)...max($0.upperBound, t) } ?? t...t
         }
         let stubsNotOnCard = project.stubs.filter { s in
-            guard let k = s.key, let t = s.metadata?.cameraTime, let span = spans[k.body] else { return false }
+            guard let k = s.key, let m = s.metadata, let t = m.cameraTime, let span = spans[m.bodyID] else { return false }
             return span.contains(t) && !onCard.contains(k)
         }
         let realTimes = items.filter { $0.verdict != .ignored }.compactMap(\.realTime)
         return CardReport(card: card, items: items, stubsNotOnCard: stubsNotOnCard,
                           otherMedia: otherMedia,
                           bodies: spans.keys.sorted(),
-                          span: realTimes.min().flatMap { lo in realTimes.max().map { lo...$0 } })
+                          span: realTimes.min().flatMap { lo in realTimes.max().map { lo...$0 } },
+                          scanHadErrors: scanHadErrors,
+                          sessionFrameCount: project.identifiedCount)
     }
 
     /// Suggests Capture/Recovered in the session whose neighbouring frames (same body) surround this one.
@@ -205,6 +210,16 @@ public enum Reconciler {
         var blockers: [String] = []
         func resolved(_ i: CardItem, _ a: ResolutionAction) -> Bool {
             resolutions[i.resolutionKey(cardID: r.card.id)]?.contains(a) == true
+        }
+        if r.scanHadErrors {
+            blockers.append("Parts of the card could not be read")
+        }
+        let ignored = r.count(.ignored)
+        let inSession = r.count(.intact) + r.count(.trashed)
+        if r.sessionFrameCount == 0 && ignored > 0 {
+            blockers.append("No frames in the active session to compare this card against")
+        } else if ignored > 0 && inSession == 0 && r.count(.repair) == 0 && r.count(.missing) == 0 {
+            blockers.append("\(ignored) \(ignored == 1 ? "frame" : "frames") on this card did not match the active session")
         }
         let repair = r.count(.repair)
         if repair > 0 { blockers.append("\(repair) incomplete \(repair == 1 ? "file" : "files") to repair") }

@@ -452,20 +452,21 @@ enum AttributePreserver {
             }
         }
 
-        // 2. Defer read-only permissions & immutable flags until after commit so we never lock ourselves out.
+        // 2. Defer read-only permissions & locking flags until after commit so we never lock ourselves out.
+        //    Clear UF_IMMUTABLE / UF_APPEND *before* chmod, since copyfile(COPYFILE_STAT) may have copied them.
         var deferredReadOnlyMode: mode_t?
         var deferredLockFlags: UInt32 = 0
         if hasStat {
+            let srcFlags = srcStat.st_flags
+            let lockMask = UInt32(UF_IMMUTABLE | UF_APPEND)
+            if (srcFlags & lockMask) != 0 {
+                deferredLockFlags = srcFlags & lockMask
+                _ = chflags(staging.path, srcFlags & ~lockMask)
+            }
             let mode = srcStat.st_mode & 0o7777
             if (mode & 0o200) == 0 {
                 deferredReadOnlyMode = mode
                 _ = chmod(staging.path, mode | 0o200)
-            }
-            let srcFlags = srcStat.st_flags
-            let lockMask = UInt32(UF_IMMUTABLE)
-            if (srcFlags & lockMask) != 0 {
-                deferredLockFlags = srcFlags & lockMask
-                _ = chflags(staging.path, srcFlags & ~lockMask)
             }
             // Preserve non-locking BSD flags (UF_HIDDEN, UF_OPAQUE).
             let safeFlags = srcFlags & UInt32(UF_HIDDEN | UF_OPAQUE)
