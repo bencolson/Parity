@@ -1788,8 +1788,8 @@ final class AppModel {
         let alert = NSAlert()
         alert.messageText = "Sync or verify the backup on “\(volumeName)”?"
         alert.informativeText = isNew
-            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive. The folder is new, so there’s nothing to check until you copy the session there yourself."
-            : "Sync keeps this copy up to date with \(session.name). It copies new and changed files and moves files you’ve removed into _Parity. Verify Only checks the copy and never writes to the drive."
+            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive — choose it if you’re already backing up with another tool such as ChronoSync or Mirror and only want Parity to verify the copy."
+            : "Sync keeps this copy up to date with \(session.name), copying new and changed files and moving removed files into _Parity. Verify Only never writes to the drive — choose it if you’re already backing up with another tool such as ChronoSync or Mirror and only want Parity to verify the copy."
         let sync = alert.addButton(withTitle: "Sync")
         let verify = alert.addButton(withTitle: "Verify Only")
         alert.addButton(withTitle: "Cancel")
@@ -1815,6 +1815,394 @@ final class AppModel {
         alert.messageText = title
         alert.informativeText = text
         Diagnostics.runModal(alert)
+    }
+
+    enum BackupWarningKind {
+        case folderMissing
+        case volumeUUIDMismatch
+        case wholeDrive
+        case sameDrive
+        case lowSpace(VolumeSpaceStatus)
+        case preflight(BackupPreflightIssue)
+        case incomplete
+    }
+
+    /// Presents a tailored native macOS alert with direct resolution actions when the user clicks
+    /// an orange warning on a backup row.
+    func resolveBackupWarning(_ kind: BackupWarningKind, for status: BackupStatus) {
+        let dest = settings.backupDestinations.first(where: { $0.id == status.destination.id }) ?? status.destination
+        let session = sessions.first(where: { $0.id == dest.primarySessionID }) ?? activeSession
+        NSApp.activate(ignoringOtherApps: true)
+
+        switch kind {
+        case .folderMissing, .preflight(.destinationFolderMissing):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Backup Folder Missing on \(dest.volumeName)"
+            alert.informativeText = "The backup folder “\(dest.backupURL.lastPathComponent)” isn’t at \(dest.backupURL.path). It may have been deleted, moved, or renamed."
+            alert.addButton(withTitle: "Recreate Folder & Re-sync")
+            alert.addButton(withTitle: "Relocate Folder…")
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Cancel")
+            switch Diagnostics.runModal(alert) {
+            case .alertFirstButtonReturn:
+                recreateAndResyncBackup(dest)
+            case .alertSecondButtonReturn:
+                relocateBackupDestination(dest, for: session)
+            case .alertThirdButtonReturn:
+                removeBackupDestination(dest)
+            default:
+                break
+            }
+
+        case .volumeUUIDMismatch, .preflight(.volumeUUIDMismatch):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Different Drive Named “\(dest.volumeName)” Mounted"
+            alert.informativeText = "The drive currently mounted as “\(dest.volumeName)” has a different volume ID than the original backup drive (it may have been erased or swapped). Reconnect the original drive, or switch this backup to the mounted drive."
+            alert.addButton(withTitle: "Use This Drive Instead")
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Cancel")
+            switch Diagnostics.runModal(alert) {
+            case .alertFirstButtonReturn:
+                rebindBackupToMountedDrive(dest)
+            case .alertSecondButtonReturn:
+                removeBackupDestination(dest)
+            default:
+                break
+            }
+
+        case .wholeDrive, .preflight(.destinationIsWholeDrive):
+            let sessionName = session?.name ?? "Session"
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Backup Set to Whole Drive “\(dest.volumeName)”"
+            alert.informativeText = "Parity won’t sync directly to a drive’s root folder so other files on the drive aren’t touched. Move this backup into a “\(sessionName)” folder on \(dest.volumeName) instead?"
+            alert.addButton(withTitle: "Use “\(sessionName)” Folder")
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Cancel")
+            switch Diagnostics.runModal(alert) {
+            case .alertFirstButtonReturn:
+                moveWholeDriveBackupToSessionFolder(dest, sessionName: sessionName)
+            case .alertSecondButtonReturn:
+                removeBackupDestination(dest)
+            default:
+                break
+            }
+
+        case .sameDrive:
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Backup Is on the Same Drive as the Session"
+            alert.informativeText = "This backup protects against accidental edits or deletions, but won’t survive that drive failing or being lost."
+            alert.addButton(withTitle: "Choose Different Drive…")
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Keep Anyway")
+            switch Diagnostics.runModal(alert) {
+            case .alertFirstButtonReturn:
+                relocateBackupDestination(dest, for: session)
+            case .alertSecondButtonReturn:
+                removeBackupDestination(dest)
+            default:
+                break
+            }
+
+        case .lowSpace(let space):
+            let hasArchive = hasBackupArchive(for: dest)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = space.severity == .critical
+                ? "Critically Low Space on \(dest.volumeName)"
+                : "Low Space on \(dest.volumeName)"
+            alert.informativeText = "Only \(space.formattedAvailable) free on \(dest.volumeName). Free up space on the drive or switch to a larger backup drive."
+            alert.addButton(withTitle: "Reveal Drive in Finder")
+            if hasArchive {
+                alert.addButton(withTitle: "Reveal _Parity Archive")
+            }
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Cancel")
+            let response = Diagnostics.runModal(alert)
+            if response == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
+            } else if hasArchive && response == .alertSecondButtonReturn {
+                revealBackupArchive(for: dest)
+            } else if (!hasArchive && response == .alertSecondButtonReturn)
+                        || (hasArchive && response == .alertThirdButtonReturn) {
+                removeBackupDestination(dest)
+            }
+
+        case .preflight(.insufficientSpace(let needed, let available)):
+            let hasArchive = hasBackupArchive(for: dest)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Not Enough Space on \(dest.volumeName)"
+            alert.informativeText = "This sync needs \(Fmt.bytes(needed)), but only \(Fmt.bytes(available)) is available on \(dest.volumeName)."
+            alert.addButton(withTitle: "Reveal Drive in Finder")
+            if hasArchive {
+                alert.addButton(withTitle: "Reveal _Parity Archive")
+            }
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "Cancel")
+            let response = Diagnostics.runModal(alert)
+            if response == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
+            } else if hasArchive && response == .alertSecondButtonReturn {
+                revealBackupArchive(for: dest)
+            } else if (!hasArchive && response == .alertSecondButtonReturn)
+                        || (hasArchive && response == .alertThirdButtonReturn) {
+                removeBackupDestination(dest)
+            }
+
+        case .preflight(.permissionDenied(let detail)):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Permission Denied on \(dest.volumeName)"
+            alert.informativeText = "Parity couldn’t access \(dest.volumeName) (\(detail)). Allow Parity access in System Settings › Privacy & Security › Files & Folders."
+            alert.addButton(withTitle: "Open Privacy Settings")
+            alert.addButton(withTitle: "Retry")
+            alert.addButton(withTitle: "Cancel")
+            switch Diagnostics.runModal(alert) {
+            case .alertFirstButtonReturn:
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+                    NSWorkspace.shared.open(url)
+                }
+            case .alertSecondButtonReturn:
+                Task { await refreshBackups(verifyHash: false) }
+            default:
+                break
+            }
+
+        case .preflight(.destinationOpenInCaptureOne):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Backup Session Open in Capture One"
+            alert.informativeText = "Capture One currently has the backup copy on \(dest.volumeName) open. Close it or switch back to the master session before syncing."
+            if session != nil {
+                alert.addButton(withTitle: "Open Master Session")
+            }
+            alert.addButton(withTitle: "Retry Sync")
+            alert.addButton(withTitle: "Cancel")
+            let response = Diagnostics.runModal(alert)
+            if let session, response == .alertFirstButtonReturn {
+                openMasterSession(session)
+            } else if (session != nil && response == .alertSecondButtonReturn)
+                        || (session == nil && response == .alertFirstButtonReturn) {
+                syncBackupsNow(onlyDestinationID: dest.id)
+            }
+
+        case .preflight(let issue):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Backup Issue on \(dest.volumeName)"
+            alert.informativeText = issue.message
+            let mounted = FileManager.default.fileExists(atPath: dest.backupURL.path)
+            if mounted {
+                alert.addButton(withTitle: "Reveal in Finder")
+            }
+            alert.addButton(withTitle: "Remove Backup")
+            alert.addButton(withTitle: "OK")
+            let response = Diagnostics.runModal(alert)
+            if mounted && response == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
+            } else if (!mounted && response == .alertFirstButtonReturn)
+                        || (mounted && response == .alertSecondButtonReturn) {
+                removeBackupDestination(dest)
+            }
+
+        case .incomplete:
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "\(dest.volumeName) Needs Attention"
+            var parts: [String] = []
+            if status.missingCount > 0 { parts.append("\(Fmt.plural(status.missingCount, "CR3")) not copied yet") }
+            if status.damagedCount > 0 { parts.append("\(Fmt.plural(status.damagedCount, "damaged file"))") }
+            if status.hashMismatchCount > 0 { parts.append("\(Fmt.plural(status.hashMismatchCount, "CR3 checksum mismatch", "CR3 checksum mismatches"))") }
+            if status.fileMismatchCount > 0 { parts.append("\(Fmt.plural(status.fileMismatchCount, "other file differs", "other files differ"))") }
+            if status.hashReadErrorCount > 0 { parts.append("\(Fmt.plural(status.hashReadErrorCount, "unreadable file"))") }
+            let summary = parts.isEmpty ? "Some files on \(dest.volumeName) don’t match the session." : parts.joined(separator: ", ") + "."
+            if dest.syncMode == .sync {
+                alert.informativeText = "\(summary) Run a sync to copy missing files and replace any damaged copies (previous versions are kept in _Parity)."
+                alert.addButton(withTitle: "Repair & Sync Now")
+                alert.addButton(withTitle: "Open Trial Sync…")
+                alert.addButton(withTitle: "Cancel")
+                switch Diagnostics.runModal(alert) {
+                case .alertFirstButtonReturn:
+                    syncBackupsNow(onlyDestinationID: dest.id)
+                case .alertSecondButtonReturn:
+                    showTrialSync(for: dest.id)
+                default:
+                    break
+                }
+            } else {
+                alert.informativeText = "\(summary) This backup is currently set to Verify Only. Switch to Sync to repair and update it automatically, or re-check its checksums."
+                alert.addButton(withTitle: "Switch to Sync & Repair")
+                alert.addButton(withTitle: "Verify Checksums")
+                alert.addButton(withTitle: "Cancel")
+                switch Diagnostics.runModal(alert) {
+                case .alertFirstButtonReturn:
+                    setBackupSyncMode(dest, mode: .sync)
+                    syncBackupsNow(onlyDestinationID: dest.id)
+                case .alertSecondButtonReturn:
+                    verifyBackupsWithHash()
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func recreateAndResyncBackup(_ dest: BackupDestination) {
+        Task {
+            do {
+                try FileManager.default.createDirectory(at: dest.backupURL, withIntermediateDirectories: true)
+            } catch {
+                Diagnostics.captureCode(of: error, context: "recreate-backup-folder")
+                Self.showBackupAlert("Couldn’t recreate the backup folder", error.localizedDescription)
+                return
+            }
+            store?.removeBackupHashes(destinationID: dest.id)
+            var updated = dest
+            updated.syncMode = .sync
+            if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
+                settings.backupDestinations[idx] = updated
+            }
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
+            insertCheckingBackupStatus(for: updated, replacing: dest.id)
+            await refreshBackups(verifyHash: false)
+            await runBackupSync(auto: false, approvals: [:], onlyDestinationID: updated.id)
+        }
+    }
+
+    private func relocateBackupDestination(_ dest: BackupDestination, for session: SessionRef?) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select Backup Folder"
+        let sessionName = session?.name ?? dest.backupURL.lastPathComponent
+        panel.message = "Choose the moved backup folder, or a drive/parent folder for \(sessionName). Parity automatically uses or creates a “\(sessionName)” folder inside it."
+        if let vol = BackupVolumeCheck.mountedVolume(for: dest.backupURL) {
+            panel.directoryURL = vol
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        guard Diagnostics.runModal(panel) == .OK, let chosen = panel.url else { return }
+        Task {
+            let target: URL
+            if let session {
+                target = await Task.detached(priority: .userInitiated) {
+                    BackupDiscovery.backupFolder(for: session, in: chosen)
+                }.value
+                guard target.resolvingSymlinksInPath() != session.url else {
+                    Self.showBackupAlert("That’s where \(session.name) itself is stored", "Choose a different drive or folder for the backup.")
+                    return
+                }
+            } else {
+                target = chosen.standardizedFileURL
+            }
+            let isNew = !FileManager.default.fileExists(atPath: target.path)
+            if isNew {
+                do {
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                } catch {
+                    Diagnostics.captureCode(of: error, context: "relocate-backup-folder")
+                    Self.showBackupAlert("Couldn’t create a folder for the backup", error.localizedDescription)
+                    return
+                }
+            }
+            let rv = try? target.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+            let updated = BackupDestination(
+                primarySessionID: dest.primarySessionID,
+                backupURL: target,
+                volumeName: rv?.volumeName ?? target.lastPathComponent,
+                volumeUUID: rv?.volumeUUIDString,
+                syncMode: dest.syncMode
+            )
+            store?.removeBackupHashes(destinationID: dest.id)
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
+            if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
+                settings.backupDestinations[idx] = updated
+                settings.backupDestinations = settings.backupDestinations.uniquedByID()
+            }
+            insertCheckingBackupStatus(for: updated, replacing: dest.id)
+            await refreshBackups(verifyHash: false)
+            if isNew && updated.syncMode == .sync {
+                await runBackupSync(auto: false, approvals: [:], onlyDestinationID: updated.id)
+            }
+        }
+    }
+
+    private func rebindBackupToMountedDrive(_ dest: BackupDestination) {
+        Task {
+            guard let vol = BackupVolumeCheck.mountedVolume(for: dest.backupURL) else {
+                Self.showBackupAlert("Drive Not Mounted", "Reconnect “\(dest.volumeName)” and try again.")
+                return
+            }
+            if !FileManager.default.fileExists(atPath: dest.backupURL.path) {
+                do {
+                    try FileManager.default.createDirectory(at: dest.backupURL, withIntermediateDirectories: true)
+                } catch {
+                    Diagnostics.captureCode(of: error, context: "rebind-backup-folder")
+                    Self.showBackupAlert("Couldn’t create the backup folder", error.localizedDescription)
+                    return
+                }
+            }
+            let rv = try? vol.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+            let updated = BackupDestination(
+                primarySessionID: dest.primarySessionID,
+                backupURL: dest.backupURL,
+                volumeName: rv?.volumeName ?? dest.volumeName,
+                volumeUUID: rv?.volumeUUIDString,
+                syncMode: dest.syncMode
+            )
+            store?.removeBackupHashes(destinationID: dest.id)
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
+            if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
+                settings.backupDestinations[idx] = updated
+            }
+            insertCheckingBackupStatus(for: updated, replacing: dest.id)
+            await refreshBackups(verifyHash: false)
+            if updated.syncMode == .sync {
+                await runBackupSync(auto: false, approvals: [:], onlyDestinationID: updated.id)
+            }
+        }
+    }
+
+    private func moveWholeDriveBackupToSessionFolder(_ dest: BackupDestination, sessionName: String) {
+        Task {
+            let target = dest.backupURL.appendingPathComponent(sessionName, isDirectory: true).standardizedFileURL
+            if !FileManager.default.fileExists(atPath: target.path) {
+                do {
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                } catch {
+                    Diagnostics.captureCode(of: error, context: "whole-drive-to-folder")
+                    Self.showBackupAlert("Couldn’t create “\(sessionName)” on \(dest.volumeName)", error.localizedDescription)
+                    return
+                }
+            }
+            let rv = try? target.resourceValues(forKeys: [.volumeNameKey, .volumeUUIDStringKey])
+            let updated = BackupDestination(
+                primarySessionID: dest.primarySessionID,
+                backupURL: target,
+                volumeName: rv?.volumeName ?? dest.volumeName,
+                volumeUUID: rv?.volumeUUIDString ?? dest.volumeUUID,
+                syncMode: dest.syncMode
+            )
+            store?.removeBackupHashes(destinationID: dest.id)
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
+            if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
+                settings.backupDestinations[idx] = updated
+                settings.backupDestinations = settings.backupDestinations.uniquedByID()
+            }
+            insertCheckingBackupStatus(for: updated, replacing: dest.id)
+            await refreshBackups(verifyHash: false)
+            if updated.syncMode == .sync {
+                await runBackupSync(auto: false, approvals: [:], onlyDestinationID: updated.id)
+            }
+        }
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {

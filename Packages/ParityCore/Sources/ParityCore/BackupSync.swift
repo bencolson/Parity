@@ -620,10 +620,10 @@ public struct BackupSyncResult: Sendable, Hashable {
 
 // MARK: - Volume & Mount Helpers
 
-enum BackupVolumeCheck {
+public enum BackupVolumeCheck {
     /// Returns the mounted volume URL containing `url` without triggering any network auto-mount.
     /// For `/Volumes/<Name>/...`, requires an actual mount under `/Volumes/<Name>` (never falls back to `/`).
-    static func mountedVolume(for url: URL) -> URL? {
+    public static func mountedVolume(for url: URL) -> URL? {
         let stdPath = url.standardizedFileURL.path
         let mounts = (FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: [.volumeUUIDStringKey, .volumeNameKey],
