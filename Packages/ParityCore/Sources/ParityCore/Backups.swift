@@ -504,12 +504,32 @@ public struct VolumeSpaceStatus: Sendable, Hashable {
     }
 }
 
+/// Why a configured backup destination is currently unavailable (`isConnected == false`).
+public enum BackupUnavailableReason: Sendable, Hashable {
+    /// The external drive or volume is not connected / mounted.
+    case driveNotConnected
+    /// The expected drive is mounted, but the backup folder does not exist at the configured path.
+    case folderMissing
+    /// A different drive with the same volume name is mounted (volume UUID differs).
+    case volumeUUIDMismatch(expected: String, actual: String)
+
+    public var shortLabel: String {
+        switch self {
+        case .driveNotConnected: return "Not connected"
+        case .folderMissing: return "Backup folder missing"
+        case .volumeUUIDMismatch: return "Different drive mounted"
+        }
+    }
+}
+
 /// Result of an integrity check between a primary session and a backup destination: CR3 frames
 /// (matched by frame key, so renamed copies count) plus a checksum comparison of every other file.
 public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var id: String { destination.id }
     public var destination: BackupDestination
     public var isConnected: Bool
+    /// When `isConnected == false`, distinguishes an unplugged drive from a deleted/moved folder or swapped drive.
+    public var unavailableReason: BackupUnavailableReason?
     /// The backup is set to a whole drive rather than a folder for the session, so it's never synced to.
     public var isWholeDrive = false
     /// The backup is on the same drive as the session, so it won't survive that drive failing.
@@ -958,16 +978,21 @@ public enum BackupVerifier {
         }
 
         let mountedVol = BackupVolumeCheck.mountedVolume(for: destination.backupURL)
-        let uuidMismatch: Bool = {
-            guard let expectedUUID = destination.volumeUUID else { return false }
-            guard let vol = mountedVol,
-                  let actualUUID = try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else {
-                return true
+        let unavailableReason: BackupUnavailableReason? = {
+            guard let vol = mountedVol else { return .driveNotConnected }
+            if let expectedUUID = destination.volumeUUID {
+                let actualUUID = (try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString) ?? ""
+                if expectedUUID != actualUUID {
+                    return .volumeUUIDMismatch(expected: expectedUUID, actual: actualUUID)
+                }
             }
-            return expectedUUID != actualUUID
+            if !FileManager.default.fileExists(atPath: destination.backupURL.path) {
+                return .folderMissing
+            }
+            return nil
         }()
-        guard mountedVol != nil, !uuidMismatch, FileManager.default.fileExists(atPath: destination.backupURL.path) else {
-            return BackupStatus(
+        if let unavailableReason {
+            var status = BackupStatus(
                 destination: destination,
                 isConnected: false,
                 primaryCR3Count: primaryByKey.count,
@@ -979,6 +1004,8 @@ public enum BackupVerifier {
                 checkedAt: now,
                 frames: Dictionary(uniqueKeysWithValues: primaryByKey.keys.map { ($0.description, .notCopied) })
             )
+            status.unavailableReason = unavailableReason
+            return status
         }
 
         let backupSession = SessionRef(url: destination.backupURL)
@@ -1323,7 +1350,8 @@ public enum WrapNotes {
                     if b.isConnected && b.isOnSessionDrive { lines[lines.count - 1] += " — same drive as the session" }
                 }
                 if !b.isConnected {
-                    lines.append("  • \(b.destination.volumeName): not connected")
+                    let label = (b.unavailableReason ?? .driveNotConnected).shortLabel.lowercased()
+                    lines.append("  • \(b.destination.volumeName): \(label)")
                 } else if b.isHashVerified && !b.hasBackupOnlyCaptures {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (xxHash64 verified)")
                 } else if b.isComplete && !b.hasBackupOnlyCaptures {
@@ -1475,7 +1503,8 @@ public enum WrapNotes {
                 let mode = b.destination.syncMode == .sync ? "Sync" : "Verify Only"
                 let free = b.isConnected ? (b.spaceStatus?.formattedAvailable ?? "—") : "—"
                 if !b.isConnected {
-                    lines.append("| \(b.destination.volumeName) | \(mode) | — | — | — | Not connected |")
+                    let label = (b.unavailableReason ?? .driveNotConnected).shortLabel
+                    lines.append("| \(b.destination.volumeName) | \(mode) | — | — | — | \(label) |")
                     continue
                 }
                 let coverage = "\(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted())"

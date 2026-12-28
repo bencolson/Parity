@@ -95,6 +95,62 @@ struct BackupModeAndIdleDelayTests {
         #expect(afterRemove.map(\.destination.id) == [destB.id])
     }
 
+    @Test func verifierDistinguishesMissingFolderUUIDMismatchAndUnmountedDrive() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("parity-unavailable-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let primary = tmp.appendingPathComponent("ShootA", isDirectory: true)
+        try fm.createDirectory(at: primary, withIntermediateDirectories: true)
+        let session = SessionRef(url: primary)
+        let snapshot = ProjectSnapshot(sessions: [session], files: [], scannedAt: Date())
+
+        // 1. Mounted volume (temp dir) with deleted backup folder -> .folderMissing
+        let missingFolder = tmp.appendingPathComponent("DeletedBackup/ShootA", isDirectory: true)
+        let destMissing = BackupDestination(
+            primarySessionID: session.id,
+            backupURL: missingFolder,
+            volumeName: "Local",
+            volumeUUID: nil,
+            syncMode: .sync
+        )
+        let statusMissing = BackupVerifier.check(primary: snapshot, destination: destMissing, store: nil, verifyHash: false)
+        #expect(!statusMissing.isConnected)
+        #expect(statusMissing.unavailableReason == .folderMissing)
+        #expect(statusMissing.unavailableReason?.shortLabel == "Backup folder missing")
+
+        // 2. Mounted volume with wrong UUID -> .volumeUUIDMismatch
+        let existingFolder = tmp.appendingPathComponent("ExistingBackup", isDirectory: true)
+        try fm.createDirectory(at: existingFolder, withIntermediateDirectories: true)
+        let destWrongUUID = BackupDestination(
+            primarySessionID: session.id,
+            backupURL: existingFolder,
+            volumeName: "Local",
+            volumeUUID: "00000000-0000-0000-0000-000000000000",
+            syncMode: .sync
+        )
+        let statusMismatch = BackupVerifier.check(primary: snapshot, destination: destWrongUUID, store: nil, verifyHash: false)
+        #expect(!statusMismatch.isConnected)
+        if case .volumeUUIDMismatch(let expected, _) = statusMismatch.unavailableReason {
+            #expect(expected == "00000000-0000-0000-0000-000000000000")
+        } else {
+            Issue.record("Expected .volumeUUIDMismatch, got \(String(describing: statusMismatch.unavailableReason))")
+        }
+
+        // 3. Unmounted external volume -> .driveNotConnected
+        let unmounted = URL(fileURLWithPath: "/Volumes/NonExistentParityDrive-\(UUID().uuidString)/ShootA", isDirectory: true)
+        let destUnmounted = BackupDestination(
+            primarySessionID: session.id,
+            backupURL: unmounted,
+            volumeName: "NonExistentParityDrive",
+            volumeUUID: nil,
+            syncMode: .sync
+        )
+        let statusUnmounted = BackupVerifier.check(primary: snapshot, destination: destUnmounted, store: nil, verifyHash: false)
+        #expect(!statusUnmounted.isConnected)
+        #expect(statusUnmounted.unavailableReason == .driveNotConnected)
+        #expect(statusUnmounted.unavailableReason?.shortLabel == "Not connected")
+    }
+
     @Test func idleDelayClampingSchedulingAndFormatting() {
         #expect(BackupIdleDelay.defaultSeconds == 120)
         #expect(BackupIdleDelay.presets == [15, 30, 60, 120, 300])
