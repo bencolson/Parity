@@ -540,26 +540,109 @@ struct MenuPanel: View {
                                         .background(.quaternary, in: Capsule())
                                 }
                             }
-                            Text(model.isSyncingBackups && working ? "Backing up now" : backupDetail(status))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+                            if !status.isConnected, let reason = status.unavailableReason, reason != .driveNotConnected {
+                                Button {
+                                    let kind: AppModel.BackupWarningKind = switch reason {
+                                    case .folderMissing: .folderMissing
+                                    case .volumeUUIDMismatch: .volumeUUIDMismatch
+                                    case .driveNotConnected: .preflight(.driveNotConnected)
+                                    }
+                                    model.resolveBackupWarning(kind, for: status)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(reason.shortLabel)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click for options to fix this backup")
+                            } else if status.isConnected && !status.isChecking && !status.isComplete && !model.isSyncingBackups {
+                                Button {
+                                    model.resolveBackupWarning(.incomplete, for: status)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(backupDetail(status))
+                                            .monospacedDigit()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click for options to repair or sync this backup")
+                            } else {
+                                Text(model.isSyncingBackups && working ? "Backing up now" : backupDetail(status))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
                             if status.isOnSessionDrive && status.isConnected {
-                                Text("Same drive as the session")
+                                Button {
+                                    model.resolveBackupWarning(.sameDrive, for: status)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("Same drive as the session")
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
-                                    .help("This backup won’t protect against that drive failing or being lost. Use a separate drive for a real backup.")
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click to move this backup to a separate drive or remove it")
                             }
-                            if status.isConnected, let spaceText = status.spaceStatus?.warningText {
-                                Text(spaceText)
+                            if status.isConnected, let space = status.spaceStatus, let spaceText = space.warningText {
+                                Button {
+                                    model.resolveBackupWarning(.lowSpace(space), for: status)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(spaceText)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
                                     .font(.caption2)
                                     .foregroundStyle(status.isCriticalSpace ? .red : .orange)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click for options to free space or reveal the drive")
                             }
-                            if let issue = status.isWholeDrive ? .destinationIsWholeDrive : plan?.preflightIssue {
-                                Text(issue.message)
+                            let preflightIssue: BackupPreflightIssue? = {
+                                if status.isWholeDrive { return .destinationIsWholeDrive }
+                                guard let issue = plan?.preflightIssue else { return nil }
+                                // Avoid duplicating the clickable row-level orange reason already shown above.
+                                if !status.isConnected {
+                                    switch (status.unavailableReason, issue) {
+                                    case (.folderMissing, .destinationFolderMissing),
+                                         (.volumeUUIDMismatch, .volumeUUIDMismatch),
+                                         (.driveNotConnected, .driveNotConnected):
+                                        return nil
+                                    default:
+                                        break
+                                    }
+                                }
+                                return issue
+                            }()
+                            if let issue = preflightIssue {
+                                Button {
+                                    let kind: AppModel.BackupWarningKind = status.isWholeDrive ? .wholeDrive : .preflight(issue)
+                                    model.resolveBackupWarning(kind, for: status)
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                        Text(issue.message)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .multilineTextAlignment(.leading)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                    }
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click for options to resolve this issue")
                             } else if let plan, !plan.isEmpty || plan.requiresConfirmation {
                                 Button {
                                     model.showTrialSync(for: status.destination.id)
@@ -810,7 +893,12 @@ struct MenuPanel: View {
     private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {
         if isWorking { return "arrow.triangle.2.circlepath" }
         if s.isChecking { return "externaldrive" }
-        if !s.isConnected { return "externaldrive.badge.xmark" }
+        if !s.isConnected {
+            switch s.unavailableReason ?? .driveNotConnected {
+            case .driveNotConnected: return "externaldrive.badge.xmark"
+            case .folderMissing, .volumeUUIDMismatch: return "externaldrive.badge.exclamationmark"
+            }
+        }
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return "externaldrive.badge.exclamationmark"
         }
@@ -824,7 +912,12 @@ struct MenuPanel: View {
     private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> Color {
         if isWorking { return .accentColor }
         if s.isChecking { return .secondary }
-        if !s.isConnected { return .secondary }
+        if !s.isConnected {
+            switch s.unavailableReason ?? .driveNotConnected {
+            case .driveNotConnected: return .secondary
+            case .folderMissing, .volumeUUIDMismatch: return .orange
+            }
+        }
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return .red
         }
@@ -837,7 +930,7 @@ struct MenuPanel: View {
 
     private func backupDetail(_ s: BackupStatus) -> String {
         if s.isChecking { return "Checking backup…" }
-        guard s.isConnected else { return "Not connected" }
+        guard s.isConnected else { return (s.unavailableReason ?? .driveNotConnected).shortLabel }
         var issues: [String] = []
         if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) not copied yet") }
