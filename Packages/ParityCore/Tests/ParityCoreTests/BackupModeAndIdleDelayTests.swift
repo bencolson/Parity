@@ -52,6 +52,49 @@ struct BackupModeAndIdleDelayTests {
         #expect(reconciled.applyingLiveDestinations(liveDestinations)[0].destination.syncMode == .sync)
     }
 
+    @Test func checkingPlaceholderAppearsImmediatelyAndSurvivesInFlightRefresh() {
+        let destA = BackupDestination(
+            primarySessionID: "/Sessions/ShootA",
+            backupURL: URL(fileURLWithPath: "/Volumes/BackupA/ShootA"),
+            volumeName: "BackupA",
+            syncMode: .sync
+        )
+        let destB = BackupDestination(
+            primarySessionID: "/Sessions/ShootA",
+            backupURL: URL(fileURLWithPath: "/Volumes/BackupB/ShootA"),
+            volumeName: "BackupB",
+            syncMode: .verifyOnly
+        )
+        let statusA = makeStatus(for: destA)
+        let placeholderB = BackupStatus.checking(destination: destB, primaryCR3Count: 10)
+        #expect(placeholderB.isChecking)
+        #expect(placeholderB.isConnected)
+
+        // Adding destB inserts the checking placeholder immediately.
+        let withPlaceholder = [statusA].insertingCheckingPlaceholder(placeholderB)
+        #expect(withPlaceholder.count == 2)
+        #expect(withPlaceholder[1].destination.id == destB.id)
+        #expect(withPlaceholder[1].isChecking)
+
+        // An in-flight refresh that only scanned destA preserves destB's checking placeholder.
+        let afterInFlight = withPlaceholder.mergingRefresh([statusA], activeDestinations: [destA, destB])
+        #expect(afterInFlight.count == 2)
+        #expect(afterInFlight[0].destination.id == destA.id)
+        #expect(!afterInFlight[0].isChecking)
+        #expect(afterInFlight[1].destination.id == destB.id)
+        #expect(afterInFlight[1].isChecking)
+
+        // Once destB finishes scanning, its real status replaces the placeholder.
+        let scannedB = makeStatus(for: destB)
+        let afterFull = afterInFlight.mergingRefresh([statusA, scannedB], activeDestinations: [destA, destB])
+        #expect(afterFull.count == 2)
+        #expect(!afterFull[1].isChecking)
+
+        // Removing destA drops it even if a stale refresh still contained it.
+        let afterRemove = afterFull.mergingRefresh([statusA, scannedB], activeDestinations: [destB])
+        #expect(afterRemove.map(\.destination.id) == [destB.id])
+    }
+
     @Test func idleDelayClampingSchedulingAndFormatting() {
         #expect(BackupIdleDelay.defaultSeconds == 120)
         #expect(BackupIdleDelay.presets == [15, 30, 60, 120, 300])

@@ -1480,7 +1480,7 @@ final class AppModel {
         }
         let freshIDs = Set(freshDriveSuggestions.map(\.id))
         backupSuggestions = freshDriveSuggestions + suggestions.filter { !freshIDs.contains($0.id) }
-        backupStatuses = statuses.applyingLiveDestinations(settings.backupDestinations)
+        backupStatuses = backupStatuses.mergingRefresh(statuses, activeDestinations: activeBackupDestinations)
         notifyBackupOnlyCaptures(backupOnlyWarnings)
         for s in backupStatuses where s.isConnected {
             if let space = s.spaceStatus {
@@ -1594,6 +1594,7 @@ final class AppModel {
             } else if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
                 settings.backupDestinations.append(dest)
             }
+            insertCheckingBackupStatus(for: dest, replacing: suggestion.replacesDestinationID)
             freshDriveSuggestions.removeAll { $0.id == suggestion.id }
             backupSuggestions.removeAll { $0.id == suggestion.id }
             await refreshBackups(verifyHash: false)
@@ -1707,10 +1708,22 @@ final class AppModel {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Add Backup"
-        panel.message = "Choose a drive or folder for the backup of \(session.name). Parity uses the “\(session.name)” folder inside it."
+        panel.message = "Choose a drive or parent folder for \(session.name). Parity automatically creates a “\(session.name)” folder inside it (or uses an existing one if present)."
         NSApp.activate(ignoringOtherApps: true)
         guard Diagnostics.runModal(panel) == .OK, let url = panel.url else { return }
         Task { await addBackupDestination(for: session, in: url) }
+    }
+
+    private func insertCheckingBackupStatus(for dest: BackupDestination, replacing replacedID: String? = nil) {
+        let primaryCount = project?.files.filter {
+            $0.session.id == dest.primarySessionID && $0.health == .intact && $0.bucket != .trash
+        }.count ?? 0
+        let placeholder = BackupStatus.checking(
+            destination: dest,
+            primaryCR3Count: primaryCount,
+            spaceStatus: VolumeSpaceStatus.probe(at: dest.backupURL)
+        )
+        backupStatuses = backupStatuses.insertingCheckingPlaceholder(placeholder, replacing: replacedID)
     }
 
     private func addBackupDestination(for session: SessionRef, in chosen: URL) async {
@@ -1744,6 +1757,7 @@ final class AppModel {
         if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
             settings.backupDestinations.append(dest)
         }
+        insertCheckingBackupStatus(for: dest)
         // Checksums follow when shooting is idle (see startAutoBackupWorkIfIdle).
         await refreshBackups(verifyHash: false)
         if isNew && mode == .sync {
