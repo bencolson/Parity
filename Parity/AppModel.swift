@@ -1788,8 +1788,8 @@ final class AppModel {
         let alert = NSAlert()
         alert.messageText = "Sync or verify the backup on “\(volumeName)”?"
         alert.informativeText = isNew
-            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive. The folder is new, so there’s nothing to check until you copy the session there yourself."
-            : "Sync keeps this copy up to date with \(session.name). It copies new and changed files and moves files you’ve removed into _Parity. Verify Only checks the copy and never writes to the drive."
+            ? "Sync copies \(session.name) there now and keeps the copy up to date. Verify Only never writes to the drive — choose it if you’re already backing up with another tool such as ChronoSync or Mirror and only want Parity to verify the copy."
+            : "Sync keeps this copy up to date with \(session.name), copying new and changed files and moving removed files into _Parity. Verify Only never writes to the drive — choose it if you’re already backing up with another tool such as ChronoSync or Mirror and only want Parity to verify the copy."
         let sync = alert.addButton(withTitle: "Sync")
         let verify = alert.addButton(withTitle: "Verify Only")
         alert.addButton(withTitle: "Cancel")
