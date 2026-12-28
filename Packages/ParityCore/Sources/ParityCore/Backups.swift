@@ -72,6 +72,45 @@ extension Array where Element == BackupStatus {
             return copy
         }
     }
+
+    /// Inserts or replaces an immediate `isChecking` placeholder for a newly added destination
+    /// so it appears in the menu before the background scan finishes.
+    public func insertingCheckingPlaceholder(
+        _ placeholder: BackupStatus,
+        replacing replacedID: String? = nil
+    ) -> [BackupStatus] {
+        var out = self
+        if let replacedID, let idx = out.firstIndex(where: { $0.destination.id == replacedID }) {
+            out[idx] = placeholder
+            return out
+        }
+        if let idx = out.firstIndex(where: { $0.destination.id == placeholder.destination.id }) {
+            out[idx] = placeholder
+        } else {
+            out.append(placeholder)
+        }
+        return out
+    }
+
+    /// Merges a completed background refresh with the live active destinations, dropping destinations
+    /// removed mid-refresh and keeping `isChecking` placeholders for destinations added mid-refresh.
+    public func mergingRefresh(
+        _ refreshed: [BackupStatus],
+        activeDestinations: [BackupDestination]
+    ) -> [BackupStatus] {
+        let liveByID = Dictionary(activeDestinations.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        var out = refreshed.applyingLiveDestinations(activeDestinations)
+        var seen = Set(out.map(\.destination.id))
+        for existing in self where existing.isChecking && !seen.contains(existing.destination.id) {
+            if let live = liveByID[existing.destination.id] {
+                var copy = existing
+                copy.destination = live
+                out.append(copy)
+                seen.insert(live.id)
+            }
+        }
+        return out
+    }
 }
 
 /// Presets, scheduling, and formatting for the idle pause before automatic backups and checksums start.
@@ -475,6 +514,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isWholeDrive = false
     /// The backup is on the same drive as the session, so it won't survive that drive failing.
     public var isOnSessionDrive = false
+    /// True while this row is an immediate placeholder waiting for its first background scan.
+    public var isChecking = false
     /// Free-space probe of the backup volume taken when `isConnected` is true.
     public var spaceStatus: VolumeSpaceStatus?
     public var isLowSpace: Bool { (spaceStatus?.severity ?? .ok) >= .low }
@@ -517,11 +558,35 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
 
     public var isComplete: Bool {
-        isConnected && !isWholeDrive && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && !isChecking && !isWholeDrive && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
         isComplete && primaryCR3Count > 0 && hashCheckedCount == primaryCR3Count
+    }
+
+    public static func checking(
+        destination: BackupDestination,
+        primaryCR3Count: Int,
+        isOnSessionDrive: Bool = false,
+        spaceStatus: VolumeSpaceStatus? = nil,
+        checkedAt: Date = Date()
+    ) -> BackupStatus {
+        var status = BackupStatus(
+            destination: destination,
+            isConnected: true,
+            primaryCR3Count: primaryCR3Count,
+            matchedCount: 0,
+            missingCount: 0,
+            damagedCount: 0,
+            hashCheckedCount: 0,
+            hashMismatchCount: 0,
+            checkedAt: checkedAt
+        )
+        status.isChecking = true
+        status.isOnSessionDrive = isOnSessionDrive
+        status.spaceStatus = spaceStatus
+        return status
     }
 }
 

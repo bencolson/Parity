@@ -153,6 +153,12 @@ struct MenuPanel: View {
 
     private var footer: some View {
         VStack(spacing: 1) {
+            if let session = model.activeSession {
+                MenuFooterRow(title: "Add Backup Destination…") {
+                    model.addBackupDestination(for: session)
+                }
+            }
+
             MenuFooterRow(
                 title: model.isPreparingWrapNotes ? "Preparing Wrap Notes…"
                     : model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
@@ -472,7 +478,8 @@ struct MenuPanel: View {
             connected.contains { $0.destination.id == dest.id }
         }
         // Frames all verified isn't enough: videos and sidecars can still be waiting for a checksum.
-        let allHashVerified = connected.allSatisfy { $0.isHashVerified && $0.checksumPendingCount == 0 }
+        let checked = connected.filter { !$0.isChecking }
+        let allHashVerified = !checked.isEmpty && checked.allSatisfy { $0.isHashVerified && $0.checksumPendingCount == 0 }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("Backups")
@@ -500,7 +507,7 @@ struct MenuPanel: View {
                             .buttonStyle(.borderless)
                             .font(.caption)
                             .foregroundStyle(Color.accentColor)
-                    } else if hasConnected && !allHashVerified {
+                    } else if !checked.isEmpty && !allHashVerified {
                         Button(verifyButtonTitle) { model.verifyBackupsWithHash() }
                             .buttonStyle(.borderless)
                             .font(.caption)
@@ -802,6 +809,7 @@ struct MenuPanel: View {
 
     private func backupSymbol(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> String {
         if isWorking { return "arrow.triangle.2.circlepath" }
+        if s.isChecking { return "externaldrive" }
         if !s.isConnected { return "externaldrive.badge.xmark" }
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return "externaldrive.badge.exclamationmark"
@@ -815,6 +823,7 @@ struct MenuPanel: View {
 
     private func backupTint(_ s: BackupStatus, plan: BackupSyncPlan?, isWorking: Bool = false) -> Color {
         if isWorking { return .accentColor }
+        if s.isChecking { return .secondary }
         if !s.isConnected { return .secondary }
         if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return .red
@@ -827,6 +836,7 @@ struct MenuPanel: View {
     }
 
     private func backupDetail(_ s: BackupStatus) -> String {
+        if s.isChecking { return "Checking backup…" }
         guard s.isConnected else { return "Not connected" }
         var issues: [String] = []
         if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
