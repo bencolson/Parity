@@ -199,6 +199,8 @@ public enum BackupPlanner {
         for s in skipped {
             activePartialPaths.insert(partialURL(for: backupRoot.appendingPathComponent(s.relativePath)).standardizedFileURL.path)
         }
+        let primaryFrameKeys = Set(primaryEntries.values.compactMap(\.frameKey)).union(skippedPrimaryFrameKeys)
+        let manifestCanonicalPaths = Set(manifest.keys.map(canonicalKey))
 
         for (key, src) in primaryEntries {
             if let dst = dstEntries[key] {
@@ -252,6 +254,18 @@ public enum BackupPlanner {
                 }
                 if needsUpdate || isRepair {
                     let dstURL = backupRoot.appendingPathComponent(src.relativePath)
+                    var replacesBackupOnly = false
+                    if !isRepair && src.isCR3 && dst.isCR3 {
+                        let relFolder = (src.relativePath as NSString).deletingLastPathComponent
+                        if ProjectScanner.bucket(forRelativeFolder: relFolder) != .trash,
+                           let dstIns = try? CR3Inspector.inspect(url: dst.url),
+                           dstIns.health == .intact,
+                           let dstKey = dstIns.key?.description,
+                           dstKey != src.frameKey,
+                           !primaryFrameKeys.contains(dstKey) {
+                            replacesBackupOnly = true
+                        }
+                    }
                     let remaining = remainingBytes(
                         for: src, destinationURL: dstURL, destinationID: destination.id,
                         partials: partials, store: store, activePartialPaths: &activePartialPaths
@@ -268,6 +282,7 @@ public enum BackupPlanner {
                         isSQLiteSessionDB: src.isSQLiteSessionDB,
                         isCR3: src.isCR3,
                         frameKey: src.frameKey,
+                        replacesBackupOnlyCapture: replacesBackupOnly,
                         bytesRemaining: remaining
                     ))
                 }
@@ -435,15 +450,24 @@ public enum BackupPlanner {
             ))
         }
 
-        let primaryFrameKeys = Set(primaryEntries.values.compactMap(\.frameKey)).union(skippedPrimaryFrameKeys)
         for orphan in orphanedDestinations where !matchedOrphanKeys.contains(orphan.canonicalKey) {
             let archivePath = orphan.archivePath ?? orphan.relativePath
             let frameKey = orphan.isCR3 ? orphanCR3FrameKeyByCanonical[orphan.canonicalKey] : nil
             let relFolder = (archivePath as NSString).deletingLastPathComponent
-            let isBackupOnly = orphan.isCR3
-                && frameKey != nil
-                && !primaryFrameKeys.contains(frameKey!)
-                && ProjectScanner.bucket(forRelativeFolder: relFolder) != .trash
+            let bucket = ProjectScanner.bucket(forRelativeFolder: relFolder)
+            let isBackupOnly: Bool
+            if orphan.isCR3 {
+                isBackupOnly = frameKey != nil
+                    && !primaryFrameKeys.contains(frameKey!)
+                    && bucket != .trash
+            } else if Self.isNonCR3CameraCapture(orphan.relativePath),
+                      bucket == .capture || bucket == .selects {
+                // Without a FrameKey, distinguish user-deleted clips (present in our sync manifest)
+                // from captures that never reached primary (absent from manifest).
+                isBackupOnly = !manifestCanonicalPaths.contains(orphan.canonicalKey)
+            } else {
+                isBackupOnly = false
+            }
             archives.append(BackupSyncPlan.ArchiveItem(
                 relativePath: orphan.relativePath,
                 destinationURL: orphan.url,
@@ -993,5 +1017,15 @@ public enum BackupPlanner {
     private static func quickHashesMatch(_ a: URL, _ b: URL, size: UInt64) -> Bool {
         guard let ha = quickHash(a, size: size), let hb = quickHash(b, size: size) else { return false }
         return ha == hb
+    }
+
+    /// Non-CR3 camera RAW and video extensions protected by manifest-based backup-only detection.
+    private static let nonCR3CameraCaptureExtensions: Set<String> = CardScanner.videoExtensions.union([
+        "cr2", "nef", "nrw", "arw", "srf", "sr2", "raf", "iiq", "dng", "orf", "rw2", "pef", "srw", "3fr", "fff", "eip",
+    ])
+
+    static func isNonCR3CameraCapture(_ relativePath: String) -> Bool {
+        let ext = (relativePath as NSString).pathExtension.lowercased()
+        return nonCR3CameraCaptureExtensions.contains(ext)
     }
 }
