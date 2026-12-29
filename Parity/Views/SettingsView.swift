@@ -19,6 +19,9 @@ struct GeneralSettingsView: View {
 
             Section {
                 Toggle("Follow active Capture One session", isOn: $settings.followCaptureOne)
+                    .onChange(of: settings.followCaptureOne) { _, _ in
+                        Task { await model.rescanProject() }
+                    }
                 if let s = model.c1Session {
                     LabeledContent("Active Session", value: s.name)
                 }
@@ -62,6 +65,7 @@ struct GeneralSettingsView: View {
         .scrollContentBackground(.hidden)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
+        .onAppear { launchAtLogin = LaunchAtLogin.isEnabled }
     }
 }
 
@@ -87,7 +91,7 @@ struct BackupSettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            if BackupDiscovery.isVolumeRoot(dest.backupURL) {
+                            if model.backupStatuses.first(where: { $0.id == dest.id })?.isWholeDrive == true {
                                 Text("This is the whole drive. Remove it and add the drive again to use a folder for this session.")
                                     .font(.caption)
                                     .foregroundStyle(.orange)
@@ -162,7 +166,13 @@ struct BackupSettingsView: View {
                 .onChange(of: settings.autoBackupIdleDelay) { _, _ in model.scheduleIdleBackupTimer() }
                 Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
                 Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+                    .onChange(of: settings.suggestPatternBackups) { _, _ in
+                        Task { await model.refreshBackups(verifyHash: false) }
+                    }
                 Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
+                    .onChange(of: settings.offerFreshDrives) { _, _ in
+                        Task { await model.refreshBackups(verifyHash: false) }
+                    }
                 Picker("Drives of at least", selection: $settings.freshDriveMinimumGB) {
                     Text("250 GB").tag(250)
                     Text("500 GB").tag(500)

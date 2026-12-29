@@ -258,14 +258,17 @@ public struct BackupVolumeProfile: Sendable, Hashable {
 
         if requiresWindowsSafeNames {
             for component in relativePath.split(separator: "/").map(String.init) {
-                if component.rangeOfCharacter(from: Self.illegalWindowsChars) != nil {
+                if component.unicodeScalars.contains(where: { $0.value < 0x20 })
+                    || component.rangeOfCharacter(from: Self.illegalWindowsChars) != nil {
                     return "\(relativePath) contains characters not allowed on \(filesystemType.uppercased())"
                 }
                 if component.hasSuffix(" ") || component.hasSuffix(".") {
                     return "\(relativePath) ends with a trailing space or period not allowed on \(filesystemType.uppercased())"
                 }
-                let stem = (component as NSString).deletingPathExtension.uppercased()
-                if Self.reservedDOSNames.contains(stem) {
+                // Check stem before the first dot as well so multi-extension names like CON.tar.gz are caught.
+                let firstStem = String(component.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? "").uppercased()
+                let lastStem = (component as NSString).deletingPathExtension.uppercased()
+                if Self.reservedDOSNames.contains(firstStem) || Self.reservedDOSNames.contains(lastStem) {
                     return "\(relativePath) uses a reserved name not allowed on \(filesystemType.uppercased())"
                 }
             }
