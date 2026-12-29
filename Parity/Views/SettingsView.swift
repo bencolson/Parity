@@ -164,28 +164,10 @@ struct BackupSettingsView: View {
                 }
                 .disabled(!settings.autoSyncBackups && !settings.hashVerifyBackups)
                 .onChange(of: settings.autoBackupIdleDelay) { _, _ in model.scheduleIdleBackupTimer() }
-                Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
-                Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
-                    .onChange(of: settings.suggestPatternBackups) { _, _ in
-                        Task { await model.refreshBackups(verifyHash: false) }
-                    }
-                Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
-                    .onChange(of: settings.offerFreshDrives) { _, _ in
-                        Task { await model.refreshBackups(verifyHash: false) }
-                    }
-                Picker("Drives of at least", selection: $settings.freshDriveMinimumGB) {
-                    Text("250 GB").tag(250)
-                    Text("500 GB").tag(500)
-                    Text("1 TB").tag(1000)
-                    Text("2 TB").tag(2000)
-                    Text("4 TB").tag(4000)
-                }
-                .disabled(!settings.offerFreshDrives)
-                Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
             } header: {
-                Text("Continuing Backups")
+                Text("Automatic Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pauses immediately when shooting resumes. Transfer logs on backup drives go in _Parity/Logs, so the record of what was copied travels with the drive. A drive you've just erased in Disk Utility is offered as a backup for the active session, with a notification.")
+                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pauses immediately when shooting resumes.")
             }
 
             Section {
@@ -197,15 +179,6 @@ struct BackupSettingsView: View {
                 Text("Removed & Replaced Files")
             } footer: {
                 Text("Moves removed or overwritten files into _Parity/<timestamp>/ inside the backup session instead of deleting them permanently. Archived files are never removed automatically.")
-            }
-
-            Section {
-                Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
-                    .onChange(of: settings.hashVerifyBackups) { _, _ in model.scheduleIdleBackupTimer() }
-            } header: {
-                Text("Verification")
-            } footer: {
-                Text("Compares CR3 copies byte-for-byte with xxHash64 while idle. Files copied by Parity are verified automatically during transfer.")
             }
         }
         .formStyle(.grouped)
@@ -222,75 +195,26 @@ struct VerificationSettingsView: View {
         @Bindable var settings = model.settings
         Form {
             Section {
-                Picker("Transfer grace period", selection: $settings.proxyGracePeriod) {
-                    Text("30 seconds").tag(30.0)
-                    Text("90 seconds").tag(90.0)
-                    Text("2 minutes").tag(120.0)
-                    Text("3 minutes").tag(180.0)
-                    Text("5 minutes").tag(300.0)
-                }
-                .onChange(of: settings.proxyGracePeriod) { _, _ in model.refreshDerived() }
-
                 Toggle("Warn about dropped frames", isOn: $settings.detectDroppedFrames)
                     .onChange(of: settings.detectDroppedFrames) { _, _ in model.refreshDerived() }
-            } header: {
-                Text("Wireless Transfers")
-            } footer: {
-                Text("Waits for the grace period before flagging unreplaced proxies, and checks each camera's shot counter for frames that never arrived.")
-            }
-
-            Section {
                 Toggle("Verify checksums for all card frames", isOn: $settings.hashVerifyAll)
-            } header: {
-                Text("Integrity")
-            } footer: {
-                Text("Requires byte-for-byte xxHash64 verification before marking a card Safe to Format, and adds a Verify button on each card. Repaired and recovered files are always verified.")
-            }
-
-            Section {
-                Toggle("Refresh previews for repaired files", isOn: $settings.regeneratePreviews)
-            } header: {
-                Text("Capture One")
-            } footer: {
-                Text("Clears cached previews for repaired files after Capture One quits. Adjustments and ratings are never modified.")
-            }
-
-            Section {
+                Toggle("Check backup checksums when shooting pauses", isOn: $settings.hashVerifyBackups)
+                    .onChange(of: settings.hashVerifyBackups) { _, _ in model.scheduleIdleBackupTimer() }
                 Toggle("Flag non-CR3 media on cards", isOn: $settings.flagNonCR3Media)
+            } header: {
+                Text("Checks")
+            } footer: {
+                Text("Checks each camera’s shot counter for frames that never arrived, verifies copies byte-for-byte with xxHash64, and scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. Repaired, recovered, and Parity-copied files are always verified.")
+            }
+
+            Section {
                 Toggle("Allow clearing verified frames from cards", isOn: $settings.allowCardDeletion)
                 Toggle("Verify checksums before deleting", isOn: $settings.hashBeforeDelete)
                     .disabled(!settings.allowCardDeletion)
-                LabeledContent("Skipped cards") {
-                    Button("Reset Skipped Cards") { model.restoreSkippedVerification() }
-                        .disabled(!model.hasWaivedFrames)
-                }
-                LabeledContent("Camera clock notices") {
-                    Button(model.hiddenClockNoteCount > 0 ? "Show \(model.hiddenClockNoteCount) Hidden" : "Show Clock Notices") {
-                        model.restoreClockNotes()
-                    }
-                    .disabled(model.hiddenClockNoteCount == 0)
-                }
             } header: {
-                Text("Memory Cards")
+                Text("Card Clearing")
             } footer: {
-                Text("Scans the entire card (including video folders such as CRM) for non-CR3 media before marking it safe to format. When card clearing is off, cards are read-only. Resetting skipped cards asks for previously skipped cards again. Dismissed camera clock notices stay hidden for the current session unless that camera's clock changes.")
-            }
-
-            Section {
-                Toggle("Share crash reports and diagnostics", isOn: $settings.sendDiagnostics)
-                    .onChange(of: settings.sendDiagnostics) { _, on in
-                        if on { Diagnostics.start(enabled: true) } else { Diagnostics.stop() }
-                    }
-                LabeledContent("Transfer Logs") {
-                    HStack {
-                        Button("Show Today's Log") { model.showTodaysLog() }
-                        Button("Show All") { model.revealTransferLogs() }
-                    }
-                }
-            } header: {
-                Text("Diagnostics")
-            } footer: {
-                Text("Includes anonymous release-health session counts; file paths and known media or session filenames are stripped before crash reports are sent. Transfer logs record every file Parity writes, one folder per day; they stay on this Mac (kept for \(AppModel.transferLogRetentionDays) days) and on your backup drives, and are never sent anywhere.")
+                Text("When card clearing is off, memory cards are read-only.")
             }
         }
         .formStyle(.grouped)
@@ -346,66 +270,154 @@ struct UpdateSettingsView: View {
 }
 
 struct AdvancedSettingsView: View {
+    private enum SectionTab: Hashable {
+        case options
+        case transferSpeed
+    }
+
     @Environment(AppModel.self) private var model
+    @State private var section: SectionTab = .options
 
     var body: some View {
         @Bindable var settings = model.settings
-        Form {
-            Section {
-                Picker("Treat as small", selection: $settings.smallFileLimitKB) {
-                    Text("Automatic").tag(0)
-                    Divider()
-                    Text("Under 512 KB").tag(512)
-                    Text("Under 1 MB").tag(1024)
-                    Text("Under 2 MB").tag(2048)
-                    Text("Under 4 MB").tag(4096)
-                }
-                Picker("Files copied at once", selection: $settings.smallFileWorkers) {
-                    Text("Automatic").tag(0)
-                    Divider()
-                    ForEach([1, 2, 4, 6, 8, 12], id: \.self) { Text("\($0)").tag($0) }
-                }
-                Picker("Files per batch", selection: $settings.smallFileBatch) {
-                    Text("Automatic").tag(0)
-                    Divider()
-                    ForEach([16, 32, 64, 128, 256], id: \.self) { Text("\($0)").tag($0) }
-                }
-            } header: {
-                Text("Small Files")
-            } footer: {
-                Text("Adjustments, sidecars and thumbnails. Automatic treats files under 2 MB as small, in batches of 64, and copies 6 at once to an SSD, 3 to a network drive and 1 to a hard disk. More at once can slow a hard disk down.")
+        VStack(spacing: 0) {
+            Picker("", selection: $section) {
+                Text("Options").tag(SectionTab.options)
+                Text("Transfer Speed").tag(SectionTab.transferSpeed)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 2)
 
-            Section {
-                Picker("Block size", selection: $settings.largeFileBlockMB) {
-                    Text("Automatic").tag(0)
-                    Divider()
-                    ForEach([2, 4, 8, 16, 32], id: \.self) { Text("\($0) MB").tag($0) }
-                }
-                Picker("Check each copy", selection: $settings.largeFileVerifyOrder) {
-                    Text("Automatic").tag(0)
-                    Divider()
-                    Text("While the next file copies").tag(1)
-                    Text("Before the next file starts").tag(2)
-                }
-            } header: {
-                Text("Large Files")
-            } footer: {
-                Text("Raw files and video. Automatic uses 8 MB blocks for an SSD, 16 MB for a hard disk and 4 MB for a network drive. Blocks over 4 MB are used only when a backup includes a file of 32 MB or more. Checking before the next file starts is gentler on hard disks.")
-            }
+            Form {
+                if section == .options {
+                    Section {
+                        Toggle("Sync multiple drives simultaneously", isOn: $settings.syncBackupsSimultaneously)
+                        Toggle("Suggest folders for new sessions on known drives", isOn: $settings.suggestPatternBackups)
+                            .onChange(of: settings.suggestPatternBackups) { _, _ in
+                                Task { await model.refreshBackups(verifyHash: false) }
+                            }
+                        Toggle("Offer newly formatted drives as backups", isOn: $settings.offerFreshDrives)
+                            .onChange(of: settings.offerFreshDrives) { _, _ in
+                                Task { await model.refreshBackups(verifyHash: false) }
+                            }
+                        Picker("Drives of at least", selection: $settings.freshDriveMinimumGB) {
+                            Text("250 GB").tag(250)
+                            Text("500 GB").tag(500)
+                            Text("1 TB").tag(1000)
+                            Text("2 TB").tag(2000)
+                            Text("4 TB").tag(4000)
+                        }
+                        .disabled(!settings.offerFreshDrives)
+                        Toggle("Keep transfer logs on backup drives", isOn: $settings.keepTransferLogsOnBackups)
+                    } header: {
+                        Text("Backup Automation")
+                    } footer: {
+                        Text("Transfer logs on backup drives go in _Parity/Logs so the record of what was copied travels with the drive. Newly formatted drives erased in Disk Utility are offered as backups for the active session.")
+                    }
 
-            Section {
-                HStack {
-                    Spacer()
-                    Button("Reset to Automatic") { settings.resetSyncTuning() }
-                        .disabled(settings.syncTuning == IoTuningOverrides())
+                    Section {
+                        Picker("Transfer grace period", selection: $settings.proxyGracePeriod) {
+                            Text("30 seconds").tag(30.0)
+                            Text("90 seconds").tag(90.0)
+                            Text("2 minutes").tag(120.0)
+                            Text("3 minutes").tag(180.0)
+                            Text("5 minutes").tag(300.0)
+                        }
+                        .onChange(of: settings.proxyGracePeriod) { _, _ in model.refreshDerived() }
+                        Toggle("Refresh previews for repaired files", isOn: $settings.regeneratePreviews)
+                        LabeledContent("Skipped cards") {
+                            Button("Reset Skipped Cards") { model.restoreSkippedVerification() }
+                                .disabled(!model.hasWaivedFrames)
+                        }
+                        LabeledContent("Camera clock notices") {
+                            Button(model.hiddenClockNoteCount > 0 ? "Show \(model.hiddenClockNoteCount) Hidden" : "Show Clock Notices") {
+                                model.restoreClockNotes()
+                            }
+                            .disabled(model.hiddenClockNoteCount == 0)
+                        }
+                    } header: {
+                        Text("Fine-Tuning & Resets")
+                    } footer: {
+                        Text("Waits for the grace period before flagging unreplaced proxies, and clears cached Capture One previews for repaired files after Capture One quits without modifying adjustments or ratings.")
+                    }
+
+                    Section {
+                        Toggle("Share crash reports and diagnostics", isOn: $settings.sendDiagnostics)
+                            .onChange(of: settings.sendDiagnostics) { _, on in
+                                if on { Diagnostics.start(enabled: true) } else { Diagnostics.stop() }
+                            }
+                        LabeledContent("Transfer Logs") {
+                            HStack {
+                                Button("Show Today’s Log") { model.showTodaysLog() }
+                                Button("Show All") { model.revealTransferLogs() }
+                            }
+                        }
+                    } header: {
+                        Text("Diagnostics & Logs")
+                    } footer: {
+                        Text("Includes anonymous release-health session counts; file paths and known media or session filenames are stripped before crash reports are sent. Local transfer logs are kept for \(AppModel.transferLogRetentionDays) days and are never sent anywhere.")
+                    }
+                } else {
+                    Section {
+                        Picker("Treat as small", selection: $settings.smallFileLimitKB) {
+                            Text("Automatic").tag(0)
+                            Divider()
+                            Text("Under 512 KB").tag(512)
+                            Text("Under 1 MB").tag(1024)
+                            Text("Under 2 MB").tag(2048)
+                            Text("Under 4 MB").tag(4096)
+                        }
+                        Picker("Files copied at once", selection: $settings.smallFileWorkers) {
+                            Text("Automatic").tag(0)
+                            Divider()
+                            ForEach([1, 2, 4, 6, 8, 12], id: \.self) { Text("\($0)").tag($0) }
+                        }
+                        Picker("Files per batch", selection: $settings.smallFileBatch) {
+                            Text("Automatic").tag(0)
+                            Divider()
+                            ForEach([16, 32, 64, 128, 256], id: \.self) { Text("\($0)").tag($0) }
+                        }
+                    } header: {
+                        Text("Small Files")
+                    } footer: {
+                        Text("Adjustments, sidecars and thumbnails. Automatic treats files under 2 MB as small, in batches of 64, and copies 6 at once to an SSD, 3 to a network drive and 1 to a hard disk. More at once can slow a hard disk down.")
+                    }
+
+                    Section {
+                        Picker("Block size", selection: $settings.largeFileBlockMB) {
+                            Text("Automatic").tag(0)
+                            Divider()
+                            ForEach([2, 4, 8, 16, 32], id: \.self) { Text("\($0) MB").tag($0) }
+                        }
+                        Picker("Check each copy", selection: $settings.largeFileVerifyOrder) {
+                            Text("Automatic").tag(0)
+                            Divider()
+                            Text("While the next file copies").tag(1)
+                            Text("Before the next file starts").tag(2)
+                        }
+                    } header: {
+                        Text("Large Files")
+                    } footer: {
+                        Text("Raw files and video. Automatic uses 8 MB blocks for an SSD, 16 MB for a hard disk and 4 MB for a network drive. Blocks over 4 MB are used only when a backup includes a file of 32 MB or more. Checking before the next file starts is gentler on hard disks.")
+                    }
+
+                    Section {
+                        HStack {
+                            Spacer()
+                            Button("Reset to Automatic") { settings.resetSyncTuning() }
+                                .disabled(settings.syncTuning == IoTuningOverrides())
+                        }
+                    } footer: {
+                        Text("These apply to every backup drive from the next backup, and only affect speed. Every copy is still verified.")
+                    }
                 }
-            } footer: {
-                Text("These apply to every backup drive from the next backup, and only affect speed. Every copy is still verified.")
             }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
     }
