@@ -39,7 +39,7 @@ detect_team_id() {
 
 VERSION="${VERSION:-v$(awk -F'"' '/MARKETING_VERSION:/ { print $2; exit }' project.yml)}"
 MARKETING="${VERSION#v}"
-BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(date -u +%Y%m%d%H%M)}"
 DMG="$OUT/Parity-$MARKETING.dmg"
 
 TEAM_ID="${TEAM_ID:-$(read_xcconfig DEVELOPMENT_TEAM)}"

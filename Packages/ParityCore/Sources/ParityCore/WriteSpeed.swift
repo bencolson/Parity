@@ -111,7 +111,13 @@ final class WriteSpeedRecorder: @unchecked Sendable {
     }
 
     private func closeSample() {
-        samples.append(Int((Double(bytes) / 1_000_000 / seconds).rounded()))
+        let rate = Int((Double(bytes) / 1_000_000 / seconds).rounded())
+        // A single stalled write lasting e.g. 30–60 s spans multiple sample intervals; emit proportional
+        // samples (capped so a sleep/wake anomaly can't flood the history) so SlowDrive fires promptly.
+        let count = min(max(1, Int((seconds / WriteSpeed.sampleSeconds).rounded(.down))), WriteSpeed.slowSamples * 4)
+        for _ in 0..<count {
+            samples.append(rate)
+        }
         bytes = 0; seconds = 0
         let limit = WriteSpeed(samples: samples, usual: usual).slowBelow
         let recent = samples.suffix(WriteSpeed.slowSamples)

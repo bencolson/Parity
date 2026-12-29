@@ -1092,8 +1092,7 @@ final class AppModel {
     }
 
     func hasBackupArchive(for dest: BackupDestination) -> Bool {
-        let url = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
-        return FileManager.default.fileExists(atPath: url.path)
+        backupStatuses.first(where: { $0.id == dest.id })?.hasArchive == true
     }
 
     func revealBackupArchive(for dest: BackupDestination) {
@@ -1328,7 +1327,11 @@ final class AppModel {
                                note: "dest=\(p.destination.volumeName): \(p.copies.filter(\.isOverwrite).count) overwrites, \(p.archives.count) removals, \(p.moves.count) moves waiting for review in Trial Sync"))
         }
         pendingBackupPlans = newPlans
-        backupPermissionDenied = permDenied
+        let remainingPermDenied = newPlans.values.contains {
+            if case .permissionDenied = $0.preflightIssue { return true }
+            return false
+        }
+        backupPermissionDenied = onlyDestinationID == nil ? permDenied : (permDenied || remainingPermDenied)
         notifyBackupOnlyCaptures(backupOnlyWarnings)
 
         for r in results {
@@ -1388,6 +1391,10 @@ final class AppModel {
             if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
             backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
             backupSyncNoticeIsWarning = false
+            backupSyncNoticeAt = Date()
+        } else if let blockingIssue = results.compactMap(\.preflightIssue).first(where: { $0 != .driveNotConnected }) {
+            backupSyncNotice = blockingIssue.message
+            backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if !auto {
             let issueMsg = results.compactMap(\.preflightIssue?.message).first
@@ -2681,9 +2688,28 @@ final class AppModel {
         guard let store, !captureOne.isRunning else { return }
         let paths = store.pendingPurges()
         guard !paths.isEmpty else { pendingPurges = []; return }
-        Self.logPreviewPurge(PreviewCache.purge(for: paths.map { URL(fileURLWithPath: $0) }), files: paths.count)
-        store.clearPendingPurges(paths)
-        pendingPurges = []
+        Task {
+            let (purged, clearedPaths, remainingPaths) = await Task.detached(priority: .utility) { () -> (Int, [String], [String]) in
+                let fm = FileManager.default
+                var ready: [String] = []
+                var deferred: [String] = []
+                for path in paths {
+                    let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+                    if fm.fileExists(atPath: parent.path) {
+                        ready.append(path)
+                    } else {
+                        deferred.append(path)
+                    }
+                }
+                let count = ready.isEmpty ? 0 : PreviewCache.purge(for: ready.map { URL(fileURLWithPath: $0) })
+                return (count, ready, deferred)
+            }.value
+            if !clearedPaths.isEmpty {
+                Self.logPreviewPurge(purged, files: clearedPaths.count)
+                store.clearPendingPurges(clearedPaths)
+            }
+            pendingPurges = remainingPaths
+        }
     }
 
     func copyPendingFilenames() {

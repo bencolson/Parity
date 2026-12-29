@@ -536,6 +536,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isOnSessionDrive = false
     /// True while this row is an immediate placeholder waiting for its first background scan.
     public var isChecking = false
+    /// True when a `_Parity` archive folder exists inside this backup (probed off-MainActor).
+    public var hasArchive = false
     /// Free-space probe of the backup volume taken when `isConnected` is true.
     public var spaceStatus: VolumeSpaceStatus?
     public var isLowSpace: Bool { (spaceStatus?.severity ?? .ok) >= .low }
@@ -696,7 +698,7 @@ public enum BackupDiscovery {
 
     /// Connected non-root volumes excluding camera cards (volumes with a DCIM folder) and Time Machine mounts.
     public static func externalVolumes() -> [URL] {
-        let keys: [URLResourceKey] = [.volumeIsInternalKey, .volumeNameKey, .volumeIsBrowsableKey]
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsBrowsableKey]
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
         return urls.filter { url in
             guard url.path != "/" else { return false }
@@ -1182,6 +1184,9 @@ public enum BackupVerifier {
             destination.backupURL, as: URL(fileURLWithPath: destination.primarySessionID)
         )
         status.spaceStatus = VolumeSpaceStatus.probe(at: destination.backupURL)
+        status.hasArchive = FileManager.default.fileExists(
+            atPath: destination.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
+        )
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow

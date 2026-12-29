@@ -7,14 +7,32 @@ public enum TransferLog {
     /// Folder holding the daily log folders, both in Application Support and inside `_Parity` on backups.
     public static let folderName = "Logs"
 
-    private static let lock = NSLock()
+    /// Per-root locks so a stalled SMB/NAS mirror never blocks local log writes.
+    private static let locksTableLock = NSLock()
+    private nonisolated(unsafe) static var rootLocks: [String: NSLock] = [:]
 
-    /// `yyyy-MM-dd` in the Mac's time zone.
-    public static func dayName(_ date: Date) -> String {
+    private static func lock(for root: URL) -> NSLock {
+        let key = root.standardizedFileURL.path
+        locksTableLock.lock(); defer { locksTableLock.unlock() }
+        if let existing = rootLocks[key] { return existing }
+        let created = NSLock()
+        rootLocks[key] = created
+        return created
+    }
+
+    private static let formatterLock = NSLock()
+    private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: date)
+        return f
+    }()
+
+    /// `yyyy-MM-dd` in the Mac's time zone.
+    public static func dayName(_ date: Date) -> String {
+        formatterLock.lock(); defer { formatterLock.unlock() }
+        dayFormatter.timeZone = .current
+        return dayFormatter.string(from: date)
     }
 
     public static func fileURL(in root: URL, for date: Date) -> URL {
@@ -27,7 +45,8 @@ public enum TransferLog {
     public static func write(_ entry: AuditLog.Entry, to root: URL) {
         let url = fileURL(in: root, for: entry.at)
         let text = line(for: entry) + "\n"
-        lock.lock(); defer { lock.unlock() }
+        let rootLock = lock(for: root)
+        rootLock.lock(); defer { rootLock.unlock() }
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) {
             // Only create folders below an existing parent of `root` (the backup session for a
@@ -140,17 +159,29 @@ public enum TransferLog {
         note?.replacingOccurrences(of: "dest=", with: "on ")
     }
 
-    private static func time(_ d: Date) -> String {
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm:ss"
-        return f.string(from: d)
-    }
+        return f
+    }()
 
-    private static func longDay(_ d: Date) -> String {
+    private static let longDayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_GB")
         f.dateFormat = "EEEE d MMMM yyyy"
-        return f.string(from: d)
+        return f
+    }()
+
+    private static func time(_ d: Date) -> String {
+        formatterLock.lock(); defer { formatterLock.unlock() }
+        timeFormatter.timeZone = .current
+        return timeFormatter.string(from: d)
+    }
+
+    private static func longDay(_ d: Date) -> String {
+        formatterLock.lock(); defer { formatterLock.unlock() }
+        longDayFormatter.timeZone = .current
+        return longDayFormatter.string(from: d)
     }
 }

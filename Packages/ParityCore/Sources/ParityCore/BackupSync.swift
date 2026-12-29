@@ -766,7 +766,11 @@ public enum BackupPlanner {
             return fail(.destinationOpenInCaptureOne)
         }
 
-        // 6. Probe read/write permissions cleanly before walking trees.
+        // 6. Probe read/write permissions and read-only mounts cleanly before walking trees.
+        let probeURL = dstExists ? backupRoot : volumeURL
+        if (try? probeURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true {
+            return fail(.permissionDenied("Backup drive is mounted read-only"))
+        }
         if dstExists {
             do {
                 _ = try fm.contentsOfDirectory(atPath: backupRoot.path)
@@ -776,6 +780,15 @@ public enum BackupPlanner {
                 }
                 if err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoPermissionError {
                     return fail(.permissionDenied(err.localizedDescription))
+                }
+            }
+            if access(backupRoot.path, W_OK) != 0 {
+                let err = errno
+                if err == EROFS {
+                    return fail(.permissionDenied("Backup drive is mounted read-only"))
+                }
+                if err == EACCES || err == EPERM {
+                    return fail(.permissionDenied("Backup folder is not writable"))
                 }
             }
         }
