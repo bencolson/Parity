@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Quit After Current File")
         }
         NSApp.activate(ignoringOtherApps: true)
-        guard Diagnostics.runModal(alert) == .alertSecondButtonReturn else { return .terminateCancel }
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
 
         if syncing { model.pauseBackupSync() }
         // Wait for background workers to flush checkpoints and finish atomic commits before exiting.

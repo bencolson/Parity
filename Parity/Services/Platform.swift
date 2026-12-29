@@ -263,7 +263,11 @@ enum Diagnostics {
             o.enableNetworkBreadcrumbs = false
             o.tracePropagationTargets = []
             o.tracesSampleRate = nil
-            o.enableAppHangTracking = true
+            o.enableAppHangTracking = false
+            // Use Apple's MetricKit for system-provided hang diagnostics instead of deprecated
+            // App Hang tracking; keep raw payloads off so unscrubbed reports are never attached.
+            o.enableMetricKit = true
+            o.enableMetricKitRawPayload = false
             // Paths contain client and shoot names: scrub them before anything leaves the Mac.
             o.beforeSend = { event in
                 guard UserDefaults.standard.bool(forKey: "sendDiagnostics") else { return nil }
@@ -336,29 +340,6 @@ enum Diagnostics {
                 scope.setTag(value: "\(cause.domain) \(cause.code)", key: "underlying_error")
             }
         }
-    }
-
-    /// Open modals, counted because one can open over another (quitting while an alert is up).
-    @MainActor private static var openModals = 0
-
-    /// Shows an alert or file panel. A modal holds the main thread until it's answered, which Sentry
-    /// would report as an app hang, so hang tracking is paused until the last one closes.
-    @MainActor @discardableResult static func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
-        pausingHangTracking { alert.runModal() }
-    }
-
-    @MainActor @discardableResult static func runModal(_ panel: NSSavePanel) -> NSApplication.ModalResponse {
-        pausingHangTracking { panel.runModal() }
-    }
-
-    @MainActor private static func pausingHangTracking<T>(_ body: () -> T) -> T {
-        if openModals == 0 { SentrySDK.pauseAppHangTracking() }
-        openModals += 1
-        defer {
-            openModals -= 1
-            if openModals == 0 { SentrySDK.resumeAppHangTracking() }
-        }
-        return body()
     }
 
     static func breadcrumb(_ message: String, category: String = "parity") {
