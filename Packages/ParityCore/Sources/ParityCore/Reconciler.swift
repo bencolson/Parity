@@ -165,7 +165,7 @@ public enum Reconciler {
             } else if let bad = candidates.first(where: { $0.health == .corrupt || $0.health == .truncated }) {
                 item.verdict = .anomaly; item.match = bad
                 item.note = bad.health == .truncated ? "Session copy is truncated" : "Session copy is corrupted"
-            } else if let other = project.byMoment[key.moment]?.first {
+            } else if let other = project.byMoment[key.moment]?.first(where: { Self.couldBeSameExposure(meta, $0.metadata) }) {
                 item.verdict = .anomaly; item.match = other
                 let s1 = ByteCountFormatter.string(fromByteCount: Int64(other.size), countStyle: .file)
                 let s2 = ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)
@@ -228,6 +228,28 @@ public enum Reconciler {
         case .truncated: return "Card file is truncated"
         case .notCR3: return "Unrecognized file format"
         }
+    }
+
+    /// Whether a session file sharing the same `FrameKey.moment` could plausibly be the same exposure
+    /// as the card frame (indicating a genuine size-mismatch anomaly) rather than an adjacent burst shot.
+    static func couldBeSameExposure(_ card: CaptureMetadata, _ session: CaptureMetadata?) -> Bool {
+        guard let session else { return false }
+        if let a = card.fileNumber, let b = session.fileNumber, a != b {
+            return false
+        }
+        if let a = card.shotCounter, let b = session.shotCounter, a.encoding == b.encoding, a.value != b.value {
+            return false
+        }
+        let cardHasSubSec = !(card.subSecTimeOriginal?.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        let sessionHasSubSec = !(session.subSecTimeOriginal?.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        if !cardHasSubSec || !sessionHasSubSec {
+            // Without sub-second precision, multiple burst shots share the same second.
+            // Only treat a size difference as the same exposure when a counter confirms identity.
+            let sameFileNumber = card.fileNumber != nil && card.fileNumber == session.fileNumber
+            let sameShotCounter = card.shotCounter != nil && card.shotCounter == session.shotCounter
+            return sameFileNumber || sameShotCounter
+        }
+        return true
     }
 
     /// "Safe to Format" gate for one card.
