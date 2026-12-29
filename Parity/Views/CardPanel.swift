@@ -257,6 +257,7 @@ struct CardPanel: View {
                         Button("Mark Reviewed") { model.acknowledge(flagged, on: card) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(!model.isStoreAvailable)
                             .padding(.top, 2)
                     }
                     .padding(.top, 2)
@@ -294,6 +295,7 @@ struct CardPanel: View {
                                 Button("Mark Reviewed") { model.acknowledgeMedia(r.otherMedia, on: card) }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
+                                    .disabled(!model.isStoreAvailable)
                             }
                         }
                         .padding(.top, 2)
@@ -427,6 +429,7 @@ struct CardPanel: View {
                     }
                 }
             }
+            .disabled(!model.isStoreAvailable)
         }
     }
 

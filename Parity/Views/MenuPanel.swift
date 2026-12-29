@@ -237,6 +237,26 @@ struct MenuPanel: View {
     }
 
     @ViewBuilder private var notices: some View {
+        if let err = model.storeError {
+            NoticeRow(
+                symbol: "exclamationmark.octagon.fill",
+                tint: .red,
+                text: "Parity’s local index database couldn’t be opened (\(err)). Card repair, recovery, and backup actions are disabled until this is resolved."
+            ) {
+                HStack(spacing: 6) {
+                    Button("Retry") {
+                        model.retryOpenStore()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Reveal Support Folder") {
+                        model.revealSupportFolder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
         if let wrong = model.wrongSessionAlert {
             NoticeRow(
                 symbol: "exclamationmark.octagon.fill",
@@ -491,7 +511,7 @@ struct MenuPanel: View {
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
-                } else if !model.isVerifyingBackups {
+                } else if !model.isVerifyingBackups && model.isStoreAvailable {
                     if hasSyncDest {
                         if model.hasInspectableBackupPlan {
                             Button("Trial Sync…") { model.showTrialSync() }
