@@ -1044,7 +1044,8 @@ public enum BackupVerifier {
         func relativePath(_ f: SessionFile) -> String { f.relativeFolder + "/" + f.url.lastPathComponent }
         let damagedCopies = backupSnapshot.files.filter {
             guard let health = $0.health, health != .intact, $0.bucket != .trash else { return false }
-            return now.timeIntervalSince($0.modified) >= settleWindow
+            let age = now.timeIntervalSince($0.modified)
+            return age >= settleWindow || age < -settleWindow
         }
         let damagedPaths = Set(damagedCopies.map(relativePath))
         let damagedMoments = Set(damagedCopies.compactMap { $0.key?.moment })
@@ -1096,7 +1097,7 @@ public enum BackupVerifier {
         var fileMismatches: [String] = []
         var pendingFiles: [PendingPair] = []
         let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
-        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, settledBefore: now.addingTimeInterval(-settleWindow)) {
+        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow) {
             let backupURL = destination.backupURL.appendingPathComponent(rel)
             guard let bs = FileStamp.of(backupURL), bs.size == ps.size,
                   abs(bs.mtime - ps.mtime) <= mtimeTolerance else { continue }
@@ -1218,12 +1219,13 @@ public enum BackupVerifier {
     }
 
     /// Regular files under `root` that a sync copies, other than CR3s and the session database,
-    /// last modified before `settledBefore`.
-    static func otherSessionFiles(in root: URL, settledBefore: Date) -> [(String, URL, FileStamp)] {
+    /// outside the active settle window around `now`.
+    static func otherSessionFiles(in root: URL, now: Date, settleWindow: TimeInterval) -> [(String, URL, FileStamp)] {
         let root = root.standardizedFileURL
         let rootParts = root.pathComponents
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                      options: [.skipsPackageDescendants]) else { return [] }
+        let nowSecs = now.timeIntervalSince1970
         var out: [(String, URL, FileStamp)] = []
         for case let raw as URL in e {
             let url = raw.standardizedFileURL
@@ -1239,8 +1241,9 @@ public enum BackupVerifier {
             if ext == "cr3" || ext == "cosessiondb" || BackupExclusions.shouldSkipFile(name: name) { continue }
             // Online-only placeholders: hashing would download them (the sync skips them too).
             if ProjectScanner.isDataless(url) { continue }
-            guard let stamp = FileStamp.of(url), stamp.size > 0,
-                  stamp.mtime < settledBefore.timeIntervalSince1970 else { continue }
+            guard let stamp = FileStamp.of(url), stamp.size > 0 else { continue }
+            let age = nowSecs - stamp.mtime
+            guard age >= settleWindow || age < -settleWindow else { continue }
             out.append((relParts.joined(separator: "/"), url, stamp))
         }
         return out

@@ -21,12 +21,48 @@ enum ShotCounterReader {
                    structureOK: false, zeroSamples: 0, samples: 0, revision: Inspection.currentRevision)
     }
 
+    /// Walks JPEG APP segments starting at `start` (SOI `0xFF 0xD8`) to locate the `Exif\0\0` TIFF base,
+    /// handling JPEGs that begin with APP0 (JFIF), APP1 (XMP), or APP2 (ICC) before the Exif APP1 segment.
+    static func jpegExifBase(_ src: ByteSource, start: UInt64) throws -> UInt64? {
+        let soi = try src.read(at: start, count: 2)
+        guard soi.count == 2, soi[0] == 0xFF, soi[1] == 0xD8 else { return nil }
+        var pos = start + 2
+        let exifMagic = Data("Exif\0\0".utf8)
+        for _ in 0..<64 {
+            let hdr = try src.read(at: pos, count: 4)
+            guard hdr.count == 4, hdr[0] == 0xFF else { return nil }
+            let marker = hdr[1]
+            // SOS (0xDA) or EOI (0xD9): metadata segments have ended.
+            if marker == 0xDA || marker == 0xD9 { return nil }
+            // Standalone markers with no length field (RST0..RST7, TEM).
+            if (0xD0...0xD7).contains(marker) || marker == 0x01 {
+                pos += 2
+                continue
+            }
+            let segLen = UInt64(hdr.be16(2))
+            if marker == 0xE1, segLen == 0 || segLen >= 8 {
+                let magic = try src.read(at: pos + 4, count: 6)
+                if magic == exifMagic {
+                    return pos + 10
+                }
+            }
+            guard segLen >= 2 else { return nil }
+            pos += 2 + segLen
+            if pos >= src.size { return nil }
+        }
+        return nil
+    }
+
     static func metadata(_ src: ByteSource) throws -> CaptureMetadata? {
-        // In a JPEG the tags sit after SOI, the APP1 marker, its length and "Exif\0\0". A RAF holds such a JPEG.
         let head = try src.read(at: 0, count: 88)
         var base: UInt64 = 0
-        if head.count == 88, head.starts(with: Data("FUJIFILM".utf8)) { base = UInt64(head.be32(84)) + 12 }
-        else if head.starts(with: [0xFF, 0xD8, 0xFF, 0xE1]) { base = 12 }
+        if head.count == 88, head.starts(with: Data("FUJIFILM".utf8)) {
+            let jpegOffset = UInt64(head.be32(84))
+            base = (try jpegExifBase(src, start: jpegOffset)) ?? (jpegOffset + 12)
+        } else if head.count >= 2, head[0] == 0xFF, head[1] == 0xD8 {
+            guard let exifBase = try jpegExifBase(src, start: 0) else { return nil }
+            base = exifBase
+        }
 
         guard let tiff = try Tiff(src, base: base) else { return nil }
         let ifd0 = try tiff.directory(at: tiff.firstIFD)
@@ -51,6 +87,9 @@ enum ShotCounterReader {
                 let tags = try tiff.directory(at: offset)
                 if let e = tags[0x0028], let at = e.offset, e.length == 16 {
                     m.shotCounter = .canonImageID(try src.read(at: base + at, count: 16), cameraTime: m.cameraTime)
+                } else if let fileNum = tags[0x0008].flatMap(tiff.int) {
+                    m.fileNumber = fileNum
+                    m.shotCounter = ShotCounter(encoding: .plain, value: fileNum)
                 }
             } else if make.hasPrefix("NIKON") { count = try nikon(src, note: base + offset) }
             else if make.hasPrefix("SONY") { count = try sony(tiff, note: offset) }
@@ -92,17 +131,22 @@ enum ShotCounterReader {
     /// Phase One keeps its tags in its own directory of 16-byte entries, located from byte 8 of the file.
     private static func phaseOneTags(_ src: ByteSource) throws -> (serial: String?, imageNumber: UInt32?) {
         let head = try src.read(at: 8, count: 12)
-        guard head.count == 12, head.starts(with: Data("IIII".utf8)) else { return (nil, nil) }
-        let dir = 8 + UInt64(head.le32(8))
+        guard head.count == 12 else { return (nil, nil) }
+        let little: Bool
+        if head.starts(with: Data("IIII".utf8)) { little = true }
+        else if head.starts(with: Data("MMMM".utf8)) { little = false }
+        else { return (nil, nil) }
+        func u32(_ d: Data, _ o: Int) -> UInt32 { little ? d.le32(o) : d.be32(o) }
+        let dir = 8 + UInt64(u32(head, 8))
         let countBytes = try src.read(at: dir, count: 4)
         guard countBytes.count == 4 else { return (nil, nil) }
-        let n = Int(countBytes.le32(0))
+        let n = Int(u32(countBytes, 0))
         guard (1...1000).contains(n) else { return (nil, nil) }
         let entries = try src.read(at: dir + 8, count: n * 16)
         var serial: String?, number: UInt32?
         for i in 0..<entries.count / 16 {
-            let size = entries.le32(i * 16 + 8), value = entries.le32(i * 16 + 12)
-            switch entries.le32(i * 16) {
+            let size = u32(entries, i * 16 + 8), value = u32(entries, i * 16 + 12)
+            switch u32(entries, i * 16) {
             case 0x0102 where size > 4 && size <= 64: serial = Tiff.text(try src.read(at: 8 + UInt64(value), count: Int(size)))
             case 0x0113 where size == 4: number = value
             default: break
