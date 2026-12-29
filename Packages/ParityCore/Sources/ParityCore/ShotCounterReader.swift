@@ -89,7 +89,9 @@ enum ShotCounterReader {
                     m.shotCounter = .canonImageID(try src.read(at: base + at, count: 16), cameraTime: m.cameraTime)
                 } else if let fileNum = tags[0x0008].flatMap(tiff.int) {
                     m.fileNumber = fileNum
-                    m.shotCounter = ShotCounter(encoding: .plain, value: fileNum)
+                    if ShotCounter.linearFileNumber(fileNum) != nil {
+                        m.shotCounter = ShotCounter(encoding: .canonFileNumber, value: fileNum)
+                    }
                 }
             } else if make.hasPrefix("NIKON") { count = try nikon(src, note: base + offset) }
             else if make.hasPrefix("SONY") { count = try sony(tiff, note: offset) }
