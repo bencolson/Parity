@@ -40,8 +40,8 @@ final class AppModel {
     let settings = AppSettings()
     let captureOne = CaptureOneMonitor()
     @ObservationIgnored let updater = Updater()
-    @ObservationIgnored let store: IndexStore?
-    @ObservationIgnored let op: Operator?
+    @ObservationIgnored private(set) var store: IndexStore?
+    @ObservationIgnored private(set) var op: Operator?
     @ObservationIgnored private var volumes: VolumeMonitor?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var knownStubs = Set<String>()
@@ -205,18 +205,44 @@ final class AppModel {
         await previewBackupSync()
     }
 
+    var isStoreAvailable: Bool { storeError == nil && store != nil && op != nil }
+
     init() {
+        openStore()
+    }
+
+    @discardableResult
+    private func openStore() -> Bool {
         do {
             let s = try IndexStore(directory: Self.supportDirectory)
             store = s
             op = Operator(store: s, audit: AuditLog(directory: Self.supportDirectory))
+            storeError = nil
             let logs = Self.transferLogsDirectory
             Task.detached(priority: .background) { TransferLog.prune(root: logs, keepingDays: Self.transferLogRetentionDays) }
+            return true
         } catch {
             store = nil
             op = nil
             storeError = error.localizedDescription
+            return false
         }
+    }
+
+    func retryOpenStore() {
+        guard openStore() else { return }
+        pendingPurges = store?.pendingPurges() ?? []
+        if !captureOne.isRunning { flushPendingPurges() }
+        Task {
+            await rescanProject()
+            await refreshBackups(verifyHash: false)
+        }
+    }
+
+    func revealSupportFolder() {
+        let dir = Self.supportDirectory
+        let target = FileManager.default.fileExists(atPath: dir.path) ? dir : dir.deletingLastPathComponent()
+        NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
     // MARK: Lifecycle
