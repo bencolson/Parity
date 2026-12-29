@@ -8,6 +8,7 @@ struct CardPanel: View {
     @State private var pendingOtherItems: [CardItem]?
     @State private var showAnomalies = false
     @State private var showOtherMedia = false
+    @State private var showAllOtherMedia = false
     @State private var diagnosedRow: String?
 
     var body: some View {
@@ -269,29 +270,61 @@ struct CardPanel: View {
 
             if model.settings.flagNonCR3Media && !r.otherMedia.isEmpty {
                 let unacked = r.otherMedia.filter { !model.isMediaAcknowledged($0, on: card) }
+                let visible = showAllOtherMedia ? r.otherMedia : Array(r.otherMedia.prefix(12))
                 DisclosureGroup(isExpanded: $showOtherMedia) {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(r.otherMedia.prefix(12)) { m in
-                            Text("\(m.relativePath) (\(ByteCountFormatter.string(fromByteCount: Int64(m.size), countStyle: .file)))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
+                        if showAllOtherMedia && r.otherMedia.count > 12 {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(visible) { m in
+                                        Text("\(m.relativePath) (\(ByteCountFormatter.string(fromByteCount: Int64(m.size), countStyle: .file)))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 180)
+                        } else {
+                            ForEach(visible) { m in
+                                Text("\(m.relativePath) (\(ByteCountFormatter.string(fromByteCount: Int64(m.size), countStyle: .file)))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
                         }
                         if r.otherMedia.count > 12 {
-                            Text("+\((r.otherMedia.count - 12).formatted()) more files")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                            Button(showAllOtherMedia ? "Show Fewer" : "Show All \(r.otherMedia.count.formatted()) Files") {
+                                showAllOtherMedia.toggle()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
                         }
                         HStack(spacing: 6) {
                             Button("Reveal in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting(Array(r.otherMedia.prefix(20).map(\.url)))
+                                let urls: [URL]
+                                if r.otherMedia.count <= 50 {
+                                    urls = r.otherMedia.map(\.url)
+                                } else {
+                                    let folders = Array(Set(r.otherMedia.map { $0.url.deletingLastPathComponent() }))
+                                        .sorted { $0.path < $1.path }
+                                    urls = folders.isEmpty ? [card.ref.volumeURL] : folders
+                                }
+                                NSWorkspace.shared.activateFileViewerSelecting(urls)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             if !unacked.isEmpty {
-                                Button("Mark Reviewed") { model.acknowledgeMedia(r.otherMedia, on: card) }
+                                let label = unacked.count == 1
+                                    ? "Mark Reviewed"
+                                    : "Mark All \(unacked.count.formatted()) Reviewed"
+                                Button(label) { model.acknowledgeMedia(r.otherMedia, on: card) }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
@@ -325,11 +358,12 @@ struct CardPanel: View {
             && r.count(.missing) == 0
             && others.contains { !model.isResolved($0, .acknowledged, cardID: card.id) }
 
+        let canRemoveOthers = r.sessionFrameCount > 0 && !others.isEmpty && clearable == 0
         let hasAnyAction = repair > 0
             || !missing.isEmpty
             || needsOtherShootConfirm
             || (model.settings.hashVerifyAll && !unverified.isEmpty)
-            || (model.settings.allowCardDeletion && (clearable > 0 || !others.isEmpty))
+            || (model.settings.allowCardDeletion && (clearable > 0 || canRemoveOthers))
 
         if hasAnyAction {
             VStack(alignment: .leading, spacing: 6) {
@@ -406,7 +440,7 @@ struct CardPanel: View {
                     }
                 }
 
-                if model.settings.allowCardDeletion && !others.isEmpty && clearable == 0 {
+                if model.settings.allowCardDeletion && canRemoveOthers {
                     Button(role: .destructive) {
                         pendingOtherItems = others
                     } label: {
