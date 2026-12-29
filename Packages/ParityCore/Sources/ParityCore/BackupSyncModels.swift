@@ -231,6 +231,9 @@ public struct BackupSyncPlan: Sendable, Hashable {
         public var isSQLiteSessionDB: Bool
         public var isCR3: Bool
         public var frameKey: String?
+        /// True when overwriting `destinationURL` would replace an intact, non-trash CR3 capture
+        /// whose `FrameKey` differs from `frameKey` and has no copy anywhere in the master session.
+        public var replacesBackupOnlyCapture: Bool = false
         /// Remaining bytes to transfer, accounting for any valid on-disk `.parity-part` checkpoint.
         public var bytesRemaining: UInt64
     }
@@ -343,14 +346,19 @@ public struct BackupSyncPlan: Sendable, Hashable {
     /// doesn't compare them again when it hands the remainder to `execute`.
     var identicalOverwritesResolved = false
 
-    /// Orphaned intact, non-trash CR3 captures present on the backup with no copy in the master session.
+    /// Orphaned intact, non-trash camera captures present on the backup with no copy in the master session.
     public var backupOnlyCaptureArchives: [ArchiveItem] {
         archives.filter(\.isBackupOnlyCapture)
     }
 
-    /// True when syncing would archive/delete camera captures that exist only on backup storage.
+    /// Same-path overwrites that would replace an intact, non-trash backup-only CR3 capture.
+    public var backupOnlyCaptureOverwrites: [CopyItem] {
+        copies.filter(\.replacesBackupOnlyCapture)
+    }
+
+    /// True when syncing would archive, delete, or overwrite camera captures that exist only on backup storage.
     public var requiresBackupOnlyConfirmation: Bool {
-        !backupOnlyCaptureArchives.isEmpty
+        !backupOnlyCaptureArchives.isEmpty || !backupOnlyCaptureOverwrites.isEmpty
     }
 
     /// Overwritten files excluding Capture One `.cosessiondb` (which updates on every edit).
@@ -361,7 +369,7 @@ public struct BackupSyncPlan: Sendable, Hashable {
     /// All active safety hold reasons requiring explicit operator review before running this plan.
     public var holdReasons: [HoldReason] {
         var reasons: [HoldReason] = []
-        let backupOnlyCount = backupOnlyCaptureArchives.count
+        let backupOnlyCount = backupOnlyCaptureArchives.count + backupOnlyCaptureOverwrites.count
         if backupOnlyCount > 0 {
             reasons.append(.backupOnlyCaptures(count: backupOnlyCount))
         }
@@ -467,7 +475,10 @@ public struct BackupSyncApproval: Sendable, Hashable {
     /// Approves every reviewed archive, backup-only capture, overwrite, and move in `plan`.
     public init(plan: BackupSyncPlan) {
         self.archivePaths = Set(plan.archives.map(\.relativePath))
-        self.backupOnlyPaths = Set(plan.backupOnlyCaptureArchives.map(\.relativePath))
+        self.backupOnlyPaths = Set(
+            plan.backupOnlyCaptureArchives.map(\.relativePath)
+                + plan.backupOnlyCaptureOverwrites.map(\.relativePath)
+        )
         self.overwritePaths = Set(plan.nonDatabaseOverwrites.map(\.relativePath))
         self.movePairs = Set(plan.moves.map { MovePair(from: $0.fromRelativePath, to: $0.toRelativePath) })
         self.archiveRemovedFiles = plan.policy.archiveRemovedFiles
@@ -476,6 +487,7 @@ public struct BackupSyncApproval: Sendable, Hashable {
 
     public func approvesBackupOnly(_ plan: BackupSyncPlan) -> Bool {
         plan.backupOnlyCaptureArchives.allSatisfy { backupOnlyPaths.contains($0.relativePath) }
+            && plan.backupOnlyCaptureOverwrites.allSatisfy { backupOnlyPaths.contains($0.relativePath) }
     }
 
     public func approvesArchives(_ plan: BackupSyncPlan) -> Bool {
