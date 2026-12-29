@@ -1743,7 +1743,7 @@ final class AppModel {
         panel.prompt = "Add Backup"
         panel.message = "Choose a drive or parent folder for \(session.name). Parity automatically creates a “\(session.name)” folder inside it (or uses an existing one if present)."
         NSApp.activate(ignoringOtherApps: true)
-        guard Diagnostics.runModal(panel) == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { await addBackupDestination(for: session, in: url) }
     }
 
@@ -1813,7 +1813,7 @@ final class AppModel {
             alert.informativeText = "It protects against files being changed or deleted by mistake, but not against the drive failing, being lost or being damaged. For a real backup, use a separate drive."
             alert.addButton(withTitle: "Add Anyway")
             alert.addButton(withTitle: "Cancel")
-            guard Diagnostics.runModal(alert) == .alertFirstButtonReturn else { return nil }
+            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         }
         if let mode = settings.defaultNewBackupMode { return mode }
 
@@ -1834,7 +1834,7 @@ final class AppModel {
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Use this for new backup drives"
         let mode: BackupSyncMode
-        switch Diagnostics.runModal(alert) {
+        switch alert.runModal() {
         case .alertFirstButtonReturn: mode = .sync
         case .alertSecondButtonReturn: mode = .verifyOnly
         default: return nil
@@ -1847,7 +1847,7 @@ final class AppModel {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
-        Diagnostics.runModal(alert)
+        alert.runModal()
     }
 
     enum BackupWarningKind {
@@ -1877,7 +1877,7 @@ final class AppModel {
             alert.addButton(withTitle: "Relocate Folder…")
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Cancel")
-            switch Diagnostics.runModal(alert) {
+            switch alert.runModal() {
             case .alertFirstButtonReturn:
                 recreateAndResyncBackup(dest)
             case .alertSecondButtonReturn:
@@ -1896,7 +1896,7 @@ final class AppModel {
             alert.addButton(withTitle: "Use This Drive Instead")
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Cancel")
-            switch Diagnostics.runModal(alert) {
+            switch alert.runModal() {
             case .alertFirstButtonReturn:
                 rebindBackupToMountedDrive(dest)
             case .alertSecondButtonReturn:
@@ -1914,7 +1914,7 @@ final class AppModel {
             alert.addButton(withTitle: "Use “\(sessionName)” Folder")
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Cancel")
-            switch Diagnostics.runModal(alert) {
+            switch alert.runModal() {
             case .alertFirstButtonReturn:
                 moveWholeDriveBackupToSessionFolder(dest, sessionName: sessionName)
             case .alertSecondButtonReturn:
@@ -1931,7 +1931,7 @@ final class AppModel {
             alert.addButton(withTitle: "Choose Different Drive…")
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Keep Anyway")
-            switch Diagnostics.runModal(alert) {
+            switch alert.runModal() {
             case .alertFirstButtonReturn:
                 relocateBackupDestination(dest, for: session)
             case .alertSecondButtonReturn:
@@ -1954,7 +1954,7 @@ final class AppModel {
             }
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Cancel")
-            let response = Diagnostics.runModal(alert)
+            let response = alert.runModal()
             if response == .alertFirstButtonReturn {
                 NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
             } else if hasArchive && response == .alertSecondButtonReturn {
@@ -1976,7 +1976,7 @@ final class AppModel {
             }
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "Cancel")
-            let response = Diagnostics.runModal(alert)
+            let response = alert.runModal()
             if response == .alertFirstButtonReturn {
                 NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
             } else if hasArchive && response == .alertSecondButtonReturn {
@@ -1994,7 +1994,7 @@ final class AppModel {
             alert.addButton(withTitle: "Open Privacy Settings")
             alert.addButton(withTitle: "Retry")
             alert.addButton(withTitle: "Cancel")
-            switch Diagnostics.runModal(alert) {
+            switch alert.runModal() {
             case .alertFirstButtonReturn:
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
                     NSWorkspace.shared.open(url)
@@ -2015,7 +2015,7 @@ final class AppModel {
             }
             alert.addButton(withTitle: "Retry Sync")
             alert.addButton(withTitle: "Cancel")
-            let response = Diagnostics.runModal(alert)
+            let response = alert.runModal()
             if let session, response == .alertFirstButtonReturn {
                 openMasterSession(session)
             } else if (session != nil && response == .alertSecondButtonReturn)
@@ -2034,7 +2034,7 @@ final class AppModel {
             }
             alert.addButton(withTitle: "Remove Backup")
             alert.addButton(withTitle: "OK")
-            let response = Diagnostics.runModal(alert)
+            let response = alert.runModal()
             if mounted && response == .alertFirstButtonReturn {
                 NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
             } else if (!mounted && response == .alertFirstButtonReturn)
@@ -2058,7 +2058,7 @@ final class AppModel {
                 alert.addButton(withTitle: "Repair & Sync Now")
                 alert.addButton(withTitle: "Open Trial Sync…")
                 alert.addButton(withTitle: "Cancel")
-                switch Diagnostics.runModal(alert) {
+                switch alert.runModal() {
                 case .alertFirstButtonReturn:
                     syncBackupsNow(onlyDestinationID: dest.id)
                 case .alertSecondButtonReturn:
@@ -2071,7 +2071,7 @@ final class AppModel {
                 alert.addButton(withTitle: "Switch to Sync & Repair")
                 alert.addButton(withTitle: "Verify Checksums")
                 alert.addButton(withTitle: "Cancel")
-                switch Diagnostics.runModal(alert) {
+                switch alert.runModal() {
                 case .alertFirstButtonReturn:
                     setBackupSyncMode(dest, mode: .sync)
                     syncBackupsNow(onlyDestinationID: dest.id)
@@ -2119,7 +2119,7 @@ final class AppModel {
             panel.directoryURL = vol
         }
         NSApp.activate(ignoringOtherApps: true)
-        guard Diagnostics.runModal(panel) == .OK, let chosen = panel.url else { return }
+        guard panel.runModal() == .OK, let chosen = panel.url else { return }
         Task {
             let target: URL
             if let session {
@@ -2336,7 +2336,7 @@ final class AppModel {
                 panel.directoryURL = session.url
             }
             NSApp.activate(ignoringOtherApps: true)
-            guard Diagnostics.runModal(panel) == .OK, let url = panel.url else { return }
+            guard panel.runModal() == .OK, let url = panel.url else { return }
             do {
                 try markdown.write(to: url, atomically: true, encoding: .utf8)
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -2754,7 +2754,7 @@ final class AppModel {
         panel.prompt = "Add"
         panel.message = "Select a Capture One session or a folder containing sessions."
         NSApp.activate(ignoringOtherApps: true)
-        guard Diagnostics.runModal(panel) == .OK else { return }
+        guard panel.runModal() == .OK else { return }
         for url in panel.urls where !settings.projectRoots.contains(url) { settings.projectRoots.append(url) }
         Task { await rescanProject() }
     }
