@@ -440,6 +440,10 @@ public struct ShootWindow: Sendable {
         intervals.contains { d >= $0.lowerBound.addingTimeInterval(-tolerance) && d <= $0.upperBound.addingTimeInterval(tolerance) }
     }
 
+    /// Maximum gap between two tethered shoot days in the same project that is bridged into one
+    /// continuous shoot window, so an untethered day between Day 1 and Day 3 isn't ignored as "Other Shoots".
+    public static let maxBridgeGap: TimeInterval = 7 * 24 * 3600
+
     static func build(files: [SessionFile], clock: ClockModel, buffer: TimeInterval = 3 * 3600) -> ShootWindow {
         let cal = Calendar.current
         var dayCache = DayCache(cal)
@@ -453,11 +457,13 @@ public struct ShootWindow: Sendable {
         }
         var ranges: [ClosedRange<Date>] = perDay.map { day, span in
             let dayEnd = cal.date(byAdding: .day, value: 1, to: day)!.addingTimeInterval(-0.001)
-            return min(day, span.0.addingTimeInterval(-buffer))...max(dayEnd, span.1.addingTimeInterval(buffer))
+            let lo = min(day, span.0).addingTimeInterval(-buffer)
+            let hi = max(dayEnd, span.1).addingTimeInterval(buffer)
+            return lo...hi
         }.sorted { $0.lowerBound < $1.lowerBound }
         var merged: [ClosedRange<Date>] = []
         for r in ranges {
-            if let last = merged.last, r.lowerBound <= last.upperBound {
+            if let last = merged.last, r.lowerBound.timeIntervalSince(last.upperBound) <= maxBridgeGap {
                 merged[merged.count - 1] = last.lowerBound...max(last.upperBound, r.upperBound)
             } else { merged.append(r) }
         }
