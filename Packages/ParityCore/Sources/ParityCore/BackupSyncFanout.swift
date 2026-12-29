@@ -140,7 +140,8 @@ extension BackupSyncer {
                 let tuning = p.tuning
                 for c in p.copies where !c.isSQLiteSessionDB
                     && c.sourceSize >= tuning.smallFileThresholdBytes
-                    && c.bytesRemaining == c.sourceSize {
+                    && c.bytesRemaining == c.sourceSize
+                    && !Self.pathOverlapsMoves(c.relativePath, moves: p.moves) {
                     byRelPath[c.relativePath, default: []].append((p, c))
                 }
             }
@@ -373,9 +374,13 @@ extension BackupSyncer {
                         } else if interrupted {
                             fanoutBox.tallies[id, default: FanoutTally()].interrupted = true
                         } else if let err = lane.failedError {
-                            fanoutBox.tallies[id, default: FanoutTally()].errors.append(
-                                failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
-                            fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                            // Leave transient I/O errors out of `handledByFanout` so the per-destination
+                            // `run()` pass retries them with exponential backoff and resumable staging.
+                            if !BackupIOErrors.isTransient(err) {
+                                fanoutBox.tallies[id, default: FanoutTally()].errors.append(
+                                    failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
+                                fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                            }
                         }
                         fanoutBox.lock.unlock()
                         continue
@@ -467,7 +472,7 @@ extension BackupSyncer {
                                 if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
                                     t.disconnected = true
                                     fanoutBox.deadLanes.insert(id)
-                                } else {
+                                } else if !BackupIOErrors.isTransient(err) {
                                     t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                                     fanoutBox.handledByFanout[id, default: []].insert(relPath)
                                 }
@@ -553,5 +558,22 @@ extension BackupSyncer {
 
         for (id, r) in remainderBox.map { resultsByID[id] = r }
         return plans.compactMap { resultsByID[$0.destination.id] }
+    }
+
+    /// True if `relativePath` equals, is an ancestor of, or is a descendant of any move source or target.
+    /// Copies overlapping a planned move must wait for Phase 1 moves inside `run()` (e.g., file↔dir swaps).
+    static func pathOverlapsMoves(_ relativePath: String, moves: [BackupSyncPlan.MoveItem]) -> Bool {
+        guard !moves.isEmpty else { return false }
+        let path = relativePath.lowercased()
+        let pathPrefix = path + "/"
+        for move in moves {
+            for endpoint in [move.fromRelativePath, move.toRelativePath] {
+                let candidate = endpoint.lowercased()
+                if path == candidate || path.hasPrefix(candidate + "/") || candidate.hasPrefix(pathPrefix) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
