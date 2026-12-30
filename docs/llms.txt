@@ -1,0 +1,29 @@
+# Parity
+
+> Free, open-source macOS menu bar app for Capture One sessions: a focused workflow replacement for ChronoSync with xxHash64-verified backups and a watchdog for Canon 2nd Gen Wireless Tethering.
+
+## Overview
+
+Parity runs quietly in the macOS menu bar alongside Capture One (macOS 14 or later, signed and notarized, GPL-3.0 licensed, free for personal and commercial shoots). It solves two real on-set problems for digital technicians and photographers:
+
+1. **Verified Capture One session backups (ChronoSync alternative):** Automatically discovers connected external backup drives, syncs Capture One sessions (RAWs, adjustments, outputs, and live-safe `.cosessiondb` snapshots) during shooting pauses, archives removed or overwritten files to `_Parity/` instead of deleting them, and catches accidental shooting to a backup drive—protecting backup-only frames instead of archiving them.
+2. **Canon 2nd Gen Wireless Tethering & card verification:** Detects silent Canon `crxp` proxy stubs (same filename and size, zero-filled RAW payload past 128 KB) and dropped frames, matches mounted camera cards by capture identity regardless of Capture One renaming, repairs incomplete RAWs in place without disturbing `.cos` edits, and confirms when a card is safe to format. Card verification can be skipped per session to use Parity purely for Capture One backups.
+
+## Verification Engine
+
+Parity's copy and verification engine has been hardened through adversarial data-loss audits and over 180 automated tests covering real on-set failure modes—mid-file interruptions, silent primary-drive bit rot, corrupted RAW stubs, complex rename chains, live session databases, cross-filesystem edge cases, and human error. Every file is committed atomically and verified byte-for-byte off the destination drive with native xxHash64, preventing a damaged source from overwriting a healthy backup or a partial transfer from passing as intact. Nothing is reported as backed up or safe to format until it has actually been verified on disk.
+
+## Key Facts
+
+- **Platform:** macOS 14 (Sonoma) or later
+- **Price & License:** Free and open source under GPL-3.0 (personal and commercial shoots)
+- **Distribution:** Signed and notarized `.dmg` on GitHub Releases, with automatic Sparkle updates
+- **Developer:** Colson Studio Ltd (https://www.colson.ltd)
+
+## Links
+
+- Website: https://bencolson.github.io/Parity/
+- Download (latest release): https://github.com/bencolson/Parity/releases/latest
+- Source code & documentation: https://github.com/bencolson/Parity
+- Issue tracker: https://github.com/bencolson/Parity/issues
+- License (GPL-3.0): https://github.com/bencolson/Parity/blob/main/LICENSE
