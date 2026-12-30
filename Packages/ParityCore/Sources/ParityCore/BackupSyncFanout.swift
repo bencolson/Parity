@@ -188,7 +188,7 @@ extension BackupSyncer {
             let pipelineCommits = groupPlans.allSatisfy {
                 $0.tuning.pipelineVerification
             }
-            let commitThread = SerialJobThread(name: "com.bencolson.parity.fanout-verify", maxQueued: 2)
+            let commitThread = SerialJobThread(name: "com.paritycapture.parity.fanout-verify", maxQueued: 2)
             // Declared after the estimators' defer so it runs first: commits still report into them.
             defer { commitThread.waitAll() }
 

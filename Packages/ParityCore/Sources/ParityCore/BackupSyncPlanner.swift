@@ -823,7 +823,7 @@ public enum BackupPlanner {
                     box.lock.unlock()
                 } catch {
                     // Unreadable/damaged destination orphans are ineligible for rename matching and will be archived/replaced.
-                    Logger(subsystem: "com.bencolson.Parity", category: "BackupPlanner")
+                    Logger(subsystem: "com.paritycapture.Parity", category: "BackupPlanner")
                         .debug("Skipping destination CR3 rename inspection for \(o.relativePath): \(error.localizedDescription)")
                 }
             }
