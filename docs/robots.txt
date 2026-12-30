@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://bencolson.github.io/Parity/sitemap.xml
+Sitemap: https://paritycapture.com/sitemap.xml
