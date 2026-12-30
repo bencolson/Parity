@@ -1,4 +1,25 @@
 (() => {
+  // Quiet headline rotation
+  const slides = document.querySelectorAll(".h1-slide");
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (slides.length > 1 && !reducedMotion) {
+    let idx = 0;
+    const advance = () => {
+      if (document.hidden) return;
+      const prev = slides[idx];
+      idx = (idx + 1) % slides.length;
+      const next = slides[idx];
+
+      prev.classList.remove("is-active");
+      prev.classList.add("is-leaving");
+      next.classList.remove("is-leaving");
+      next.classList.add("is-active");
+
+      window.setTimeout(() => prev.classList.remove("is-leaving"), 650);
+    };
+    window.setInterval(advance, 3800);
+  }
+
   const revealNodes = document.querySelectorAll(".rv");
   if ("IntersectionObserver" in window && revealNodes.length) {
     const io = new IntersectionObserver(
