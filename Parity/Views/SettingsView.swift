@@ -190,6 +190,7 @@ struct BackupSettingsView: View {
         .scrollContentBackground(.hidden)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -226,6 +227,7 @@ struct VerificationSettingsView: View {
         .scrollContentBackground(.hidden)
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -280,6 +282,8 @@ struct AdvancedSettingsView: View {
         case transferSpeed
     }
 
+    var onSectionChange: (() -> Void)? = nil
+
     @Environment(AppModel.self) private var model
     @State private var section: SectionTab = .options
 
@@ -295,6 +299,9 @@ struct AdvancedSettingsView: View {
             .padding(.horizontal, 20)
             .padding(.top, 14)
             .padding(.bottom, 2)
+            .onChange(of: section) { _, _ in
+                onSectionChange?()
+            }
 
             Form {
                 if section == .options {
@@ -425,6 +432,7 @@ struct AdvancedSettingsView: View {
         }
         .frame(width: 480)
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 

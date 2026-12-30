@@ -325,9 +325,26 @@ private final class SettingsTabViewController: NSTabViewController {
         addTab(title: "Backups", symbol: "externaldrive", view: BackupSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
-        addTab(title: "Advanced", symbol: "slider.horizontal.3", view: AdvancedSettingsView())
+        addTab(
+            title: "Advanced",
+            symbol: "slider.horizontal.3",
+            view: AdvancedSettingsView(onSectionChange: { [weak self] in
+                self?.scheduleResize()
+            })
+        )
         addTab(title: "About", symbol: "info.circle", view: AboutSettingsView())
         observeDynamicLayout()
+    }
+
+    private func scheduleResize() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Wait one runloop turn so SwiftUI finishes updating the grouped Form's fittingSize.
+            try? await Task.sleep(for: .milliseconds(30))
+            if let item = self.tabViewItems[safe: self.selectedTabViewItemIndex] {
+                self.resizeWindow(for: item, animated: true)
+            }
+        }
     }
 
     private func observeDynamicLayout() {
@@ -340,11 +357,7 @@ private final class SettingsTabViewController: NSTabViewController {
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // Wait one runloop turn so SwiftUI finishes updating the grouped Form's fittingSize.
-                try? await Task.sleep(for: .milliseconds(30))
-                if let item = self.tabViewItems[safe: self.selectedTabViewItemIndex] {
-                    self.resizeWindow(for: item, animated: true)
-                }
+                self.scheduleResize()
                 self.observeDynamicLayout()
             }
         }

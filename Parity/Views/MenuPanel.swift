@@ -519,7 +519,7 @@ struct MenuPanel: View {
                                 .font(.caption)
                                 .foregroundStyle(Color.accentColor)
                         }
-                        Button("Preview") { Task { await model.previewBackupSync() } }
+                        Button("Refresh") { Task { await model.previewBackupSync() } }
                             .buttonStyle(.borderless)
                             .font(.caption)
                             .foregroundStyle(.secondary)

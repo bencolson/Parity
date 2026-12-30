@@ -27,7 +27,7 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Ben Colson</string>
+	<string>© 2026 Colson Studio Ltd</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Parity asks Capture One which session is open so it can watch it for incomplete transfers.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
