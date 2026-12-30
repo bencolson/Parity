@@ -1001,7 +1001,7 @@ public enum BackupPlanner {
     }
 
     /// Fast 64 KB head + 64 KB tail xxHash64 fingerprint for pre-filtering non-CR3 rename candidates.
-    private static func quickHash(_ url: URL, size: UInt64) -> UInt64? {
+    static func quickHash(_ url: URL, size: UInt64) -> UInt64? {
         guard let reader = try? FileReader(url: url, noCache: false) else { return nil }
         let sample = 65_536
         var h = XXHash64()

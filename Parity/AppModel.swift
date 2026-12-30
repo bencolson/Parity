@@ -1944,50 +1944,36 @@ final class AppModel {
             }
 
         case .lowSpace(let space):
-            let hasArchive = hasBackupArchive(for: dest)
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = space.severity == .critical
+            let threshold = VolumeSpaceStatus.warningThreshold(forTotalBytes: space.totalBytes)
+            let desiredFree = threshold &+ 10_000_000_000
+            let targetBytes = desiredFree > space.availableBytes ? (desiredFree - space.availableBytes) : 10_000_000_000
+            let title = space.severity == .critical
                 ? "Critically Low Space on \(dest.volumeName)"
                 : "Low Space on \(dest.volumeName)"
-            alert.informativeText = "Only \(space.formattedAvailable) free on \(dest.volumeName). Free up space on the drive or switch to a larger backup drive."
-            alert.addButton(withTitle: "Reveal Drive in Finder")
-            if hasArchive {
-                alert.addButton(withTitle: "Reveal _Parity Archive")
-            }
-            alert.addButton(withTitle: "Remove Backup")
-            alert.addButton(withTitle: "Cancel")
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
-            } else if hasArchive && response == .alertSecondButtonReturn {
-                revealBackupArchive(for: dest)
-            } else if (!hasArchive && response == .alertSecondButtonReturn)
-                        || (hasArchive && response == .alertThirdButtonReturn) {
-                removeBackupDestination(dest)
-            }
+            let baseText = "Only \(space.formattedAvailable) free on \(dest.volumeName). Free up space on the drive or switch to a larger backup drive."
+            presentSpaceResolutionDialog(
+                dest: dest,
+                session: session,
+                hasArchive: hasBackupArchive(for: dest),
+                title: title,
+                baseText: baseText,
+                targetBytesToFree: targetBytes,
+                retrySyncAfterReclaim: false
+            )
 
         case .preflight(.insufficientSpace(let needed, let available)):
-            let hasArchive = hasBackupArchive(for: dest)
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Not Enough Space on \(dest.volumeName)"
-            alert.informativeText = "This sync needs \(Fmt.bytes(needed)), but only \(Fmt.bytes(available)) is available on \(dest.volumeName)."
-            alert.addButton(withTitle: "Reveal Drive in Finder")
-            if hasArchive {
-                alert.addButton(withTitle: "Reveal _Parity Archive")
-            }
-            alert.addButton(withTitle: "Remove Backup")
-            alert.addButton(withTitle: "Cancel")
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
-            } else if hasArchive && response == .alertSecondButtonReturn {
-                revealBackupArchive(for: dest)
-            } else if (!hasArchive && response == .alertSecondButtonReturn)
-                        || (hasArchive && response == .alertThirdButtonReturn) {
-                removeBackupDestination(dest)
-            }
+            let shortfall = needed > available ? (needed - available) : needed
+            let targetBytes = shortfall &+ 5_000_000_000
+            let baseText = "This sync needs \(Fmt.bytes(needed)), but only \(Fmt.bytes(available)) is available on \(dest.volumeName)."
+            presentSpaceResolutionDialog(
+                dest: dest,
+                session: session,
+                hasArchive: hasBackupArchive(for: dest),
+                title: "Not Enough Space on \(dest.volumeName)",
+                baseText: baseText,
+                targetBytesToFree: targetBytes,
+                retrySyncAfterReclaim: true
+            )
 
         case .preflight(.permissionDenied(let detail)):
             let alert = NSAlert()
@@ -2082,6 +2068,102 @@ final class AppModel {
                     verifyBackupsWithHash()
                 default:
                     break
+                }
+            }
+        }
+    }
+
+    private func presentSpaceResolutionDialog(
+        dest: BackupDestination,
+        session: SessionRef?,
+        hasArchive: Bool,
+        title: String,
+        baseText: String,
+        targetBytesToFree: UInt64,
+        retrySyncAfterReclaim: Bool
+    ) {
+        let store = self.store
+        let op = self.op
+        Task {
+            let reclaimPlan: ArchiveReclaimPlan?
+            if hasArchive, let session {
+                reclaimPlan = await Task.detached(priority: .userInitiated) {
+                    BackupArchiveReclaimer.plan(
+                        primaryRoot: session.url,
+                        backupRoot: dest.backupURL,
+                        destinationID: dest.id,
+                        volumeName: dest.volumeName,
+                        targetBytesToFree: targetBytesToFree,
+                        store: store
+                    )
+                }.value
+            } else {
+                reclaimPlan = nil
+            }
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = title
+
+            if let plan = reclaimPlan, plan.canReclaim {
+                var detail = "\(baseText)\n\nParity can reclaim \(Fmt.bytes(plan.reclaimableBytes)) by rotating out \(Fmt.plural(plan.entriesToRemove.count, "oldest archived file")) from this session’s _Parity folder."
+                if plan.protectedCount > 0 {
+                    detail += " \(Fmt.plural(plan.protectedCount, "unique camera RAW or video clip")) (\(Fmt.bytes(plan.protectedBytes))) not present in the session will be kept."
+                }
+                alert.informativeText = detail
+                let primaryLabel = (retrySyncAfterReclaim && plan.satisfiesTarget)
+                    ? "Reclaim \(Fmt.bytes(plan.reclaimableBytes)) & Retry Sync"
+                    : "Reclaim \(Fmt.bytes(plan.reclaimableBytes)) from _Parity"
+                alert.addButton(withTitle: primaryLabel)
+                alert.addButton(withTitle: "Reveal _Parity Archive")
+                alert.addButton(withTitle: "Reveal Drive in Finder")
+                alert.addButton(withTitle: "Cancel")
+
+                switch alert.runModal() {
+                case .alertFirstButtonReturn:
+                    let audit = op?.audit
+                    let result = await Task.detached(priority: .userInitiated) {
+                        BackupArchiveReclaimer.execute(plan: plan, audit: audit)
+                    }.value
+                    if result.succeeded {
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName)."
+                        backupSyncNoticeIsWarning = false
+                    } else {
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error"))."
+                        backupSyncNoticeIsWarning = true
+                    }
+                    backupSyncNoticeAt = Date()
+                    await refreshBackups(verifyHash: false)
+                    if retrySyncAfterReclaim && plan.satisfiesTarget && result.succeeded {
+                        syncBackupsNow(onlyDestinationID: dest.id)
+                    }
+                case .alertSecondButtonReturn:
+                    revealBackupArchive(for: dest)
+                case .alertThirdButtonReturn:
+                    NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
+                default:
+                    break
+                }
+            } else {
+                var detail = baseText
+                if let plan = reclaimPlan, plan.protectedCount > 0 {
+                    detail += "\n\nThis session’s _Parity folder only contains \(Fmt.plural(plan.protectedCount, "unique camera RAW or video clip")) (\(Fmt.bytes(plan.protectedBytes))) not present in the session, so nothing was selected for automatic rotation."
+                }
+                alert.informativeText = detail
+                alert.addButton(withTitle: "Reveal Drive in Finder")
+                if hasArchive {
+                    alert.addButton(withTitle: "Reveal _Parity Archive")
+                }
+                alert.addButton(withTitle: "Remove Backup")
+                alert.addButton(withTitle: "Cancel")
+                let response = alert.runModal()
+                if response == .alertFirstButtonReturn {
+                    NSWorkspace.shared.activateFileViewerSelecting([dest.backupURL])
+                } else if hasArchive && response == .alertSecondButtonReturn {
+                    revealBackupArchive(for: dest)
+                } else if (!hasArchive && response == .alertSecondButtonReturn)
+                            || (hasArchive && response == .alertThirdButtonReturn) {
+                    removeBackupDestination(dest)
                 }
             }
         }
