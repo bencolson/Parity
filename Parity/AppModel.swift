@@ -922,6 +922,7 @@ final class AppModel {
             archiveReplacedFiles: settings.archiveReplacedBackupFiles
         )
         policy.writesLogsToBackup = settings.keepTransferLogsOnBackups
+        policy.includeCaptureOneCaches = settings.includeCaptureOneCaches
         policy.tuning = settings.syncTuning
         return policy
     }
@@ -1469,6 +1470,7 @@ final class AppModel {
 
         let driveWatcher = self.driveWatcher
 
+        let includeCaches = settings.includeCaptureOneCaches
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
             driveWatcher?.watch(BackupDiscovery.externalVolumes().filter { FileWatcher.isReliable(for: $0) }.map(\.path))
             var discoveredMap: [String: BackupSuggestion] = [:]
@@ -1494,6 +1496,7 @@ final class AppModel {
                     Task { @MainActor in self.backupVerifyProgress = (destID, destName, 0, 0) }
                 }
                 let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
+                                                  includeCaptureOneCaches: includeCaches,
                                                   shouldStop: shouldStop) { done, total in
                     if verifyHash {
                         let destID = dest.id

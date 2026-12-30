@@ -32,6 +32,8 @@ final class AppSettings {
     var archiveRemovedBackupFiles: Bool { didSet { d.set(archiveRemovedBackupFiles, forKey: "archiveRemovedBackupFiles") } }
     /// Move previous versions of overwritten files to `_Parity` before replacing them.
     var archiveReplacedBackupFiles: Bool { didSet { d.set(archiveReplacedBackupFiles, forKey: "archiveReplacedBackupFiles") } }
+    /// Include Capture One preview caches (`CaptureOne/Cache` — `.cop`, `.cot`, `.cof`) in backups.
+    var includeCaptureOneCaches: Bool { didSet { d.set(includeCaptureOneCaches, forKey: "includeCaptureOneCaches") } }
     /// Sync multiple connected backup drives at the same time instead of one after another.
     var syncBackupsSimultaneously: Bool { didSet { d.set(syncBackupsSimultaneously, forKey: "syncBackupsSimultaneously") } }
     var keepTransferLogsOnBackups: Bool { didSet { d.set(keepTransferLogsOnBackups, forKey: "keepTransferLogsOnBackups") } }
@@ -114,6 +116,7 @@ final class AppSettings {
             "autoBackupIdleDelay": BackupIdleDelay.defaultSeconds,
             "archiveRemovedBackupFiles": true,
             "archiveReplacedBackupFiles": true,
+            "includeCaptureOneCaches": false,
             "syncBackupsSimultaneously": false,
             "keepTransferLogsOnBackups": true,
             "suggestPatternBackups": true,
@@ -139,6 +142,7 @@ final class AppSettings {
         autoBackupIdleDelay = BackupIdleDelay.clamped(d.double(forKey: "autoBackupIdleDelay"))
         archiveRemovedBackupFiles = d.bool(forKey: "archiveRemovedBackupFiles")
         archiveReplacedBackupFiles = d.bool(forKey: "archiveReplacedBackupFiles")
+        includeCaptureOneCaches = d.bool(forKey: "includeCaptureOneCaches")
         syncBackupsSimultaneously = d.bool(forKey: "syncBackupsSimultaneously")
         keepTransferLogsOnBackups = d.bool(forKey: "keepTransferLogsOnBackups")
         suggestPatternBackups = d.bool(forKey: "suggestPatternBackups")

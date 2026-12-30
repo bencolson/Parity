@@ -31,11 +31,12 @@ public enum BackupExclusions {
     ]
 
     /// True if a directory at `relativeComponents` inside a session should be skipped entirely.
-    /// Note: skips `CaptureOne/Cache` while preserving `CaptureOne/Settings*` (adjustments/ratings).
-    public static func shouldSkipDirectory(relativeComponents: [String]) -> Bool {
+    /// By default skips `CaptureOne/Cache` (`.cop`/`.cot`/`.cof` previews) while preserving
+    /// `CaptureOne/Settings*` (adjustments/ratings). Pass `includeCaptureOneCaches: true` to include caches.
+    public static func shouldSkipDirectory(relativeComponents: [String], includeCaptureOneCaches: Bool = false) -> Bool {
         guard let last = relativeComponents.last else { return false }
         if alwaysExcludedDirectories.contains(last) { return true }
-        if last == "Cache", relativeComponents.count >= 2,
+        if !includeCaptureOneCaches, last == "Cache", relativeComponents.count >= 2,
            relativeComponents[relativeComponents.count - 2] == "CaptureOne" {
             return true
         }
@@ -132,6 +133,9 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Also write the human-readable transfer log into `<BackupSession>/_Parity/Logs/yyyy-MM-dd/`, so the
     /// record of what was copied travels with the drive.
     public var writesLogsToBackup: Bool = true
+    /// Include Capture One preview caches (`CaptureOne/Cache` — `.cop`, `.cot`, `.cof`) in backups.
+    /// Off by default because preview caches regenerate automatically and bloat backup transfers.
+    public var includeCaptureOneCaches: Bool = false
     /// Copy settings chosen by the user in place of the automatic ones.
     public var tuning = IoTuningOverrides()
 

@@ -164,10 +164,15 @@ struct BackupSettingsView: View {
                 }
                 .disabled(!settings.autoSyncBackups && !settings.hashVerifyBackups)
                 .onChange(of: settings.autoBackupIdleDelay) { _, _ in model.scheduleIdleBackupTimer() }
+                Toggle("Include Capture One preview caches", isOn: $settings.includeCaptureOneCaches)
+                    .onChange(of: settings.includeCaptureOneCaches) { _, _ in
+                        model.invalidateBackupPreviews()
+                        Task { await model.refreshBackups(verifyHash: false) }
+                    }
             } header: {
                 Text("Automatic Backups")
             } footer: {
-                Text("Copies the full session except Capture One preview caches, skips incomplete wireless transfers, and resumes large files if interrupted. Starts after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pauses immediately when shooting resumes.")
+                Text("By default, Parity skips Capture One preview caches (.cop, .cot, .cof) because they regenerate automatically and slow down backups. Turn on Include Capture One preview caches to copy them too. Incomplete wireless transfers are always skipped, large files resume if interrupted, and backups start after \(BackupIdleDelay.formatted(model.autoVerifyIdleDelay)) without activity and pause immediately when shooting resumes.")
             }
 
             Section {
