@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Parity — Verified backups &amp; wireless tether watchdog for Capture One</title>
-<meta name="description" content="Free, open-source macOS menu bar app for Capture One sessions: a workflow replacement for ChronoSync with xxHash64-verified backups and a Canon wireless tether watchdog.">
+<meta name="description" content="Free, open-source macOS menu bar app for Capture One sessions: a workflow replacement for ChronoSync with xxHash64-verified backups and a watchdog for Canon 2nd Gen Wireless Tethering.">
 <meta name="theme-color" content="#000000">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Parity for Capture One">
-<meta property="og:description" content="Free, open-source Capture One backup manager and Canon wireless tether watchdog for macOS.">
+<meta property="og:description" content="Free, open-source Capture One backup manager and Canon 2nd Gen Wireless Tethering watchdog for macOS.">
 <meta property="og:url" content="https://bencolson.github.io/Parity/">
 <meta property="og:image" content="https://bencolson.github.io/Parity/assets/icon.png">
 <link rel="icon" href="assets/icon.png" type="image/png">
@@ -33,13 +33,18 @@
 
 <main id="main">
 <section id="top" class="hero wrap">
-  <h1>Verified backups <span>for Capture One.</span></h1>
-  <p class="lede">A free, open-source macOS menu bar app for Capture One sessions—a focused workflow replacement for ChronoSync, with a wireless tether watchdog for Canon shoots.</p>
-  <p class="mono readout" id="readout">FREE &amp; OPEN SOURCE · MACOS 14+ · SIGNED &amp; NOTARIZED · GPL-3.0</p>
-  <p class="cta">
-    <a class="pill primary" data-download href="https://github.com/bencolson/Parity/releases/latest" rel="noopener"><svg class="ico" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11"/></svg><span>Download for macOS</span></a>
-    <a class="pill ghost" href="https://github.com/bencolson/Parity" rel="noopener"><svg class="ico" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z"/></svg><span>GitHub</span></a>
-  </p>
+  <div class="hero-copy">
+    <h1>Verified backups <span>for Capture One.</span></h1>
+    <p class="lede">A free, open-source macOS menu bar app for Capture One sessions—a focused workflow replacement for ChronoSync, with a watchdog for Canon 2nd Gen Wireless Tethering.</p>
+    <p class="mono readout" id="readout">FREE &amp; OPEN SOURCE · MACOS 14+ · SIGNED &amp; NOTARIZED · GPL-3.0</p>
+    <p class="cta">
+      <a class="pill primary" data-download href="https://github.com/bencolson/Parity/releases/latest" rel="noopener"><svg class="ico" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11"/></svg><span>Download for macOS</span></a>
+      <a class="pill ghost" href="https://github.com/bencolson/Parity" rel="noopener"><svg class="ico" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z"/></svg><span>GitHub</span></a>
+    </p>
+  </div>
+  <figure class="hero-art">
+    <img src="assets/parity-ui.webp" width="624" height="1222" alt="Parity menu bar panel showing a card marked Safe to Format, two synced backup drives with matching xxHash64 checksums, and a verified shoot-day timeline." fetchpriority="high" decoding="async">
+  </figure>
 </section>
 
 <section id="what" class="sec wrap rv">
@@ -51,10 +56,10 @@
     </li>
     <li>
       <h2>Tether &amp; cards</h2>
-      <p>Catches silent Canon <code>crxp</code> proxy stubs and dropped frames, repairs incomplete RAWs in place from camera cards without touching <code>.cos</code> edits, and checks when a card is safe to format.</p>
+      <p>Built for Canon 2nd Gen Wireless Tethering. Catches silent <code>crxp</code> proxy stubs and dropped frames, repairs incomplete RAWs in place from camera cards without touching <code>.cos</code> edits, and checks when a card is safe to format.</p>
     </li>
   </ul>
-  <p class="note">Not shooting Canon wireless? Skip card verification per session and use Parity for backups alone.</p>
+  <p class="note">Not using 2nd Gen Wireless Tethering? Skip card verification per session and use Parity for backups alone.</p>
 </section>
 
 <section id="engine" class="sec wrap rv">
