@@ -124,6 +124,16 @@ struct BackupSyncTests {
         // Second plan should be completely up to date (including `.cosessiondb` despite WAL size difference).
         let plan2 = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
         #expect(plan2.isEmpty)
+
+        // Enabling `includeCaptureOneCaches` copies CaptureOne/Cache preview files while still skipping NAS snapshots.
+        var cachePolicy = policy
+        cachePolicy.includeCaptureOneCaches = true
+        let cachePlan = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: cachePolicy)
+        #expect(cachePlan.copies.map(\.relativePath) == ["Capture/CaptureOne/Cache/Proxies/IMG_0001.CR3.cop"])
+        let cacheRes = BackupSyncer.execute(plan: cachePlan, store: store, audit: audit)
+        #expect(cacheRes.succeeded)
+        #expect(fm.fileExists(atPath: backupURL.appendingPathComponent("Capture/CaptureOne/Cache/Proxies/IMG_0001.CR3.cop").path))
+        #expect(!fm.fileExists(atPath: backupURL.appendingPathComponent("#snapshot").path))
     }
 
     @Test func cr3RenameMovesInPlaceWithoutRecopyAndDuplicatesCopySafely() throws {

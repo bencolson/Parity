@@ -900,7 +900,11 @@ public enum BackupSyncer {
         // MARK: Phase 4 — Flush parent directories, prune empty dirs & finalize directory metadata post-order
 
         if !result.interrupted && !result.disconnected {
-            pruneEmptyDirectories(under: backupRoot, primaryRoot: plan.primaryRoot)
+            pruneEmptyDirectories(
+                under: backupRoot,
+                primaryRoot: plan.primaryRoot,
+                includeCaptureOneCaches: plan.policy.includeCaptureOneCaches
+            )
             shared.lock.lock()
             let dirsToSync = shared.touchedParentDirs
             let relDirs = shared.touchedRelativeDirs
@@ -1930,7 +1934,7 @@ public enum BackupSyncer {
 
     /// Removes empty directories under `backupRoot` that no longer exist in `primaryRoot`,
     /// never touching `_Parity`, third-party backup folders, or `backupRoot` itself.
-    private static func pruneEmptyDirectories(under backupRoot: URL, primaryRoot: URL) {
+    private static func pruneEmptyDirectories(under backupRoot: URL, primaryRoot: URL, includeCaptureOneCaches: Bool = false) {
         let fm = FileManager.default
         let rootParts = backupRoot.pathComponents
         let primaryTopLevelNames = Set(((try? fm.contentsOfDirectory(atPath: primaryRoot.path)) ?? []).map { $0.lowercased() })
@@ -1948,7 +1952,7 @@ public enum BackupSyncer {
             let parts = url.pathComponents
             guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
             let relParts = Array(parts.dropFirst(rootParts.count))
-            if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts)
+            if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: includeCaptureOneCaches)
                 || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts, primaryTopLevelNames: primaryTopLevelNames) {
                 e.skipDescendants()
                 continue

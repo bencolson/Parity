@@ -162,6 +162,7 @@ public enum BackupPlanner {
         if dstExists {
             if let readErr = scanDestination(
                 root: backupRoot, store: store, primaryTopLevelNames: primaryTopLevelNames,
+                includeCaptureOneCaches: policy.includeCaptureOneCaches,
                 canonicalKey: canonicalKey, entries: &dstEntries, tempFiles: &staleTemps,
                 warnings: &preflightWarnings
             ) {
@@ -615,7 +616,7 @@ public enum BackupPlanner {
                 continue
             }
             if rv?.isDirectory == true {
-                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts) {
+                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: policy.includeCaptureOneCaches) {
                     e.skipDescendants()
                 }
                 continue
@@ -848,6 +849,7 @@ public enum BackupPlanner {
         root: URL,
         store: IndexStore?,
         primaryTopLevelNames: Set<String>,
+        includeCaptureOneCaches: Bool = false,
         canonicalKey: (String) -> String,
         entries: inout [String: FileEntry],
         tempFiles: inout [URL],
@@ -892,7 +894,7 @@ public enum BackupPlanner {
                 continue
             }
             if rv?.isDirectory == true {
-                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts)
+                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: includeCaptureOneCaches)
                     || BackupExclusions.isThirdPartyBackupArtifact(relativeComponents: relParts, primaryTopLevelNames: primaryTopLevelNames) {
                     e.skipDescendants()
                 }

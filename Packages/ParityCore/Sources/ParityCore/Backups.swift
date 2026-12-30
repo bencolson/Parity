@@ -963,6 +963,7 @@ public enum BackupVerifier {
         verifyHash: Bool = false,
         settleWindow: TimeInterval = 20,
         mtimeTolerance: TimeInterval = 2,
+        includeCaptureOneCaches: Bool = false,
         shouldStop: (@Sendable () -> Bool)? = nil,
         progress: (@Sendable (Int, Int) -> Void)? = nil
     ) -> BackupStatus {
@@ -1099,7 +1100,7 @@ public enum BackupVerifier {
         var fileMismatches: [String] = []
         var pendingFiles: [PendingPair] = []
         let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
-        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow) {
+        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
             let backupURL = destination.backupURL.appendingPathComponent(rel)
             guard let bs = FileStamp.of(backupURL), bs.size == ps.size,
                   abs(bs.mtime - ps.mtime) <= mtimeTolerance else { continue }
@@ -1225,7 +1226,7 @@ public enum BackupVerifier {
 
     /// Regular files under `root` that a sync copies, other than CR3s and the session database,
     /// outside the active settle window around `now`.
-    static func otherSessionFiles(in root: URL, now: Date, settleWindow: TimeInterval) -> [(String, URL, FileStamp)] {
+    static func otherSessionFiles(in root: URL, now: Date, settleWindow: TimeInterval, includeCaptureOneCaches: Bool = false) -> [(String, URL, FileStamp)] {
         let root = root.standardizedFileURL
         let rootParts = root.pathComponents
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
@@ -1238,7 +1239,7 @@ public enum BackupVerifier {
             guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
             let relParts = Array(parts.dropFirst(rootParts.count))
             if (try? raw.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts) { e.skipDescendants() }
+                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: includeCaptureOneCaches) { e.skipDescendants() }
                 continue
             }
             let name = relParts.last ?? ""
