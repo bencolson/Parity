@@ -3,6 +3,16 @@
     <channel>
         <title>Parity</title>
         <item>
+            <title>0.6.2b</title>
+            <pubDate>Wed, 30 Dec 2026 10:45:17 +0000</pubDate>
+            <link>https://github.com/bencolson/Parity</link>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>202612301042</sparkle:version>
+            <sparkle:shortVersionString>0.6.2b</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/bencolson/Parity/releases/download/v0.6.2b/Parity-0.6.2b.dmg" length="10040734" type="application/octet-stream" sparkle:edSignature="wqkGSqvTydikz1wUi98VHx5G6ecNLdY+lFnNWssU948e+5k4YuptCL0HY8hbRnT0DngpSr1TDly4ErgpGzAwBA=="/>
+        </item>
+        <item>
             <title>0.6.1b</title>
             <pubDate>Tue, 29 Dec 2026 07:21:12 +0000</pubDate>
             <link>https://github.com/bencolson/Parity</link>
