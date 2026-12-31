@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum Format {
     static func bytes(_ n: Int64) -> String {
@@ -32,6 +33,9 @@ enum Format {
     }
 
     static func count(_ n: Int) -> String { n.formatted() }
+
+    /// "iPhone" or "iPad", for sentences about this device.
+    @MainActor static var device: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
 
     static func plural(_ n: Int, _ word: String) -> String {
         "\(n.formatted()) \(word)\(n == 1 ? "" : "s")"

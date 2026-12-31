@@ -2,7 +2,7 @@
 import ParityCompanionProtocol
 import SwiftUI
 
-/// Scans the pairing code Parity shows on the Mac (Settings › Companion), or takes it pasted.
+/// Scans the pairing code Parity shows on the Mac (Settings › Squawk), or takes it pasted.
 struct PairingView: View {
     @Environment(CompanionStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -17,8 +17,8 @@ struct PairingView: View {
                     confirm(invitation)
                 } else {
                     Text("Scan the pairing code.")
-                        .font(.inter(28, .medium)).tracking(-0.8).foregroundStyle(Theme.text)
-                    Text("In Parity on your Mac, open Settings › Companion, choose Controller or Viewer, and show the code.")
+                        .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
+                    Text("In Parity on your Mac, open Settings › Squawk, choose Controller or Viewer, and show the code.")
                         .font(.inter(16)).foregroundStyle(Theme.textDim)
 
                     ZStack {
@@ -55,6 +55,7 @@ struct PairingView: View {
                     Readout(parts: ["End-to-end encrypted", "No account"])
                 }
             }
+            .readableWidth(520)
             .padding(.horizontal, Theme.gutter)
             .padding(.top, 8)
             .screenBackground()
@@ -74,10 +75,10 @@ struct PairingView: View {
     private func confirm(_ invitation: PairingInvitation) -> some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Pair with \(invitation.macName)?")
-                .font(.inter(28, .medium)).tracking(-0.8).foregroundStyle(Theme.text)
+                .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
             Text(invitation.role == .controller
-                 ? "As a Controller, this iPhone can see status, wrap notes and alerts, and start, pause or verify backups. Safety Holds are always reviewed on the Mac."
-                 : "As a Viewer, this iPhone can see status, wrap notes and alerts. It can't change backups.")
+                 ? "As a Controller, this \(Format.device) can see status, the wrap report and alerts, and start, pause or verify backups. Safety Holds are always reviewed on the Mac."
+                 : "As a Viewer, this \(Format.device) can see status, the wrap report and alerts. It can't change backups.")
                 .font(.inter(16)).foregroundStyle(Theme.textDim)
             Readout(parts: [invitation.role.displayName, "Code expires " + Format.time(invitation.expiresAt)])
             Spacer()
@@ -156,6 +157,19 @@ struct QRScannerView: UIViewRepresentable {
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+        /// Keeps the camera image upright when an iPad is turned to landscape.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let connection = previewLayer.connection else { return }
+            let angle: CGFloat = switch window?.windowScene?.interfaceOrientation ?? .portrait {
+            case .landscapeRight: 0
+            case .landscapeLeft: 180
+            case .portraitUpsideDown: 270
+            default: 90
+            }
+            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+        }
     }
 
     final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {

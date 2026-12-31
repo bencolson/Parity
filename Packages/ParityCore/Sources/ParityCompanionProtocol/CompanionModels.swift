@@ -36,13 +36,13 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
     public var timeline: [TimelineDay]
     /// Things that need attention: dropped frames, wrong session open, a held backup.
     public var notices: [Notice]
-    /// The same text Copy Wrap Notes puts on the Mac's clipboard.
-    public var wrapNotes: String?
+    /// The wrap report as the Mac copies or exports it.
+    public var wrapReport: String?
 
     public init(
         macID: UUID, macName: String, appVersion: String, generatedAt: Date, session: Session?,
         cards: [Card] = [], backups: [Backup] = [], checksumSummary: CompanionStatusLine? = nil,
-        sync: SyncProgress? = nil, timeline: [TimelineDay] = [], notices: [Notice] = [], wrapNotes: String? = nil
+        sync: SyncProgress? = nil, timeline: [TimelineDay] = [], notices: [Notice] = [], wrapReport: String? = nil
     ) {
         self.macID = macID
         self.macName = macName
@@ -55,7 +55,7 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
         self.sync = sync
         self.timeline = timeline
         self.notices = notices
-        self.wrapNotes = wrapNotes
+        self.wrapReport = wrapReport
     }
 
     /// The overall state, for a badge or the Mac switcher: the worst tone anywhere in the snapshot.
@@ -145,10 +145,13 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
         public var lastVerifiedAt: Date?
         /// Stored on the same drive as the session, so it won't survive that drive failing.
         public var isOnSessionDrive: Bool
+        /// Why this backup has stopped or needs attention, and how to sort it out on the Mac.
+        public var issue: Issue?
 
         public init(
             id: String, volumeName: String, mode: BackupMode, health: BackupHealth, detail: String,
-            freeBytes: Int64? = nil, capacityBytes: Int64? = nil, lastVerifiedAt: Date? = nil, isOnSessionDrive: Bool = false
+            freeBytes: Int64? = nil, capacityBytes: Int64? = nil, lastVerifiedAt: Date? = nil, isOnSessionDrive: Bool = false,
+            issue: Issue? = nil
         ) {
             self.id = id
             self.volumeName = volumeName
@@ -159,12 +162,36 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
             self.capacityBytes = capacityBytes
             self.lastVerifiedAt = lastVerifiedAt
             self.isOnSessionDrive = isOnSessionDrive
+            self.issue = issue
         }
 
         /// Fraction of the drive in use, when its size is known.
         public var usedFraction: Double? {
             guard let free = freeBytes, let capacity = capacityBytes, capacity > 0 else { return nil }
             return min(1, max(0, Double(capacity - free) / Double(capacity)))
+        }
+    }
+
+    /// The explanation behind a held or failing backup. Some decisions (a Safety Hold above all) can
+    /// only be made on the Mac, so `stepsOnMac` says exactly where to go there.
+    public struct Issue: Codable, Sendable, Hashable {
+        /// e.g. "Held for review"
+        public var title: String
+        /// What happened and why Parity stopped, in a sentence or two.
+        public var explanation: String
+        /// What's at stake if it's left, e.g. "Shuttle isn't being backed up until this is reviewed."
+        public var consequence: String?
+        /// Numbered steps to resolve it in Parity on the Mac.
+        public var stepsOnMac: [String]
+        /// Specific files involved, if there are only a few worth naming.
+        public var examples: [String]
+
+        public init(title: String, explanation: String, consequence: String? = nil, stepsOnMac: [String], examples: [String] = []) {
+            self.title = title
+            self.explanation = explanation
+            self.consequence = consequence
+            self.stepsOnMac = stepsOnMac
+            self.examples = examples
         }
     }
 

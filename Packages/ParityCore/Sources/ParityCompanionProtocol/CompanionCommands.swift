@@ -2,9 +2,9 @@ import Foundation
 
 /// What a paired iPhone may do. Chosen on the Mac when the pairing code is shown.
 public enum CompanionRole: String, Codable, Sendable, CaseIterable {
-    /// Status, wrap notes, alerts, and starting, pausing or verifying backups.
+    /// Status, wrap report, alerts, and starting, pausing or verifying backups.
     case controller
-    /// Status, wrap notes and alerts only. For a photographer or producer.
+    /// Status, wrap report and alerts only. For a photographer or producer.
     case viewer
 
     public var displayName: String {

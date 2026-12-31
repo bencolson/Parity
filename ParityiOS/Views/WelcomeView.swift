@@ -8,7 +8,7 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Wordmark(subtitle: "for Capture One")
+            Wordmark(subtitle: "Squawk")
                 .padding(.top, 12)
 
             Spacer(minLength: 32)
@@ -25,7 +25,7 @@ struct WelcomeView: View {
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared ? 0 : 10)
 
-            Text("Wrap notes, backup status and alerts from Parity on your Mac. Start or pause a backup from the cart, the set or the car park.")
+            Text("Wrap reports, backup status and alerts from Parity on your Mac. Start or pause a backup from the cart, the set or the car park.")
                 .font(.inter(17))
                 .foregroundStyle(Theme.textDim)
                 .padding(.top, 18)
@@ -53,13 +53,14 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(.pill)
 
-                Text("In Parity on your Mac, open Settings › Companion and show the pairing code.")
+                Text("In Parity on your Mac, open Settings › Squawk and show the pairing code.")
                     .font(.inter(13))
                     .foregroundStyle(Theme.textFaint)
                     .padding(.top, 6)
             }
             .padding(.bottom, 12)
         }
+        .readableWidth(560)
         .padding(.horizontal, Theme.gutter)
         .screenBackground()
         .sheet(isPresented: $showPairing) { PairingView() }

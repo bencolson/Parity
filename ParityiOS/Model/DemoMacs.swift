@@ -41,7 +41,19 @@ enum DemoMacs {
                       freeBytes: 860_000_000_000, capacityBytes: 2_000_000_000_000, lastVerifiedAt: now.addingTimeInterval(-131)),
                 .init(id: "s", volumeName: "Shuttle", mode: .sync, health: .held,
                       detail: "Held for review: 214 files would move to _Parity",
-                      freeBytes: 312_000_000_000, capacityBytes: 1_000_000_000_000),
+                      freeBytes: 312_000_000_000, capacityBytes: 1_000_000_000_000,
+                      issue: .init(
+                          title: "Held for review",
+                          explanation: "Shuttle has 214 files that aren't in the session any more. Syncing would move them into _Parity on the drive. That's more than Parity moves without asking, so it stopped before changing anything.",
+                          consequence: "Shuttle isn't being backed up until this is reviewed. Cart_A and Cart_B are carrying on as normal.",
+                          stepsOnMac: [
+                              "Open Parity from the menu bar.",
+                              "Click Trial Sync… next to Shuttle in Backups.",
+                              "Check the files under Archives. If they were removed from the session on purpose, click Approve & Run Sync.",
+                              "If they shouldn't have gone, put them back in the session first, then sync again.",
+                          ],
+                          examples: ["Capture/Selects/A_0412.CR3", "Capture/Selects/A_0413.CR3", "Capture/Selects/A_0418.CR3"]
+                      )),
             ],
             checksumSummary: working ? .init("Backing up", tone: .info) : .init("All 2,964 checksums match", tone: .ok),
             sync: sync,
@@ -54,7 +66,7 @@ enum DemoMacs {
             notices: [
                 .init(id: "hold", tone: .warning, text: "Shuttle is held for review on the Mac: 214 files would move to _Parity."),
             ],
-            wrapNotes: wrapNotes(mac: "Cart A", frames: frames, backups: [
+            wrapReport: wrapReport(mac: "Cart A", frames: frames, backups: [
                 "Cart_A: 1,482/1,482 intact (xxHash64 verified)",
                 "Cart_B: 1,482/1,482 intact (xxHash64 verified)",
                 "Shuttle: held for review on the Mac",
@@ -91,16 +103,16 @@ enum DemoMacs {
                 .init(id: "gap", tone: .warning, text: "1 dropped frame on EOS R5m2 #2290: 2_0418 is missing between 2_0417 and 2_0419."),
                 .init(id: "stub", tone: .problem, text: "1 incomplete RAW from wireless tethering. Repair it from the card on the Mac."),
             ],
-            wrapNotes: wrapNotes(mac: "Cart B", frames: frames, backups: [
+            wrapReport: wrapReport(mac: "Cart B", frames: frames, backups: [
                 "RAID_Field: backing up",
                 "Travel_SSD: 2,188/2,316 intact (128 missing)",
             ], now: now)
         )
     }
 
-    static func wrapNotes(mac: String, frames: Int, backups: [String], now: Date) -> String {
+    static func wrapReport(mac: String, frames: Int, backups: [String], now: Date) -> String {
         """
-        Parity wrap notes — \(mac)
+        Parity wrap report — \(mac)
         \(now.formatted(date: .abbreviated, time: .shortened))
 
         Session: \(mac == "Cart A" ? session : "2027-01-14_Location_Day2")

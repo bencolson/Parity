@@ -200,8 +200,20 @@ struct SegmentBar: View {
     }
 }
 
+/// Widths for iPad. An iPad mini is 744 points wide in portrait and 1133 in landscape.
+enum Layout {
+    /// The widest that sheets and text-heavy screens get on an iPad. The status screen fills the width.
+    static let readableWidth: CGFloat = 640
+}
+
 extension View {
     func screenBackground() -> some View {
         background(Theme.background.ignoresSafeArea())
+    }
+
+    /// Caps the width and centres the content, so it doesn't stretch across an iPad.
+    func readableWidth(_ width: CGFloat = Layout.readableWidth) -> some View {
+        frame(maxWidth: width, alignment: .leading)
+            .frame(maxWidth: .infinity)
     }
 }

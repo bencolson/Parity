@@ -76,7 +76,7 @@ targets:
     info:
       path: ParityiOS/Info.plist
       properties:
-        CFBundleDisplayName: Parity
+        CFBundleDisplayName: Parity Squawk
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
@@ -87,8 +87,13 @@ targets:
         UIUserInterfaceStyle: Dark
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSCameraUsageDescription: Parity uses the camera to scan the pairing code shown on your Mac.
-        NSLocalNetworkUsageDescription: Parity looks for your Mac on this network to show its backup status and wrap notes.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Parity Squawk uses the camera to scan the pairing code shown on your Mac.
+        NSLocalNetworkUsageDescription: Parity Squawk looks for your Mac on this network to show its backup status and wrap report.
         NSBonjourServices: [_parity._tcp]
         CFBundleURLTypes:
           - CFBundleURLName: com.paritycapture.Parity.pairing
@@ -98,7 +103,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.paritycapture.Parity
         PRODUCT_NAME: Parity
         MARKETING_VERSION: "0.7.1"
-        TARGETED_DEVICE_FAMILY: "1"
+        # iPhone and iPad (an iPad mini on the cart is the main target).
+        TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: Parity
         CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: NO

@@ -68,7 +68,7 @@ struct EnvelopeTests {
             session: .init(name: "2027-01-12_Lookbook", frameCount: 1_482, cameras: [.init(name: "EOS R5m2 #4821", frames: 1_482)]),
             backups: [.init(id: "a", volumeName: "Cart_A", mode: .sync, health: .verified, detail: "1,482 CR3 · checksums match")],
             checksumSummary: .init("All 1,482 checksums match", tone: .ok),
-            wrapNotes: "Wrap notes"
+            wrapReport: "Wrap report"
         )
     }
 

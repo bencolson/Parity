@@ -2,8 +2,8 @@ import ParityCompanionProtocol
 import SwiftUI
 import UIKit
 
-/// The same text as Copy Wrap Notes on the Mac, with Copy and Share.
-struct WrapNotesView: View {
+/// The Mac's wrap report, with Copy and Share.
+struct WrapReportView: View {
     @Environment(CompanionStore.self) private var store
     var mac: PairedMac
     var snapshot: CompanionSnapshot
@@ -13,23 +13,23 @@ struct WrapNotesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Wrap notes")
-                        .font(.inter(30, .medium)).tracking(-0.9).foregroundStyle(Theme.text)
+                    Text("Wrap report")
+                        .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
                     Readout(parts: [mac.name, "Updated " + Format.time(snapshot.generatedAt)])
                 }
 
                 HStack(spacing: 10) {
                     Button {
-                        UIPasteboard.general.string = snapshot.wrapNotes
+                        UIPasteboard.general.string = snapshot.wrapReport
                         withAnimation { copied = true }
                     } label: {
                         Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                     }
                     .buttonStyle(.primaryPill)
-                    .disabled(snapshot.wrapNotes == nil)
+                    .disabled(snapshot.wrapReport == nil)
 
-                    if let notes = snapshot.wrapNotes {
-                        ShareLink(item: notes, subject: Text(snapshot.session?.name ?? "Wrap notes")) {
+                    if let notes = snapshot.wrapReport {
+                        ShareLink(item: notes, subject: Text(snapshot.session?.name ?? "Wrap report")) {
                             Label("Share", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.pill)
@@ -37,7 +37,7 @@ struct WrapNotesView: View {
                 }
 
                 Panel {
-                    Text(snapshot.wrapNotes ?? "No wrap notes yet.")
+                    Text(snapshot.wrapReport ?? "No wrap report yet.")
                         .font(.readout(12))
                         .foregroundStyle(Theme.text)
                         .lineSpacing(3)
@@ -45,6 +45,7 @@ struct WrapNotesView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .readableWidth(720)
             .padding(.horizontal, Theme.gutter)
             .padding(.vertical, 8)
         }

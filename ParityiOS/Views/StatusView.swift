@@ -75,51 +75,80 @@ private struct MacStatusScroll: View {
     var connection: MacConnection
 
     var body: some View {
+        // One column that fills the width, on iPhone and iPad alike.
         ScrollView {
             VStack(alignment: .leading, spacing: 36) {
                 if let snapshot {
-                    header(snapshot)
-                    if !snapshot.notices.isEmpty { NoticesBlock(notices: snapshot.notices) }
-                    ControlsBlock(mac: mac, snapshot: snapshot)
-                    var index = 0
-                    let next = { () -> Int in index += 1; return index }
-                    if !snapshot.cards.isEmpty {
-                        SectionBlock(index: next(), title: snapshot.cards.count == 1 ? "Card" : "Cards") {
-                            ForEach(snapshot.cards) { CardPanel(card: $0) }
-                        }
-                    }
-                    SectionBlock(index: next(), title: "Backups", trailing: snapshot.checksumSummary == nil ? nil : nil) {
-                        BackupsPanel(snapshot: snapshot)
-                    }
-                    if !snapshot.timeline.isEmpty {
-                        SectionBlock(index: next(), title: "Timeline") {
-                            TimelinePanel(days: snapshot.timeline)
-                        }
-                    }
-                    SectionBlock(index: next(), title: "Wrap notes") {
-                        NavigationLink {
-                            WrapNotesView(mac: mac, snapshot: snapshot)
-                        } label: {
-                            WrapNotesTeaser(text: snapshot.wrapNotes)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    primary(snapshot)
+                    secondary(snapshot)
                 } else {
                     WaitingView(mac: mac)
                 }
             }
-            .padding(.horizontal, Theme.gutter)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, horizontalPadding)
             .padding(.top, 8)
             .padding(.bottom, 80)
         }
         .refreshable { store.send(.refresh, to: mac) }
     }
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private var horizontalPadding: CGFloat { sizeClass == .regular ? 32 : Theme.gutter }
+
+    /// The session, anything wrong, the controls and the card.
+    @ViewBuilder
+    private func primary(_ s: CompanionSnapshot) -> some View {
+        header(s)
+        if !s.notices.isEmpty { NoticesBlock(notices: s.notices) }
+        ControlsBlock(mac: mac, snapshot: s)
+        if !s.cards.isEmpty {
+            SectionBlock(index: number(.card, in: s), title: s.cards.count == 1 ? "Card" : "Cards") {
+                ForEach(s.cards) { CardPanel(card: $0) }
+            }
+        }
+    }
+
+    /// Backups, timeline and wrap report.
+    @ViewBuilder
+    private func secondary(_ s: CompanionSnapshot) -> some View {
+        SectionBlock(index: number(.backups, in: s), title: "Backups") {
+            BackupsPanel(snapshot: s, macName: mac.name)
+        }
+        if !s.timeline.isEmpty {
+            SectionBlock(index: number(.timeline, in: s), title: "Timeline") {
+                TimelinePanel(days: s.timeline)
+            }
+        }
+        SectionBlock(index: number(.wrapReport, in: s), title: "Wrap report") {
+            NavigationLink {
+                WrapReportView(mac: mac, snapshot: s)
+            } label: {
+                WrapReportTeaser(text: s.wrapReport)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private enum Section: CaseIterable { case card, backups, timeline, wrapReport }
+
+    /// Sections are numbered 01, 02… in reading order, skipping any that aren't shown.
+    private func number(_ section: Section, in s: CompanionSnapshot) -> Int {
+        let shown = Section.allCases.filter {
+            switch $0 {
+            case .card: !s.cards.isEmpty
+            case .timeline: !s.timeline.isEmpty
+            case .backups, .wrapReport: true
+            }
+        }
+        return (shown.firstIndex(of: section) ?? 0) + 1
+    }
+
     private func header(_ s: CompanionSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(s.session?.name ?? "No session open")
-                .font(.inter(30, .medium, relativeTo: .title))
-                .tracking(-0.9)
+                .font(.inter(23, .medium, relativeTo: .title2))
+                .tracking(-0.6)
                 .foregroundStyle(Theme.text)
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
@@ -210,7 +239,7 @@ private struct ControlsBlock: View {
             }
             .disabled(!canControl)
             if !canControl {
-                Text("Paired as a Viewer: status, wrap notes and alerts only.")
+                Text("Paired as a Viewer: status, the wrap report and alerts only.")
                     .font(.inter(13))
                     .foregroundStyle(Theme.textFaint)
             }
@@ -289,12 +318,21 @@ private struct CardPanel: View {
 
 private struct BackupsPanel: View {
     var snapshot: CompanionSnapshot
+    var macName: String
+    @State private var explaining: CompanionSnapshot.Backup?
 
     var body: some View {
         Panel(padding: 0) {
             ForEach(Array(snapshot.backups.enumerated()), id: \.element.id) { index, backup in
                 if index > 0 { Hairline().padding(.leading, 46) }
-                BackupRow(backup: backup)
+                if backup.issue != nil {
+                    // A held or failing backup opens the why, and what to do about it on the Mac.
+                    Button { explaining = backup } label: { BackupRow(backup: backup, showsDisclosure: true) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Shows why it stopped and how to sort it out on the Mac")
+                } else {
+                    BackupRow(backup: backup)
+                }
             }
             if let summary = snapshot.checksumSummary {
                 Hairline()
@@ -310,11 +348,17 @@ private struct BackupsPanel: View {
                     .font(.inter(14)).foregroundStyle(Theme.textDim).padding(14)
             }
         }
+        .sheet(item: $explaining) { backup in
+            if let issue = backup.issue {
+                BackupIssueSheet(backup: backup, issue: issue, macName: macName)
+            }
+        }
     }
 }
 
 private struct BackupRow: View {
     var backup: CompanionSnapshot.Backup
+    var showsDisclosure = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -347,10 +391,23 @@ private struct BackupRow: View {
                     }
                     .padding(.top, 4)
                 }
+                if showsDisclosure {
+                    Text("What to do on the Mac")
+                        .font(.inter(13, .medium))
+                        .foregroundStyle(Theme.text)
+                        .padding(.top, 6)
+                }
             }
             Spacer(minLength: 0)
+            if showsDisclosure {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.textFaint)
+                    .padding(.top, 4)
+            }
         }
         .padding(14)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 }
@@ -418,15 +475,15 @@ private struct TimelinePanel: View {
     }
 }
 
-// MARK: - Wrap notes teaser
+// MARK: - Wrap report teaser
 
-private struct WrapNotesTeaser: View {
+private struct WrapReportTeaser: View {
     var text: String?
 
     var body: some View {
         Panel {
             HStack(alignment: .top) {
-                Text(text.map { $0.split(separator: "\n").prefix(4).joined(separator: "\n") } ?? "No wrap notes yet.")
+                Text(text.map { $0.split(separator: "\n").prefix(4).joined(separator: "\n") } ?? "No wrap report yet.")
                     .font(.readout(12))
                     .foregroundStyle(Theme.textDim)
                     .lineLimit(4)
@@ -445,9 +502,11 @@ private struct WaitingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Waiting for \(mac.name).")
-                .font(.inter(30, .medium)).tracking(-0.9).foregroundStyle(Theme.text)
+                .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
             Text("Parity on the Mac needs to be open, up to date, and on the same network the first time. After that it's reached through the encrypted relay from anywhere.")
                 .font(.inter(16)).foregroundStyle(Theme.textDim)
+                // A paragraph is hard to read across a whole iPad, so it keeps a line length.
+                .frame(maxWidth: Layout.readableWidth, alignment: .leading)
             Readout(parts: ["Paired " + mac.pairedAt.formatted(date: .abbreviated, time: .omitted), mac.role.displayName])
         }
         .padding(.top, 24)
@@ -469,6 +528,7 @@ private struct ToastView: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.line))
+                .frame(maxWidth: Layout.readableWidth)
                 .padding(.horizontal, Theme.gutter)
                 .padding(.bottom, 12)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
