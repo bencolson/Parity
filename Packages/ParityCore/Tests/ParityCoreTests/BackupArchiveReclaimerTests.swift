@@ -100,13 +100,14 @@ struct BackupArchiveReclaimerTests {
 
     /// A session with two archived CR3s and an archived MP4, each with a master copy in Capture, so
     /// all three are eligible when planned.
-    private struct Fixture {
+    private final class Fixture {
+        let root: URL
         let primary: URL, backup: URL, capture: URL, trash: URL, run: URL
         let cr3A: URL, cr3B: URL, video: URL
         let masterA: URL, masterB: URL, masterVideo: URL
 
         init() throws {
-            let root = try TempDir.make()
+            root = try TempDir.make()
             primary = root.appendingPathComponent("Primary")
             backup = root.appendingPathComponent("Backup")
             capture = primary.appendingPathComponent("Capture")
@@ -124,6 +125,10 @@ struct BackupArchiveReclaimerTests {
             cr3A = run.appendingPathComponent("IMG_0001.CR3"); try a.write(to: cr3A)
             cr3B = run.appendingPathComponent("IMG_0002.CR3"); try b.write(to: cr3B)
             video = run.appendingPathComponent("CLIP.MP4"); try clip.write(to: video)
+        }
+
+        deinit {
+            try? FileManager.default.removeItem(at: root)
         }
 
         func plan() -> ArchiveReclaimPlan {

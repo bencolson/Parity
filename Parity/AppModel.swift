@@ -2143,7 +2143,7 @@ final class AppModel {
                         : ""
                     if result.succeeded {
                         backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName).\(kept)"
-                        backupSyncNoticeIsWarning = false
+                        backupSyncNoticeIsWarning = result.skippedChangedCount > 0
                     } else {
                         backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error")).\(kept)"
                         backupSyncNoticeIsWarning = true
