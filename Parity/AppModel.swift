@@ -149,7 +149,7 @@ final class AppModel {
     private var lastAutoSync: Date?
     var wrapNotesCopied = false
     var wrapReportExported = false
-    /// Copy Wrap Notes is refreshing backups (and checksums, if that's on) before copying.
+    /// Copy Wrap Report is refreshing backups (and checksums, if that's on) before copying.
     var isPreparingWrapNotes = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
@@ -2336,16 +2336,16 @@ final class AppModel {
         Task { await refreshBackups(verifyHash: true) }
     }
 
-    // MARK: Wrap Notes & Finder Helpers
+    // MARK: Wrap Report & Finder Helpers
 
     /// Whether there is anything to report: frames in the session, or a backup of it.
     var canCopyWrapNotes: Bool {
         !sessions.isEmpty && (!(project?.files.isEmpty ?? true) || !activeBackupDestinations.isEmpty)
     }
 
-    /// Copy Wrap Notes posts a notification when getting the notes ready took at least this long.
+    /// Copy Wrap Report posts a notification when getting the report ready took at least this long.
     static let wrapNotesNotifyAfter: TimeInterval = 5
-    /// How long Copy Wrap Notes waits for a checksum run that was already going before copying anyway.
+    /// How long Copy Wrap Report waits for a checksum run that was already going before copying anyway.
     static let wrapNotesWaitLimit: TimeInterval = 30
 
     private func prepareWrapBackups() async {
@@ -2388,7 +2388,7 @@ final class AppModel {
             // so say so with a notification.
             if settings.notify, Date().timeIntervalSince(started) >= Self.wrapNotesNotifyAfter {
                 let name = activeSession?.name ?? project.sessions.first?.name ?? "the session"
-                Notifier.post("Wrap notes copied", "The wrap notes for \(name) are on the clipboard, ready to paste.",
+                Notifier.post("Wrap report copied", "The wrap report for \(name) is on the clipboard, ready to paste.",
                               id: "parity.wrap-notes")
             }
             wrapNotesCopied = true

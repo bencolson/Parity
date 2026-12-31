@@ -131,7 +131,7 @@ struct MenuPanel: View {
         return parts.joined(separator: " · ")
     }
 
-    /// What Copy Wrap Notes is waiting for: the checksum comparison when one is running.
+    /// What Copy Wrap Report is waiting for: the checksum comparison when one is running.
     private var wrapNotesProgress: some View {
         VStack(alignment: .leading, spacing: 3) {
             if let p = model.backupVerifyProgress, p.total > 0 {
@@ -160,8 +160,8 @@ struct MenuPanel: View {
             }
 
             MenuFooterRow(
-                title: model.isPreparingWrapNotes ? "Preparing Wrap Notes…"
-                    : model.wrapNotesCopied ? "Wrap Notes Copied" : "Copy Wrap Notes",
+                title: model.isPreparingWrapNotes ? "Preparing Wrap Report…"
+                    : model.wrapNotesCopied ? "Wrap Report Copied" : "Copy Wrap Report",
                 shortcut: "⇧⌘C",
                 isWorking: model.isPreparingWrapNotes,
                 isDone: model.wrapNotesCopied
@@ -1054,12 +1054,12 @@ struct MenuPanel: View {
         Button("Skip for This Session") { model.setCardChecksSkipped(true) }
             .buttonStyle(.borderless)
             .font(.caption)
-            .help("Skip card verification for this session. Parity stops asking for cards, and the timeline and wrap notes no longer list unverified frames. Incomplete files are still flagged.")
+            .help("Skip card verification for this session. Parity stops asking for cards, and the timeline and wrap report no longer list unverified frames. Incomplete files are still flagged.")
     }
 
     private func skipMessage(_ r: CardRequest) -> String {
         var m = "Use this when the \(r.label) card for \(Fmt.range(r.start, r.end)) was formatted before Parity checked it. "
-            + "These frames will no longer be requested and are marked as not verified in the timeline and wrap notes."
+            + "These frames will no longer be requested and are marked as not verified in the timeline and wrap report."
         if r.proxies > 0 {
             m += "\n\n\(Fmt.plural(r.proxies, "incomplete file")) in this range stay flagged."
         }

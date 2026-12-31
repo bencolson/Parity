@@ -1289,7 +1289,7 @@ public enum WrapNotes {
             return first == last ? dateFmt.string(from: first) : "\(dateFmt.string(from: first)) – \(dateFmt.string(from: last))"
         }()
 
-        lines.append("Parity Wrap Notes — \(sessionNames.isEmpty ? "Session" : sessionNames)\(dayRange.isEmpty ? "" : " (\(dayRange))")")
+        lines.append("Parity Wrap Report — \(sessionNames.isEmpty ? "Session" : sessionNames)\(dayRange.isEmpty ? "" : " (\(dayRange))")")
 
         // Frame counts
         let totalFrames = days.reduce(0) { $0 + $1.frames }

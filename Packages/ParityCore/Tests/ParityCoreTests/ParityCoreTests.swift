@@ -241,7 +241,7 @@ import Testing
         let seenLater = TimelineBuilder.build(project, seen: unchecked, waived: unchecked)
         #expect(seenLater.days[0].waived == 0)
 
-        // Wrap notes don't count skipped frames as verified.
+        // The wrap report doesn't count skipped frames as verified.
         let notes = WrapNotes.format(project: project, days: after.days, gaps: [], resolutions: [:], backups: [])
         #expect(notes.contains("\(unchecked.count) not verified (card wiped)"))
         #expect(notes.contains("0 verified on cards"))
@@ -490,7 +490,7 @@ import Testing
 
         let (days, _) = TimelineBuilder.build(project, seen: [])
         let notes = WrapNotes.format(project: project, days: days, gaps: [], resolutions: [:], backups: [full])
-        #expect(notes.contains("Parity Wrap Notes — ShootA"))
+        #expect(notes.contains("Parity Wrap Report — ShootA"))
         #expect(notes.contains("DriveA: 2/2 intact (xxHash64 verified)"))
     }
 
