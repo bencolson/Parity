@@ -11,11 +11,11 @@ Parity runs quietly in the macOS menu bar alongside Capture One (macOS 14 or lat
 
 ## Parity Squawk (iPhone and iPad)
 
-Parity Squawk is Parity's companion app for iPhone and iPad (in development, not yet on the App Store). It shows a paired Mac's Capture One session, cards, backup drives and timeline; reads, copies and shares the wrap report; sends alerts for wrong-session, dropped-frame, incomplete-transfer, low-space and checksum problems (Time Sensitive where frames are at risk); and can start, pause or verify backups, while Safety Holds are always reviewed on the Mac. Pairing uses a QR code with no account, and all messages are end-to-end encrypted (Curve25519, HKDF-SHA256, ChaCha20-Poly1305), so neither Apple nor the relay can read session, client or drive names. Devices pair as a Controller or a read-only Viewer.
+Parity Squawk is Parity's companion app for iPhone and iPad (in development, not yet on the App Store). It shows a paired Mac's Capture One session, cards, backup drives and timeline; reads, copies and shares the wrap report; sends alerts for wrong-session, dropped-frame, incomplete-transfer, low-space and checksum problems (Time Sensitive where frames are at risk); and can start, pause or verify backups, while Safety Holds are always reviewed on the Mac. Pairing uses a QR code with no account, and all messages are end-to-end encrypted (Curve25519, HKDF-SHA256, ChaCha20-Poly1305), designed so neither Apple nor the relay can read session, client or drive names. Devices pair as a Controller or a read-only Viewer.
 
 ## Verification Engine
 
-Parity's copy and verification engine has been hardened through adversarial data-loss audits and over 180 automated tests covering real on-set failure modes—mid-file interruptions, silent primary-drive bit rot, corrupted RAW stubs, complex rename chains, live session databases, cross-filesystem edge cases, and human error. Every file is committed atomically and verified byte-for-byte off the destination drive with native xxHash64, preventing a damaged source from overwriting a healthy backup or a partial transfer from passing as intact. Nothing is reported as backed up or safe to format until it has actually been verified on disk.
+Parity's copy and verification engine has been hardened through adversarial data-loss audits and an automated test suite covering real on-set failure modes—mid-file interruptions, silent primary-drive bit rot, corrupted RAW stubs, complex rename chains, live session databases, cross-filesystem edge cases, and human error. Parity commits each file atomically and verifies it byte-for-byte off the destination drive with native xxHash64, which is designed to stop a damaged source overwriting a healthy backup or a partial transfer passing as intact. It only reports a file as backed up, or a card as safe to format, once it has been verified on disk.
 
 ## Key Facts
 
@@ -23,6 +23,7 @@ Parity's copy and verification engine has been hardened through adversarial data
 - **Price & License:** Free and open source under GPL-3.0 (personal and commercial shoots)
 - **Distribution:** Signed and notarized `.dmg` on GitHub Releases, with automatic Sparkle updates
 - **Developer:** Colson Studio Ltd (https://www.colson.ltd)
+- **Warranty:** None. Provided "as is" under GPL-3.0 (sections 15 to 17); users should keep independent backups
 
 ## Links
 

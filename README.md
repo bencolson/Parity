@@ -23,7 +23,7 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 - **Matches cards automatically.** Scans any mounted SD or CFexpress card with a `DCIM/` folder and matches frames by capture identity (timestamp, body serial, and exact size)—unaffected by Capture One renaming or misconfigured camera clocks.
 - **Repairs proxies in place.** Replaces incomplete files under their existing Capture One filenames so `.cos` edits, ratings, and crops stay intact, then clears stale preview caches after Capture One quits.
 - **Recovers missing frames.** Lets you review thumbnails of frames that never transferred, skip test shots, and copy the rest into `Capture/Recovered` or the neighboring Capture folder.
-- **Safe to Format check.** Confirms a card has no unresolved proxies, missing frames, anomalies, or unreviewed non-CR3 media (such as `.MP4`, `.CRM`, or `.JPG` files anywhere on the card) before formatting. Memory cards are treated as read-only unless card clearing is enabled in Settings.
+- **Safe to Format check.** Checks a card has no unresolved proxies, missing frames, anomalies, or unreviewed non-CR3 media (such as `.MP4`, `.CRM`, or `.JPG` files anywhere on the card) before formatting. Memory cards are treated as read-only unless card clearing is enabled in Settings.
 
 | Card File | Session State | Result |
 |---|---|---|
@@ -62,7 +62,7 @@ Pairing with the Mac arrives in a coming Parity update. Until then the app runs 
 
 ## Verification, Safety & Privacy
 
-Built with assistance from coding agents, directed, reviewed, and shot-tested by a working digital tech, DIT, and software developer. See [SAFETY.md](SAFETY.md) for the data-safety guarantees, the automated tests enforcing each one, and how to check Parity's output independently with Verify Only mode or `xxhsum`.
+Built with assistance from coding agents, directed, reviewed, and shot-tested by a working digital tech, DIT, and software developer. See [SAFETY.md](SAFETY.md) for how Parity is designed to protect your files, the automated tests that check each rule, and how to check Parity's output independently with Verify Only mode or `xxhsum`.
 
 - **Structural validation, preflight checks & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Before syncing, Parity probes destination volumes for free space, FAT32 4 GB limits, case-sensitivity collisions, and open Capture One backup sessions. Every repaired, recovered, or synced file is streamed to a temporary file, flushed to disk, verified with native `xxHash64`, and atomically committed into place, with `ctime`-tracked records to detect later tampering.
 - **Diagnostics.** Optional crash reports and anonymous release-health session counts can be disabled in **Settings › Advanced**. File paths and known media or session filenames are stripped before anything leaves your Mac.
@@ -107,7 +107,7 @@ swift test --package-path Packages/ParityCore
 
 - Open an issue first for anything bigger than a small fix, so we can agree on the approach.
 - Put logic in `ParityCore` and add tests for it; keep the app target to UI and system integration.
-- Parity handles the only copy of someone's photos. Changes must keep its guarantees: cards stay read-only unless card clearing is enabled, files are never overwritten without verification, and nothing is reported as safe that hasn't been checked.
+- Parity handles the only copy of someone's photos. Changes must keep its safety rules: cards stay read-only unless card clearing is enabled, files aren't overwritten without verification, and nothing is reported as safe that hasn't been checked.
 - Follow the [Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/) for UI changes, and include a before/after screenshot.
 - CI runs the core tests and an unsigned build on every pull request; both must pass.
 
@@ -116,5 +116,7 @@ Contributions are accepted under the [Contributor License Agreement](CLA.md): yo
 ## License
 
 Parity is licensed under the [GNU General Public License v3.0](LICENSE). It is free to use on personal and commercial shoots. For commercial licensing in closed-source products, please get in touch.
+
+Parity is provided "as is", without warranty of any kind (sections 15 to 17 of the licence). Keep independent backups and check what matters before formatting a card or wiping a drive; see [SAFETY.md](SAFETY.md#no-warranty).
 
 Parity is an independent project and is not affiliated with, endorsed by, or sponsored by Capture One A/S or Canon Inc.
