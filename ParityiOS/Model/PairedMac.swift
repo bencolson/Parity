@@ -35,7 +35,8 @@ enum MacConnection: Equatable, Sendable {
     }
 }
 
-/// Keychain storage for each pairing's keys: this iPhone's private key and the derived channel keys.
+/// Keychain storage for each pairing's keys: this device's private key and the pairing's stored
+/// secrets (`CompanionChannel.storedSecrets`: the Mac's public key and the pre-shared key).
 /// Stored for this device only, and readable after first unlock so the notification extension can
 /// decrypt alerts that arrive while the phone is locked.
 enum PairingKeychain {
@@ -43,7 +44,13 @@ enum PairingKeychain {
 
     struct Secrets: Codable {
         var deviceKey: Data
-        var channelKeys: Data
+        var channel: Data
+    }
+
+    /// The pairing's HPKE channel, ready to seal for and open from that Mac.
+    static func channel(for macID: UUID) -> CompanionChannel? {
+        guard let secrets = load(for: macID), let key = try? CompanionKeyPair(rawRepresentation: secrets.deviceKey) else { return nil }
+        return try? CompanionChannel(ownKey: key, stored: secrets.channel)
     }
 
     static func save(_ secrets: Secrets, for macID: UUID) throws {

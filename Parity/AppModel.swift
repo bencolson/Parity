@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import ParityCompanionProtocol
 import ParityCore
 import UniformTypeIdentifiers
 
@@ -39,6 +40,7 @@ final class CardModel: Identifiable {
 final class AppModel {
     let settings = AppSettings()
     let captureOne = CaptureOneMonitor()
+    let companion = CompanionServer()
     @ObservationIgnored let updater = Updater()
     @ObservationIgnored private(set) var store: IndexStore?
     @ObservationIgnored private(set) var op: Operator?
@@ -289,6 +291,7 @@ final class AppModel {
             MainActor.assumeIsolated { self?.backgroundTick() }
         }
         scheduleIdleBackupTimer()
+        startCompanion()
         Task { await rescanProject() }
     }
 
@@ -2847,6 +2850,154 @@ final class AppModel {
     func removeProjectRoot(_ url: URL) {
         settings.projectRoots.removeAll { $0 == url }
         Task { await rescanProject() }
+    }
+
+    // MARK: Parity Squawk Companion
+
+    func setSquawkEnabled(_ enabled: Bool) {
+        settings.squawkEnabled = enabled
+        if enabled {
+            companion.start()
+        } else {
+            companion.cancelPairing()
+            companion.stop()
+        }
+    }
+
+    private func startCompanion() {
+        companion.onRequestSnapshot = { [weak self] in
+            guard let self else {
+                return CompanionSnapshot(macID: UUID(), macName: "Mac", appVersion: "0.0", generatedAt: Date(), session: nil)
+            }
+            return CompanionSnapshotBuilder.build(from: self)
+        }
+        companion.onCommand = { [weak self] request, role in
+            guard let self else {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Mac isn’t ready.")
+            }
+            return await self.handleCompanionCommand(request, role: role)
+        }
+        if settings.squawkEnabled {
+            companion.start()
+        }
+        observeCompanionState()
+        #if DEBUG
+        // PARITY_SQUAWK_INVITE_FILE=/path shows a Controller pairing code at launch and writes its link
+        // there, so pairing can be tested without clicking through Settings.
+        if let path = ProcessInfo.processInfo.environment["PARITY_SQUAWK_INVITE_FILE"], settings.squawkEnabled {
+            let invitation = companion.beginPairing(role: .controller)
+            try? invitation.url.absoluteString.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        #endif
+    }
+
+    private func observeCompanionState() {
+        withObservationTracking {
+            _ = project
+            _ = days
+            _ = gaps
+            _ = cards
+            for card in cards {
+                _ = card.phase
+                _ = card.report?.items.count
+            }
+            _ = backupStatuses
+            _ = backupSyncProgressByDestination
+            _ = backupVerifyProgress
+            _ = backupVerifyResult
+            _ = backupSyncPaused
+            _ = wrongSessionAlert
+            _ = primarySpaceWarning?.volumeName
+            _ = primarySpaceWarning?.status
+            _ = backupSyncNotice
+            _ = pendingBackupPlans
+            _ = isSyncingBackups
+            _ = isVerifyingBackups
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.companion.scheduleSnapshotBroadcast()
+                self.observeCompanionState()
+            }
+        }
+    }
+
+    /// Executes an authenticated command from a paired Parity Squawk device.
+    /// Safety Holds can NEVER be approved remotely — held destinations always return `.heldOnMac`
+    /// and are skipped by `syncBackupsNow(approvals: [:])`.
+    func handleCompanionCommand(
+        _ request: CompanionCommandRequest,
+        role: CompanionRole
+    ) async -> CompanionCommandResult {
+        if let refused = CompanionCommandResult.check(request, role: role) {
+            return refused
+        }
+        switch request.command {
+        case .syncNow, .resumeBackups:
+            if isSyncingBackups {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Backup is already running.")
+            }
+            if isVerifyingBackups {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Checksum check is already running.")
+            }
+            guard !activeSyncDestinations.isEmpty else {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "No Sync destinations configured for this session.")
+            }
+            await previewBackupSync()
+            let plans = activeSyncDestinations.compactMap { pendingBackupPlans[$0.id] }
+            let held = plans.filter(\.requiresConfirmation)
+            let preflightFailed = plans.filter { $0.preflightIssue != nil }
+            let runnable = plans.filter { $0.preflightIssue == nil && !$0.requiresConfirmation && $0.hasWork }
+
+            if runnable.isEmpty {
+                if !held.isEmpty {
+                    return CompanionCommandResult.heldOnMac(request, volumes: held.map(\.destination.volumeName))
+                }
+                if let issue = preflightFailed.first?.preflightIssue {
+                    return CompanionCommandResult(requestID: request.id, status: .unavailable, message: issue.message)
+                }
+                return CompanionCommandResult(requestID: request.id, status: .accepted, message: "Backups are already up to date.")
+            }
+
+            syncBackupsNow(approvals: [:])
+            let runningNames = runnable.map(\.destination.volumeName).joined(separator: ", ")
+            var message = "Backing up to \(runningNames)."
+            if !held.isEmpty {
+                let heldNames = held.map(\.destination.volumeName).joined(separator: ", ")
+                message += " \(heldNames): held on Mac — review on workstation."
+            }
+            return CompanionCommandResult(requestID: request.id, status: .accepted, message: message)
+
+        case .pauseBackups:
+            if isSyncingBackups {
+                pauseBackupSync()
+                return CompanionCommandResult(requestID: request.id, status: .accepted, message: "Backup paused.")
+            }
+            if isVerifyingBackups && isAutoVerifying {
+                autoVerifyStop?.stop()
+                return CompanionCommandResult(requestID: request.id, status: .accepted, message: "Checksum check paused.")
+            }
+            return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Nothing is backing up.")
+
+        case .verifyChecksums:
+            if isSyncingBackups {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Wait for the current backup to finish.")
+            }
+            if isVerifyingBackups {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "Checksum check is already running.")
+            }
+            let connected = backupStatuses.filter(\.isConnected)
+            guard !connected.isEmpty else {
+                return CompanionCommandResult(requestID: request.id, status: .unavailable, message: "No backup drives connected.")
+            }
+            verifyBackupsWithHash()
+            let names = connected.map(\.destination.volumeName).joined(separator: ", ")
+            return CompanionCommandResult(requestID: request.id, status: .accepted, message: "Comparing checksums on \(names).")
+
+        case .refresh:
+            await refreshBackups(verifyHash: false)
+            return CompanionCommandResult(requestID: request.id, status: .accepted, message: "Up to date.")
+        }
     }
 
 }

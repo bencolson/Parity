@@ -30,17 +30,18 @@ struct PairingTests {
         }
     }
 
-    @Test("Both sides derive the same keys, and only from the right code")
+    @Test("Both sides build matching channels, and only from the right code")
     func keyAgreement() throws {
         let mac = CompanionKeyPair(), phone = CompanionKeyPair()
         let invitation = PairingInvitation.make(macID: macID, macName: "Cart A", macKey: mac, role: .controller, now: now)
         let request = PairingRequest.make(for: invitation, deviceID: deviceID, deviceName: "Ben's iPhone", deviceKey: phone)
         try request.verify(against: invitation, now: now)
 
-        let phoneKeys = try CompanionChannelKeys.forDevice(deviceKey: phone, deviceID: deviceID, invitation: invitation)
-        let macKeys = try CompanionChannelKeys.forMac(macKey: mac, request: request, invitation: invitation)
-        #expect(phoneKeys.rawRepresentation == macKeys.rawRepresentation)
-        #expect(phoneKeys.macToDevice != phoneKeys.deviceToMac)
+        let phoneSide = try CompanionChannel.forDevice(deviceKey: phone, deviceID: deviceID, invitation: invitation)
+        let macSide = try CompanionChannel.forMac(macKey: mac, request: request, invitation: invitation)
+        #expect(phoneSide.relayToken == macSide.relayToken)
+        #expect(phoneSide.peerPublicKey.rawRepresentation == mac.publicKey)
+        #expect(macSide.peerPublicKey.rawRepresentation == phone.publicKey)
 
         // Someone who never saw the code can't produce a valid proof.
         var forged = request
@@ -50,17 +51,31 @@ struct PairingTests {
         let other = PairingInvitation.make(macID: macID, macName: "Cart A", macKey: mac, role: .controller, now: now)
         #expect(throws: CompanionError.invalidProof) { try request.verify(against: other, now: now) }
 
-        // Keys survive the Keychain round trip.
-        let restored = try CompanionChannelKeys(rawRepresentation: phoneKeys.rawRepresentation)
-        #expect(restored.rawRepresentation == phoneKeys.rawRepresentation)
+        // The channel survives the Keychain round trip.
+        let restored = try CompanionChannel(ownKey: phone, stored: phoneSide.storedSecrets)
+        #expect(restored.storedSecrets == phoneSide.storedSecrets)
+        let sealed = try macSide.seal(CompanionCommandRequest(command: .refresh), kind: .command, sender: macID, recipient: deviceID, counter: 1)
+        #expect(try restored.open(sealed, as: CompanionCommandRequest.self).command == .refresh)
     }
 }
 
 @Suite("Envelopes")
 struct EnvelopeTests {
     let mac = UUID(), phone = UUID()
-    let key = SymmetricKey(size: .bits256)
     let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    /// A Mac and a phone paired through one invitation, plus a stranger who wasn't.
+    private func pairing() throws -> (mac: CompanionChannel, phone: CompanionChannel, stranger: CompanionChannel) {
+        let macKey = CompanionKeyPair(), phoneKey = CompanionKeyPair()
+        let invitation = PairingInvitation.make(macID: mac, macName: "Cart A", macKey: macKey, role: .controller, now: now)
+        let request = PairingRequest.make(for: invitation, deviceID: phone, deviceName: "iPhone", deviceKey: phoneKey)
+        let macSide = try CompanionChannel.forMac(macKey: macKey, request: request, invitation: invitation)
+        let phoneSide = try CompanionChannel.forDevice(deviceKey: phoneKey, deviceID: phone, invitation: invitation)
+        // Same Mac public key, but a different QR code (so a different pre-shared key).
+        let otherCode = PairingInvitation.make(macID: mac, macName: "Cart A", macKey: macKey, role: .controller, now: now)
+        let stranger = try CompanionChannel.forDevice(deviceKey: CompanionKeyPair(), deviceID: phone, invitation: otherCode)
+        return (macSide, phoneSide, stranger)
+    }
 
     private func sampleSnapshot() -> CompanionSnapshot {
         CompanionSnapshot(
@@ -72,46 +87,61 @@ struct EnvelopeTests {
         )
     }
 
-    @Test("A sealed snapshot opens to the same value, and only with its key")
+    @Test("A sealed snapshot opens on the paired phone, and nowhere else")
     func roundTrip() throws {
+        let (macSide, phoneSide, stranger) = try pairing()
         let snapshot = sampleSnapshot()
-        let envelope = try CompanionEnvelope.seal(snapshot, kind: .snapshot, sender: mac, recipient: phone, counter: 1, key: key, now: now)
+        let envelope = try macSide.seal(snapshot, kind: .snapshot, sender: mac, recipient: phone, counter: 1, now: now)
+        #expect(envelope.version == 2 && envelope.encapsulatedKey.count == 32)
         let wire = try envelope.encoded()
         let received = try CompanionEnvelope.decode(wire)
-        #expect(try received.open(CompanionSnapshot.self, key: key) == snapshot)
+        #expect(try phoneSide.open(received, as: CompanionSnapshot.self) == snapshot)
         // The session name never appears in what travels.
         #expect(String(decoding: wire, as: UTF8.self).contains("Lookbook") == false)
-        #expect(throws: CompanionError.authenticationFailed) {
-            try received.open(CompanionSnapshot.self, key: SymmetricKey(size: .bits256))
-        }
+        // Not with another pairing's keys, and not by the sender itself.
+        #expect(throws: CompanionError.authenticationFailed) { try stranger.open(received, as: CompanionSnapshot.self) }
+        #expect(throws: CompanionError.authenticationFailed) { try macSide.open(received, as: CompanionSnapshot.self) }
+    }
+
+    @Test("Only the paired phone can send the Mac a command")
+    func senderIsAuthenticated() throws {
+        let (macSide, phoneSide, stranger) = try pairing()
+        let real = try phoneSide.seal(CompanionCommandRequest(command: .syncNow), kind: .command, sender: phone, recipient: mac, counter: 1)
+        #expect(try macSide.open(real, as: CompanionCommandRequest.self).command == .syncNow)
+        // Someone who knows the Mac's public key, but not the pairing, can't forge one.
+        let forged = try stranger.seal(CompanionCommandRequest(command: .syncNow), kind: .command, sender: phone, recipient: mac, counter: 2)
+        #expect(throws: CompanionError.authenticationFailed) { try macSide.open(forged, as: CompanionCommandRequest.self) }
     }
 
     @Test("Changing any header field breaks the envelope")
     func headerIsAuthenticated() throws {
-        let envelope = try CompanionEnvelope.seal(
+        let (macSide, phoneSide, _) = try pairing()
+        let envelope = try phoneSide.seal(
             CompanionCommandRequest(command: .syncNow, issuedAt: now), kind: .command,
-            sender: phone, recipient: mac, counter: 7, key: key, now: now
+            sender: phone, recipient: mac, counter: 7, now: now
         )
-        var tampered = [envelope, envelope, envelope, envelope, envelope]
+        var tampered = [envelope, envelope, envelope, envelope, envelope, envelope]
         tampered[0].kind = .alert
         tampered[1].sender = UUID()
         tampered[2].recipient = UUID()
         tampered[3].counter = 8
         tampered[4].sentAt += 1
+        tampered[5].encapsulatedKey[0] ^= 0x01
         for t in tampered {
-            #expect(throws: CompanionError.authenticationFailed) { try t.open(CompanionCommandRequest.self, key: key) }
+            #expect(throws: CompanionError.authenticationFailed) { try macSide.open(t, as: CompanionCommandRequest.self) }
         }
         var flipped = envelope
         flipped.sealed[flipped.sealed.count / 2] ^= 0x01
-        #expect(throws: CompanionError.authenticationFailed) { try flipped.open(CompanionCommandRequest.self, key: key) }
+        #expect(throws: CompanionError.authenticationFailed) { try macSide.open(flipped, as: CompanionCommandRequest.self) }
     }
 
     @Test("Replays, misdirected and stale commands are refused")
     func replayGuard() throws {
+        let (_, phoneSide, _) = try pairing()
         var guardian = CompanionReplayGuard()
         func command(_ counter: UInt64, sentAt: Date, to recipient: UUID? = nil) throws -> CompanionEnvelope {
-            try CompanionEnvelope.seal(CompanionCommandRequest(command: .pauseBackups), kind: .command,
-                                       sender: phone, recipient: recipient ?? mac, counter: counter, key: key, now: sentAt)
+            try phoneSide.seal(CompanionCommandRequest(command: .pauseBackups), kind: .command,
+                               sender: phone, recipient: recipient ?? mac, counter: counter, now: sentAt)
         }
         let first = try command(10, sentAt: now)
         try guardian.accept(first, recipient: mac, requireFresh: true, now: now)

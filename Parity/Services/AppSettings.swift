@@ -5,7 +5,19 @@ import ParityCore
 /// User preferences, persisted in UserDefaults.
 @MainActor @Observable
 final class AppSettings {
-    private let d = UserDefaults.standard
+    private let d = AppSettings.store
+
+    /// Where preferences live. Debug builds can use a separate suite (`PARITY_DEFAULTS_SUITE`) so a
+    /// test run never touches real settings; launch arguments still override it as usual.
+    // UserDefaults is thread-safe; Swift just can't see that.
+    nonisolated(unsafe) static let store: UserDefaults = {
+        #if DEBUG
+        if let suite = ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"], let isolated = UserDefaults(suiteName: suite) {
+            return isolated
+        }
+        #endif
+        return .standard
+    }()
 
     var projectRoots: [URL] {
         didSet { d.set(projectRoots.map(\.path), forKey: "projectRoots") }
@@ -57,6 +69,8 @@ final class AppSettings {
     var playAlertSounds: Bool { didSet { d.set(playAlertSounds, forKey: "playAlertSounds") } }
     /// Opt in to Sparkle pre-release beta updates via the separate beta appcast feed.
     var receiveBetaUpdates: Bool { didSet { d.set(receiveBetaUpdates, forKey: "receiveBetaUpdates") } }
+    /// Advertise this Mac on the local network for paired Parity Squawk iOS/iPadOS devices.
+    var squawkEnabled: Bool { didSet { d.set(squawkEnabled, forKey: "squawkEnabled") } }
 
     /// How backups added from now on are used: empty asks each time, otherwise a `BackupSyncMode` raw value.
     var newBackupMode: String { didSet { d.set(newBackupMode, forKey: "newBackupMode") } }
@@ -130,6 +144,7 @@ final class AppSettings {
             "notify": true,
             "playAlertSounds": true,
             "receiveBetaUpdates": false,
+            "squawkEnabled": true,
         ])
         projectRoots = (d.stringArray(forKey: "projectRoots") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         followCaptureOne = d.bool(forKey: "followCaptureOne")
@@ -156,6 +171,7 @@ final class AppSettings {
         notify = d.bool(forKey: "notify")
         playAlertSounds = d.bool(forKey: "playAlertSounds")
         receiveBetaUpdates = d.bool(forKey: "receiveBetaUpdates")
+        squawkEnabled = d.bool(forKey: "squawkEnabled")
         newBackupMode = d.string(forKey: "newBackupMode") ?? ""
         smallFileLimitKB = d.integer(forKey: "smallFileLimitKB")
         smallFileWorkers = d.integer(forKey: "smallFileWorkers")
@@ -183,6 +199,10 @@ final class AppSettings {
     private static func migrateLegacyPreferencesIfNeeded(into target: UserDefaults) {
         let markerKey = "didMigrateFromLegacyBundleID"
         guard !target.bool(forKey: markerKey) else { return }
+        #if DEBUG
+        // An isolated test run starts from defaults, not a copy of the real legacy settings.
+        if ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil { return }
+        #endif
         defer { target.set(true, forKey: markerKey) }
         guard Bundle.main.bundleIdentifier != "com.bencolson.Parity",
               let legacy = UserDefaults(suiteName: "com.bencolson.Parity") else { return }
@@ -193,7 +213,7 @@ final class AppSettings {
             "archiveReplacedBackupFiles", "includeCaptureOneCaches", "syncBackupsSimultaneously",
             "keepTransferLogsOnBackups", "suggestPatternBackups", "offerFreshDrives",
             "freshDriveMinimumGB", "allowCardDeletion", "hashBeforeDelete", "regeneratePreviews",
-            "sendDiagnostics", "notify", "playAlertSounds", "receiveBetaUpdates",
+            "sendDiagnostics", "notify", "playAlertSounds", "receiveBetaUpdates", "squawkEnabled",
             "newBackupMode", "smallFileLimitKB", "smallFileWorkers", "smallFileBatch",
             "largeFileBlockMB", "largeFileVerifyOrder", "backupDestinations",
             "dismissedBackupSuggestions", "didFirstLaunch",
