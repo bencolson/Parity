@@ -26,3 +26,22 @@ jobs:
           xcodebuild -project Parity.xcodeproj -scheme ParityiOS -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd-ios \
             CODE_SIGNING_ALLOWED=NO build
+
+  relay:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Check & typecheck
+        run: npm run check
+      - name: Relay tests
+        run: npx vp test run

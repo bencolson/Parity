@@ -87,9 +87,9 @@ final class CompanionStore {
             guard let self, let idx = self.macs.firstIndex(where: { $0.id == macID }),
                   self.macs[idx].pendingRequest != nil else { return }
             self.toast = Toast(text: error, tone: .problem)
-            self.macs[idx].pendingRequest = nil
-            self.macs[idx].pendingRelayToken = nil
-            self.save()
+            // Drop the rejected pairing and its unused Keychain channel so we don't open a dead
+            // channel relay room for a Mac that refused us.
+            self.remove(self.macs[idx])
         }
         client.onSnapshot = { [weak self] macID, snapshot in
             guard let self else { return }

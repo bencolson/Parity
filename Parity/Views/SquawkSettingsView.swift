@@ -82,7 +82,7 @@ struct SquawkSettingsView: View {
                 Text("Paired Devices")
             } footer: {
                 if !server.pairedDevices.isEmpty {
-                    Text("Removing a device immediately disconnects it and deletes its encryption keys from this Mac’s Keychain.")
+                    Text("Removing a device immediately disconnects it and deletes its encryption keys from this Mac’s Keychain. To change a device’s role, remove it and pair it again.")
                 }
             }
         }
@@ -209,16 +209,9 @@ struct SquawkSettingsView: View {
                 }
             }
             Spacer(minLength: 8)
-            Picker("", selection: Binding(
-                get: { device.role },
-                set: { server.updateRole(for: device.id, to: $0) }
-            )) {
-                Text("Controller").tag(CompanionRole.controller)
-                Text("Viewer").tag(CompanionRole.viewer)
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(width: 108)
+            Text(device.role.displayName)
+                .font(.callout)
+                .foregroundStyle(.secondary)
             Button {
                 server.revokeDevice(device.id)
                 onLayoutChange?()

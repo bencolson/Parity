@@ -21,7 +21,10 @@ async function connect(side: "mac" | "device", tok: string, path = "/v1/connect"
 	const inbox: string[] = [];
 	const waiters: ((m: string) => void)[] = [];
 	ws.addEventListener("message", (event) => {
-		const text = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data as ArrayBuffer);
+		const text =
+			typeof event.data === "string"
+				? event.data
+				: new TextDecoder().decode(event.data as ArrayBuffer);
 		const waiter = waiters.shift();
 		if (waiter) waiter(text);
 		else inbox.push(text);
@@ -68,14 +71,22 @@ describe("relay front door", () => {
 		expect((await SELF.fetch("https://relay.test/nope")).status).toBe(404);
 		expect((await SELF.fetch("https://relay.test/v1/connect?side=mac")).status).toBe(426);
 		const upgrade = { Upgrade: "websocket" };
-		expect((await SELF.fetch("https://relay.test/v1/connect?side=mac", { headers: upgrade })).status).toBe(401);
 		expect(
-			(await SELF.fetch("https://relay.test/v1/connect?side=mac", { headers: { ...upgrade, Authorization: "Bearer short" } }))
-				.status,
+			(await SELF.fetch("https://relay.test/v1/connect?side=mac", { headers: upgrade })).status,
 		).toBe(401);
 		expect(
-			(await SELF.fetch("https://relay.test/v1/connect?side=phone", { headers: { ...upgrade, Authorization: `Bearer ${token("a")}` } }))
-				.status,
+			(
+				await SELF.fetch("https://relay.test/v1/connect?side=mac", {
+					headers: { ...upgrade, Authorization: "Bearer short" },
+				})
+			).status,
+		).toBe(401);
+		expect(
+			(
+				await SELF.fetch("https://relay.test/v1/connect?side=phone", {
+					headers: { ...upgrade, Authorization: `Bearer ${token("a")}` },
+				})
+			).status,
 		).toBe(400);
 	});
 });
@@ -146,11 +157,15 @@ describe("channel rooms", () => {
 		expect((await phone.closed).code).toBe(1008);
 	});
 
-	it("replaces an older connection from the same side", async () => {
+	it("replaces an older connection from the same side and delivers to the new one", async () => {
 		const tok = token("g");
 		const first = await connect("mac", tok);
-		await connect("mac", tok);
+		const second = await connect("mac", tok);
 		expect((await first.closed).code).toBe(4000);
+
+		const phone = await connect("device", tok);
+		phone.ws.send(envelope("command", 1));
+		expect(await second.next()).toBe(envelope("command", 1));
 	});
 });
 

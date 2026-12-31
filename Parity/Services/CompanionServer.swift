@@ -342,15 +342,6 @@ final class CompanionServer {
         stopPairingRelay(after: 3)
     }
 
-    func updateRole(for deviceID: UUID, to role: CompanionRole) {
-        guard let idx = pairedDevices.firstIndex(where: { $0.id == deviceID }) else { return }
-        pairedDevices[idx].role = role
-        savePairedDevices()
-        for client in activeConnections.values where client.deviceID == deviceID {
-            client.send(.pairAck(PairingAck(accepted: true, macName: macName, role: role)))
-        }
-    }
-
     func revokeDevice(_ deviceID: UUID) {
         pairedDevices.removeAll { $0.id == deviceID }
         savePairedDevices()

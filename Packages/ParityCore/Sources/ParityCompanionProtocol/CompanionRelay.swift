@@ -38,7 +38,12 @@ public enum CompanionRelay {
 
     /// TLS, then a WebSocket that presents the room's token.
     public static func parameters(token: Data) -> NWParameters {
-        let params = NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options())
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 60
+        tcp.keepaliveInterval = 15
+        tcp.keepaliveCount = 4
+        let params = NWParameters(tls: NWProtocolTLS.Options(), tcp: tcp)
         let ws = NWProtocolWebSocket.Options()
         ws.autoReplyPing = true
         ws.maximumMessageSize = CompanionBonjour.maxMessageBytes
@@ -85,7 +90,13 @@ public final class CompanionRelayLink {
     private var generation = 0
     private var attempts = 0
     private var retryTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var stopped = true
+
+    /// Periodic WebSocket ping keeps NAT mappings open and catches silent half-open drops.
+    /// Cloudflare answers RFC 6455 ping control frames at the edge without waking the room.
+    private static let pingInterval: TimeInterval = 45
+    private static let pongTimeout: TimeInterval = 15
 
     public init?(host: String, room: CompanionRelay.Room, side: CompanionRelay.Side, token: Data,
                  queue: DispatchQueue = DispatchQueue(label: "com.paritycapture.parity.squawk-relay", qos: .utility)) {
@@ -108,6 +119,8 @@ public final class CompanionRelayLink {
         stopped = true
         retryTask?.cancel()
         retryTask = nil
+        pingTask?.cancel()
+        pingTask = nil
         generation += 1
         connection?.cancel()
         connection = nil
@@ -134,6 +147,7 @@ public final class CompanionRelayLink {
                 case .ready:
                     self.attempts = 0
                     self.setConnected(true)
+                    self.startKeepalive(on: c, generation: gen)
                     self.receiveNext(on: c, generation: gen)
                 case .waiting(let error):
                     Self.logger.notice("Squawk relay \(self.room.rawValue, privacy: .public) waiting: \(error.localizedDescription, privacy: .public)")
@@ -183,6 +197,8 @@ public final class CompanionRelayLink {
         // Move on a generation first, so the cancelled connection's own callbacks are ignored.
         generation += 1
         let retryGen = generation
+        pingTask?.cancel()
+        pingTask = nil
         connection?.cancel()
         connection = nil
         setConnected(false)
@@ -196,6 +212,52 @@ public final class CompanionRelayLink {
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled, !self.stopped, self.generation == retryGen else { return }
             self.connect()
+        }
+    }
+
+    private func startKeepalive(on c: NWConnection, generation gen: Int) {
+        pingTask?.cancel()
+        pingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.pingInterval))
+                guard let self, !Task.isCancelled, self.generation == gen else { return }
+                let alive = await self.sendPing(on: c)
+                guard !Task.isCancelled, self.generation == gen else { return }
+                if !alive {
+                    Self.logger.notice("Squawk relay \(self.room.rawValue, privacy: .public) keepalive timed out")
+                    self.dropped(gen)
+                    return
+                }
+            }
+        }
+    }
+
+    private func sendPing(on c: NWConnection) async -> Bool {
+        let queue = self.queue
+        return await withCheckedContinuation { cont in
+            final class Once: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func finish(_ value: Bool, _ cont: CheckedContinuation<Bool, Never>) {
+                    lock.lock()
+                    let shouldResume = !resumed
+                    resumed = true
+                    lock.unlock()
+                    if shouldResume { cont.resume(returning: value) }
+                }
+            }
+            let once = Once()
+            let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
+            ping.setPongHandler(queue) { error in
+                once.finish(error == nil, cont)
+            }
+            let context = NWConnection.ContentContext(identifier: "parity-ping", metadata: [ping])
+            c.send(content: Data(), contentContext: context, isComplete: true, completion: .contentProcessed { error in
+                if error != nil { once.finish(false, cont) }
+            })
+            queue.asyncAfter(deadline: .now() + Self.pongTimeout) {
+                once.finish(false, cont)
+            }
         }
     }
 

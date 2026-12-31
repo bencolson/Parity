@@ -86,7 +86,7 @@ export class PairingRoom extends DurableObject {
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
-		ctx.blockConcurrencyWhile(async () => this.queueTable());
+		void ctx.blockConcurrencyWhile(async () => this.queueTable());
 	}
 
 	/** The queue table, created if this room has none (it's new, or its storage was cleared). */
@@ -109,7 +109,8 @@ export class PairingRoom extends DurableObject {
 		const side = request.headers.get("X-Parity-Side");
 		if (side !== "mac" && side !== "device") return new Response("Unknown side\n", { status: 400 });
 		const room = request.headers.get("X-Parity-Room");
-		if (room !== "channel" && room !== "pairing") return new Response("Unknown room\n", { status: 400 });
+		if (room !== "channel" && room !== "pairing")
+			return new Response("Unknown room\n", { status: 400 });
 
 		// One connection per side: a reconnect replaces the old one.
 		for (const old of this.ctx.getWebSockets(side)) {
@@ -120,7 +121,12 @@ export class PairingRoom extends DurableObject {
 
 		const [client, server] = Object.values(new WebSocketPair());
 		this.ctx.acceptWebSocket(server, [side]);
-		server.serializeAttachment({ side, room, windowStart: Date.now(), count: 0 } satisfies Attachment);
+		server.serializeAttachment({
+			side,
+			room,
+			windowStart: Date.now(),
+			count: 0,
+		} satisfies Attachment);
 		this.deliverQueued(server, side);
 		return new Response(null, { status: 101, webSocket: client });
 	}
@@ -139,7 +145,10 @@ export class PairingRoom extends DurableObject {
 			return;
 		}
 
-		const bytes = typeof message === "string" ? new TextEncoder().encode(message).byteLength : message.byteLength;
+		const bytes =
+			typeof message === "string"
+				? new TextEncoder().encode(message).byteLength
+				: message.byteLength;
 		if (bytes > MAX_MESSAGE_BYTES) {
 			ws.close(1009, "Message too large");
 			return;
@@ -156,7 +165,11 @@ export class PairingRoom extends DurableObject {
 		}
 
 		const to = otherSide(attachment.side);
-		const peer = this.ctx.getWebSockets(to)[0];
+		// Pick the newest open socket: an older socket that was just replaced with close(4000) may
+		// still be in CLOSING while its close handshake finishes.
+		const peer = this.ctx
+			.getWebSockets(to)
+			.findLast((socket) => socket.readyState === WebSocket.READY_STATE_OPEN);
 		if (peer) {
 			try {
 				peer.send(message);
@@ -177,20 +190,44 @@ export class PairingRoom extends DurableObject {
 	async alarm() {
 		const sql = this.queueTable();
 		sql.exec("DELETE FROM queue WHERE expires_at <= ?", Date.now());
-		const next = sql.exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM queue").one().next;
+		const next = sql
+			.exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM queue")
+			.one().next;
 		if (next === null) {
-			// Nothing waiting: drop the room's storage entirely. The table comes back on next use.
-			await this.ctx.storage.deleteAll();
-			this.hasSchema = false;
+			// Nothing waiting: drop the room's storage entirely. Hold incoming traffic across the
+			// recheck and deleteAll() so a newly queued message can't race with wiping the table.
+			await this.ctx.blockConcurrencyWhile(async () => {
+				const stillNext = this.queueTable()
+					.exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM queue")
+					.one().next;
+				if (stillNext === null) {
+					this.hasSchema = false;
+					await this.ctx.storage.deleteAll();
+				} else {
+					await this.ctx.storage.setAlarm(stillNext);
+				}
+			});
 		} else {
 			await this.ctx.storage.setAlarm(next);
 		}
 	}
 
-	private async enqueue(to: Side, kind: string, body: string, expiresAt: number, latestOnly: boolean) {
+	private async enqueue(
+		to: Side,
+		kind: string,
+		body: string,
+		expiresAt: number,
+		latestOnly: boolean,
+	) {
 		const sql = this.queueTable();
 		if (latestOnly) sql.exec("DELETE FROM queue WHERE to_side = ? AND kind = ?", to, kind);
-		sql.exec("INSERT INTO queue (to_side, kind, expires_at, body) VALUES (?, ?, ?, ?)", to, kind, expiresAt, body);
+		sql.exec(
+			"INSERT INTO queue (to_side, kind, expires_at, body) VALUES (?, ?, ?, ?)",
+			to,
+			kind,
+			expiresAt,
+			body,
+		);
 		// Keep the newest messages if the queue overflows.
 		sql.exec(
 			`DELETE FROM queue WHERE to_side = ? AND id NOT IN (
@@ -223,7 +260,8 @@ export class PairingRoom extends DurableObject {
 			}
 			delivered = row.id;
 		}
-		if (delivered !== null) sql.exec("DELETE FROM queue WHERE to_side = ? AND id <= ?", side, delivered);
+		if (delivered !== null)
+			sql.exec("DELETE FROM queue WHERE to_side = ? AND id <= ?", side, delivered);
 	}
 }
 
@@ -250,8 +288,14 @@ function messageKind(text: string, room: RoomKind): string | null {
 			pairAck?: unknown;
 		};
 		if (room === "pairing") {
-			if (message.type === "pair" && typeof message.pair === "object" && message.pair !== null) return "pair";
-			if (message.type === "pairAck" && typeof message.pairAck === "object" && message.pairAck !== null) return "pairAck";
+			if (message.type === "pair" && typeof message.pair === "object" && message.pair !== null)
+				return "pair";
+			if (
+				message.type === "pairAck" &&
+				typeof message.pairAck === "object" &&
+				message.pairAck !== null
+			)
+				return "pairAck";
 			return null;
 		}
 		if (message.type !== "envelope" || typeof message.envelope?.sealed !== "string") return null;
