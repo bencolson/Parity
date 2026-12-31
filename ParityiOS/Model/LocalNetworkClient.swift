@@ -142,6 +142,7 @@ final class LocalNetworkClient {
         }
         b.browseResultsChangedHandler = { [weak self] results, _ in
             var discovered: [UUID: NWEndpoint] = [:]
+            Self.logger.notice("Squawk sees \(results.count, privacy: .public) Parity Mac(s) on the network")
             for result in results {
                 if case .bonjour(let txt) = result.metadata,
                    let rawID = txt[CompanionBonjour.macIDKey],
@@ -195,6 +196,7 @@ final class LocalNetworkClient {
         reconnectTasks[macID]?.cancel()
         reconnectTasks[macID] = nil
 
+        Self.logger.notice("Squawk connecting to \(String(describing: endpoint), privacy: .public)")
         let connection = NWConnection(to: endpoint, using: CompanionWebSocket.parameters())
         let session = PeerSession(macID: macID, endpoint: endpoint, connection: connection)
         let sessionID = session.id
@@ -205,11 +207,17 @@ final class LocalNetworkClient {
                 guard let self, let live = self.sessions[macID], live.id == sessionID else { return }
                 switch state {
                 case .ready:
+                    Self.logger.notice("Squawk connected")
                     live.isReady = true
                     self.performHandshake(for: live)
                     self.receiveNext(macID: macID, sessionID: sessionID, connection: connection)
-                case .failed, .cancelled:
+                case .failed(let error):
+                    Self.logger.notice("Squawk connection failed: \(error.localizedDescription, privacy: .public)")
                     self.handleDisconnect(macID: macID, sessionID: sessionID)
+                case .cancelled:
+                    self.handleDisconnect(macID: macID, sessionID: sessionID)
+                case .waiting(let error):
+                    Self.logger.notice("Squawk connection waiting: \(error.localizedDescription, privacy: .public)")
                 default:
                     break
                 }
