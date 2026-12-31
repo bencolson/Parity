@@ -13,7 +13,7 @@ struct SettingsSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 36) {
-                    SectionBlock(index: 1, title: "Macs") {
+                    SectionBlock(title: "Macs") {
                         Panel(padding: 0) {
                             ForEach(Array(store.macs.enumerated()), id: \.element.id) { index, mac in
                                 if index > 0 { Hairline().padding(.leading, 14) }
@@ -26,7 +26,7 @@ struct SettingsSheet: View {
                         }
                     }
 
-                    SectionBlock(index: 2, title: "Alerts") {
+                    SectionBlock(title: "Alerts") {
                         if notificationsAllowed == false {
                             // Once refused, iOS won't ask again, so the button goes to the Settings app.
                             Text("Notifications are off for Parity Squawk, so alerts from the Mac won't reach you.")
@@ -65,7 +65,7 @@ struct SettingsSheet: View {
                             .font(.inter(13)).foregroundStyle(Theme.textFaint)
                     }
 
-                    SectionBlock(index: 3, title: "About") {
+                    SectionBlock(title: "About") {
                         VStack(alignment: .leading, spacing: 10) {
                             Readout(parts: ["Version " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–"),
                                             "GPL-3.0"])

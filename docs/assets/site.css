@@ -277,8 +277,6 @@ h1 span, h2 span { color: var(--text-dim); }
   list-style: none;
   display: grid;
   gap: 36px;
-  padding-top: 28px;
-  border-top: 1px solid var(--line);
 }
 .columns h2 { font-size: 20px; letter-spacing: -0.015em; }
 .columns p {
@@ -290,7 +288,6 @@ h1 span, h2 span { color: var(--text-dim); }
   .columns {
     grid-template-columns: 1fr 1fr;
     column-gap: 64px;
-    padding-top: 36px;
   }
 }
 
@@ -299,8 +296,6 @@ h1 span, h2 span { color: var(--text-dim); }
 
 /* 02: verification statement */
 .statement {
-  padding-top: 28px;
-  border-top: 1px solid var(--line);
   display: grid;
   gap: 20px;
   max-width: 62ch;
@@ -312,21 +307,15 @@ h1 span, h2 span { color: var(--text-dim); }
   letter-spacing: -0.01em;
 }
 .statement p + p { color: var(--text-dim); }
-@media (min-width: 900px) {
-  .statement { padding-top: 36px; }
-}
 
 /* 03: install */
 .install-grid {
-  padding-top: 28px;
-  border-top: 1px solid var(--line);
   display: grid;
   gap: 24px;
 }
 .install-cta .cta { margin-top: 0; }
 @media (min-width: 900px) {
   .install-grid {
-    padding-top: 36px;
     grid-template-columns: 1fr auto;
     align-items: end;
     column-gap: 48px;
@@ -335,8 +324,6 @@ h1 span, h2 span { color: var(--text-dim); }
 
 /* 04: other tools */
 .notes-copy {
-  padding-top: 28px;
-  border-top: 1px solid var(--line);
   display: grid;
   gap: 14px;
   max-width: 56ch;
@@ -351,9 +338,6 @@ h1 span, h2 span { color: var(--text-dim); }
   transition: text-decoration-color var(--ease);
 }
 .notes-copy a:hover { text-decoration-color: var(--text); }
-@media (min-width: 900px) {
-  .notes-copy { padding-top: 36px; }
-}
 
 /* footer */
 .foot {
