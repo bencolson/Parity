@@ -2339,6 +2339,48 @@ final class AppModel {
         Task { await refreshBackups(verifyHash: true) }
     }
 
+    // MARK: Reset
+
+    /// Asks first, then forgets every backup destination and the Capture One sessions Parity is
+    /// following. Nothing on disk changes: sessions, cards and backup drives are left exactly as they are.
+    func confirmAndReset() {
+        guard !isSyncingBackups else {
+            Self.showBackupAlert("A backup is running", "Pause or finish the backup before resetting Parity.")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Reset Parity?"
+        alert.informativeText = "Parity forgets all its backup destinations and the Capture One sessions it's following, so you can start fresh. Nothing is deleted from your sessions, cards or backup drives, and your settings stay as they are."
+        let resetButton = alert.addButton(withTitle: "Reset")
+        resetButton.hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        reset()
+    }
+
+    /// Forgets backup destinations (with their stored checksums and resume records), dismissed backup
+    /// suggestions, added project folders and the followed Capture One session. Settings are kept.
+    func reset() {
+        if isAutoVerifying { autoVerifyStop?.stop() }
+        let destinations = settings.backupDestinations
+        for dest in destinations { store?.removeBackupHashes(destinationID: dest.id) }
+        settings.backupDestinations = []
+        settings.dismissedBackupSuggestions = []
+        settings.projectRoots = []
+        c1Session = nil
+        backupStatuses = []
+        backupSuggestions = []
+        pendingBackupPlans = [:]
+        backupSyncResults = [:]
+        AuditLog(directory: Self.supportDirectory).append(.init(
+            action: "reset",
+            note: "forgot \(destinations.count) backup destination\(destinations.count == 1 ? "" : "s") and the followed sessions; nothing on disk changed"
+        ))
+        Task { await rescanProject() }
+    }
+
     // MARK: Wrap Report & Finder Helpers
 
     /// Whether there is anything to report: frames in the session, or a backup of it.

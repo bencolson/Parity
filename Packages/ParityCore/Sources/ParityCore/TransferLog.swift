@@ -125,6 +125,7 @@ public enum TransferLog {
         case "delete-unmatched-from-card": return "Deleted unmatched file from card"
         case "preview-cache-clear": return "Cleared Capture One previews"
         case "skipVerification": return "Skipped card verification"
+        case "reset": return "Reset Parity"
         case "skipCardChecks": return "Turned off card verification for session"
         case "restoreCardChecks": return "Turned on card verification for session"
         case "restoreSkippedVerification": return "Reset skipped cards"
