@@ -1,5 +1,6 @@
 import ParityCompanionProtocol
 import SwiftUI
+import UIKit
 
 /// The selected Mac at a glance: the same sections as the Mac's menu (card, backups, timeline),
 /// laid out like the site.
