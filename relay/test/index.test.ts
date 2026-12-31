@@ -1,4 +1,5 @@
-import { SELF } from "cloudflare:test";
+import { runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vite-plus/test";
 
 // A relay token is base64url for 32 bytes: 43 characters, no padding.
@@ -101,6 +102,29 @@ describe("channel rooms", () => {
 		expect(await phone.next()).toBe(envelope("alert", 2));
 		expect(await phone.next()).toBe(envelope("snapshot", 3));
 		await expect(phone.next(200)).rejects.toThrow();
+	});
+
+	it("still queues after the cleanup alarm has cleared an empty room's storage", async () => {
+		const tok = token("q");
+		const mac = await connect("mac", tok);
+		mac.ws.send(envelope("alert", 1));
+		await new Promise((r) => setTimeout(r, 100));
+		// The phone collects it, leaving the queue empty with the alarm still set.
+		const phone = await connect("device", tok);
+		expect(await phone.next()).toBe(envelope("alert", 1));
+		phone.ws.close(1000, "away");
+		await phone.closed;
+
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tok));
+		const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+		const room = exports.PairingRoom.getByName(`channel:${hash}`);
+		expect(await runDurableObjectAlarm(room)).toBe(true);
+
+		// The room is still in memory (the Mac is connected), but its table was dropped.
+		mac.ws.send(envelope("alert", 2));
+		await new Promise((r) => setTimeout(r, 100));
+		const back = await connect("device", tok);
+		expect(await back.next()).toBe(envelope("alert", 2));
 	});
 
 	it("keeps rooms apart: another token's phone gets nothing", async () => {

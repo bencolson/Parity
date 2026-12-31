@@ -81,17 +81,28 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 export class PairingRoom extends DurableObject {
+	/** False once `deleteAll()` has dropped the table, while this instance stays in memory. */
+	private hasSchema = false;
+
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
-		ctx.blockConcurrencyWhile(async () => {
-			ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS queue (
+		ctx.blockConcurrencyWhile(async () => this.queueTable());
+	}
+
+	/** The queue table, created if this room has none (it's new, or its storage was cleared). */
+	private queueTable(): SqlStorage {
+		const sql = this.ctx.storage.sql;
+		if (!this.hasSchema) {
+			sql.exec(`CREATE TABLE IF NOT EXISTS queue (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				to_side TEXT NOT NULL,
 				kind TEXT NOT NULL,
 				expires_at INTEGER NOT NULL,
 				body TEXT NOT NULL
 			)`);
-		});
+			this.hasSchema = true;
+		}
+		return sql;
 	}
 
 	async fetch(request: Request): Promise<Response> {
@@ -164,19 +175,20 @@ export class PairingRoom extends DurableObject {
 	}
 
 	async alarm() {
-		const sql = this.ctx.storage.sql;
+		const sql = this.queueTable();
 		sql.exec("DELETE FROM queue WHERE expires_at <= ?", Date.now());
 		const next = sql.exec<{ next: number | null }>("SELECT MIN(expires_at) AS next FROM queue").one().next;
 		if (next === null) {
-			// Nothing waiting: drop the room's storage entirely.
+			// Nothing waiting: drop the room's storage entirely. The table comes back on next use.
 			await this.ctx.storage.deleteAll();
+			this.hasSchema = false;
 		} else {
 			await this.ctx.storage.setAlarm(next);
 		}
 	}
 
 	private async enqueue(to: Side, kind: string, body: string, expiresAt: number, latestOnly: boolean) {
-		const sql = this.ctx.storage.sql;
+		const sql = this.queueTable();
 		if (latestOnly) sql.exec("DELETE FROM queue WHERE to_side = ? AND kind = ?", to, kind);
 		sql.exec("INSERT INTO queue (to_side, kind, expires_at, body) VALUES (?, ?, ?, ?)", to, kind, expiresAt, body);
 		// Keep the newest messages if the queue overflows.
@@ -193,7 +205,7 @@ export class PairingRoom extends DurableObject {
 	}
 
 	private deliverQueued(ws: WebSocket, side: Side) {
-		const sql = this.ctx.storage.sql;
+		const sql = this.queueTable();
 		const rows = sql
 			.exec<{ id: number; body: string }>(
 				"SELECT id, body FROM queue WHERE to_side = ? AND expires_at > ? ORDER BY id",
@@ -201,8 +213,17 @@ export class PairingRoom extends DurableObject {
 				Date.now(),
 			)
 			.toArray();
-		for (const row of rows) ws.send(row.body);
-		sql.exec("DELETE FROM queue WHERE to_side = ?", side);
+		// Forget only what was handed over: if a send fails, the rest stay for the next connection.
+		let delivered: number | null = null;
+		for (const row of rows) {
+			try {
+				ws.send(row.body);
+			} catch {
+				break;
+			}
+			delivered = row.id;
+		}
+		if (delivered !== null) sql.exec("DELETE FROM queue WHERE to_side = ? AND id <= ?", side, delivered);
 	}
 }
 
