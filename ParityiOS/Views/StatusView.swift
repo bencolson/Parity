@@ -505,6 +505,8 @@ private struct WaitingView: View {
                 .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
             Text("Parity on the Mac needs to be open, up to date, and on the same network the first time. After that it's reached through the encrypted relay from anywhere.")
                 .font(.inter(16)).foregroundStyle(Theme.textDim)
+                // A paragraph is hard to read across a whole iPad, so it keeps a line length.
+                .frame(maxWidth: Layout.readableWidth, alignment: .leading)
             Readout(parts: ["Paired " + mac.pairedAt.formatted(date: .abbreviated, time: .omitted), mac.role.displayName])
         }
         .padding(.top, 24)
