@@ -246,7 +246,7 @@ public final class ThroughputEstimator: @unchecked Sendable {
         lock.lock()
         guard timer == nil else { lock.unlock(); return }
         lastSampledAt = Date()
-        let q = DispatchQueue(label: "com.bencolson.parity.telemetry", qos: .utility)
+        let q = DispatchQueue(label: "com.paritycapture.parity.telemetry", qos: .utility)
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         t.setEventHandler { [weak self] in self?.tick() }
@@ -490,7 +490,7 @@ final class PipelinedVerifier: @unchecked Sendable {
             let thread = Thread { [self] in
                 runWorkerLoop()
             }
-            thread.name = "com.bencolson.parity.verify"
+            thread.name = "com.paritycapture.parity.verify"
             // Same priority as the copying thread that feeds it. macOS throttles disk I/O by priority, so a
             // lower one here starved read-back whenever this sync's own writes were in flight (45 MB/s
             // against 519 MB/s on a USB SSD), which then stalled the copy behind it.

@@ -1,6 +1,6 @@
 name: Parity
 options:
-  bundleIdPrefix: com.bencolson
+  bundleIdPrefix: com.paritycapture
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
@@ -48,7 +48,7 @@ targets:
         product: Sentry
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.bencolson.Parity
+        PRODUCT_BUNDLE_IDENTIFIER: com.paritycapture.Parity
         PRODUCT_NAME: Parity
         ASSETCATALOG_COMPILER_APPICON_NAME: Parity
         CODE_SIGN_ENTITLEMENTS: Parity/Parity.entitlements

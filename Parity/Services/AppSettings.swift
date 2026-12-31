@@ -104,6 +104,7 @@ final class AppSettings {
     }
 
     init() {
+        Self.migrateLegacyPreferencesIfNeeded(into: d)
         d.register(defaults: [
             "followCaptureOne": true,
             "proxyGracePeriod": 90.0,
@@ -175,5 +176,32 @@ final class AppSettings {
         guard !d.bool(forKey: "didFirstLaunch") else { return false }
         d.set(true, forKey: "didFirstLaunch")
         return true
+    }
+
+    /// Migrates preferences and configured backup destinations once from the legacy
+    /// `com.bencolson.Parity` bundle identifier into `com.paritycapture.Parity`.
+    private static func migrateLegacyPreferencesIfNeeded(into target: UserDefaults) {
+        let markerKey = "didMigrateFromLegacyBundleID"
+        guard !target.bool(forKey: markerKey) else { return }
+        defer { target.set(true, forKey: markerKey) }
+        guard Bundle.main.bundleIdentifier != "com.bencolson.Parity",
+              let legacy = UserDefaults(suiteName: "com.bencolson.Parity") else { return }
+        let keys = [
+            "projectRoots", "followCaptureOne", "proxyGracePeriod", "detectDroppedFrames",
+            "flagNonCR3Media", "recoverToNeighborFolder", "hashVerifyAll", "hashVerifyBackups",
+            "autoSyncBackups", "autoBackupIdleDelay", "archiveRemovedBackupFiles",
+            "archiveReplacedBackupFiles", "includeCaptureOneCaches", "syncBackupsSimultaneously",
+            "keepTransferLogsOnBackups", "suggestPatternBackups", "offerFreshDrives",
+            "freshDriveMinimumGB", "allowCardDeletion", "hashBeforeDelete", "regeneratePreviews",
+            "sendDiagnostics", "notify", "playAlertSounds", "receiveBetaUpdates",
+            "newBackupMode", "smallFileLimitKB", "smallFileWorkers", "smallFileBatch",
+            "largeFileBlockMB", "largeFileVerifyOrder", "backupDestinations",
+            "dismissedBackupSuggestions", "didFirstLaunch",
+        ]
+        for key in keys where target.object(forKey: key) == nil {
+            if let value = legacy.object(forKey: key) {
+                target.set(value, forKey: key)
+            }
+        }
     }
 }
