@@ -46,7 +46,7 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 - **Slow drive alerts.** Tells you when a backup drive drops below half its normal write speed for 30 seconds or more—typically an SSD's write cache filling up—and remembers each drive's usual speed so it also notices drives that are already slow when a backup starts.
 - **Transfer logs & wrap report.** Writes human-readable daily transfer logs for backup runs, and copies a concise wrap summary of card coverage, anomalies, and backup status to the clipboard—showing live progress and posting a notification when a long backup check finishes.
 
-> **Looking for a more customisable DIT backup tool?** Parity is focused on Capture One sessions and intentionally stays lightweight and opinionated. For more customisable or comprehensive backup and offload workflows (such as dedicated DIT work), I recommend [Mirror](https://mirror.fainimade.com/capture-one-backup/) or [OffShoot](https://hedge.co/products/offshoot).
+> **Looking for a more customisable DIT backup tool?** Parity is focused on Capture One sessions and intentionally stays lightweight and opinionated. For more customisable or comprehensive backup and offload workflows (such as dedicated DIT work), I recommend [Mirror](https://mirror.fainimade.com/capture-one-backup/) (Brian Faini) or [OffShoot](https://hedge.co/products/offshoot).
 
 ## Parity Squawk for iPhone & iPad
 
@@ -60,10 +60,12 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 
 Pairing with the Mac arrives in a coming Parity update. Until then the app runs on a built-in demo. Progress is tracked in [#105](https://github.com/bencolson/Parity/issues/105).
 
-## Verification & Privacy
+## Verification, Safety & Privacy
+
+Built with assistance from coding agents, directed, reviewed, and shot-tested by a working digital tech, DIT, and software developer. See [SAFETY.md](SAFETY.md) for the data-safety guarantees, the automated tests enforcing each one, and how to check Parity's output independently with Verify Only mode or `xxhsum`.
 
 - **Structural validation, preflight checks & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Before syncing, Parity probes destination volumes for free space, FAT32 4 GB limits, case-sensitivity collisions, and open Capture One backup sessions. Every repaired, recovered, or synced file is streamed to a temporary file, flushed to disk, verified with native `xxHash64`, and atomically committed into place, with `ctime`-tracked records to detect later tampering.
-- **Diagnostics.** Optional crash reports and anonymous release-health session counts can be disabled in **Settings › Verification**. File paths and known media or session filenames are stripped before anything leaves your Mac.
+- **Diagnostics.** Optional crash reports and anonymous release-health session counts can be disabled in **Settings › Advanced**. File paths and known media or session filenames are stripped before anything leaves your Mac.
 
 ## Contributing
 
