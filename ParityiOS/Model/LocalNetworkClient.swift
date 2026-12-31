@@ -27,14 +27,24 @@ final class LocalNetworkClient {
     private var sessions: [UUID: PeerSession] = [:]
     private var reconnectTasks: [UUID: Task<Void, Never>] = [:]
     private var isSuspended = false
+    /// Each Mac's relay room, used while it can't be reached on the local network.
+    private var relays: [UUID: CompanionRelayLink] = [:]
+    /// The QR code's pairing room, while a pairing request is waiting for a Mac this phone can't see.
+    private var pairingRelays: [UUID: CompanionRelayLink] = [:]
+    /// One counter and one replay check per Mac, shared by both routes, so a message that arrives
+    /// late through the relay can't replace a newer one that came locally.
+    private var sendCounters: [UUID: CompanionSendCounter] = [:]
+    private var replayGuards: [UUID: CompanionReplayGuard] = [:]
+
+    private enum Route { case local, relay }
+    /// Refreshes this client sent by itself, whose answers aren't shown to anyone.
+    private var quietRequests: Set<UUID> = []
 
     private final class PeerSession {
         let id = UUID()
         let macID: UUID
         let endpoint: NWEndpoint
         let connection: NWConnection
-        var sendCounter = CompanionSendCounter()
-        var replayGuard = CompanionReplayGuard()
         var isReady = false
 
         init(macID: UUID, endpoint: NWEndpoint, connection: NWConnection) {
@@ -57,6 +67,11 @@ final class LocalNetworkClient {
         for macID in Array(sessions.keys) where !realMacIDs.contains(macID) {
             disconnect(macID: macID, notifyWaiting: false)
         }
+        for macID in Set(relays.keys).union(pairingRelays.keys) where !realMacIDs.contains(macID) {
+            stopRelays(for: macID)
+            sendCounters[macID] = nil
+            replayGuards[macID] = nil
+        }
 
         guard !realMacIDs.isEmpty else {
             stopBrowser()
@@ -66,6 +81,7 @@ final class LocalNetworkClient {
         guard !isSuspended else { return }
         startBrowserIfNeeded()
         reconcileConnections()
+        reconcileRelays()
     }
 
     func resume() {
@@ -74,6 +90,7 @@ final class LocalNetworkClient {
         guard !realMacs.isEmpty else { return }
         startBrowserIfNeeded()
         reconcileConnections()
+        reconcileRelays()
     }
 
     func suspend() {
@@ -82,21 +99,30 @@ final class LocalNetworkClient {
         for macID in Array(sessions.keys) {
             disconnect(macID: macID, notifyWaiting: true)
         }
+        for macID in Set(relays.keys).union(pairingRelays.keys) {
+            stopRelays(for: macID)
+        }
     }
 
     // MARK: Commands
 
     @discardableResult
     func sendCommand(_ request: CompanionCommandRequest, to macID: UUID) -> Bool {
-        guard let session = sessions[macID], session.isReady,
-              let channel = PairingKeychain.channel(for: macID) else {
+        let local = sessions[macID].flatMap { $0.isReady ? $0 : nil }
+        let relay = relays[macID].flatMap { $0.isConnected ? $0 : nil }
+        guard local != nil || relay != nil, let channel = PairingKeychain.channel(for: macID) else {
             return false
         }
         do {
             let envelope = try channel.seal(
-                request, kind: .command, sender: deviceID, recipient: macID, counter: session.sendCounter.next()
+                request, kind: .command, sender: deviceID, recipient: macID, counter: sendCounters[macID, default: .init()].next()
             )
-            send(.envelope(envelope), over: session.connection)
+            if let local {
+                send(.envelope(envelope), over: local.connection)
+            } else if let relay {
+                // The relay holds it for a few minutes if the Mac is briefly away.
+                relay.send(.envelope(envelope))
+            }
             return true
         } catch {
             Self.logger.error("Failed to seal command for \(macID.uuidString): \(error.localizedDescription)")
@@ -109,6 +135,8 @@ final class LocalNetworkClient {
     private func startBrowserIfNeeded() {
         guard browser == nil else { return }
         #if DEBUG
+        // squawkRelayOnly=YES skips local discovery, to test the relay with the Mac on the same network.
+        if UserDefaults.standard.bool(forKey: "squawkRelayOnly") { return }
         // -squawkDirectEndpoint ws://127.0.0.1:PORT skips Bonjour and connects straight to a Mac, for
         // testing pairing and the encrypted channel when Bonjour isn't available (e.g. an unsigned Mac build).
         if let raw = UserDefaults.standard.string(forKey: "squawkDirectEndpoint"), let url = URL(string: raw) {
@@ -210,6 +238,7 @@ final class LocalNetworkClient {
                     Self.logger.notice("Squawk connected")
                     live.isReady = true
                     self.performHandshake(for: live)
+                    self.reconcileRelays()
                     self.receiveNext(macID: macID, sessionID: sessionID, connection: connection)
                 case .failed(let error):
                     Self.logger.notice("Squawk connection failed: \(error.localizedDescription, privacy: .public)")
@@ -254,6 +283,8 @@ final class LocalNetworkClient {
         guard let existing = sessions[macID], existing.id == sessionID else { return }
         sessions.removeValue(forKey: macID)
         onConnectionChanged(macID, .waiting)
+        // Lost the Mac locally: carry on through the relay.
+        reconcileRelays()
 
         guard !isSuspended,
               macsProvider().contains(where: { $0.id == macID && !$0.isDemo }),
@@ -283,7 +314,7 @@ final class LocalNetworkClient {
                 case .ignored:
                     break
                 case .message(let message):
-                    self.handle(message, from: live)
+                    self.handle(message, from: live.macID, via: .local)
                 }
                 if let stillLive = self.sessions[macID], stillLive.id == sessionID {
                     self.receiveNext(macID: macID, sessionID: sessionID, connection: connection)
@@ -292,17 +323,27 @@ final class LocalNetworkClient {
         }
     }
 
-    private func handle(_ message: CompanionWireMessage, from session: PeerSession) {
-        let macID = session.macID
+    private func handle(_ message: CompanionWireMessage, from macID: UUID, via route: Route) {
+        let connection: MacConnection = route == .local ? .local : .relay
         switch message {
         case .pairAck(let ack):
             if ack.accepted {
-                onConnectionChanged(macID, .local)
+                onConnectionChanged(macID, connection)
                 onPairingAccepted(macID, ack)
+            } else if macsProvider().first(where: { $0.id == macID })?.pendingRequest == nil {
+                // Already paired through the other route, so this copy found the code used up.
+                // Carry on as a paired phone.
+                if route == .local, let session = sessions[macID], session.isReady {
+                    send(.hello(deviceID: deviceID), over: session.connection)
+                }
             } else {
                 onPairingRejected(macID, ack.error ?? "Pairing was rejected by the Mac.")
-                disconnect(macID: macID, notifyWaiting: true)
+                if route == .local { disconnect(macID: macID, notifyWaiting: true) }
             }
+            // Paired, or not: either way the pairing room is done with. Paired Macs move to their
+            // channel room if they're not here locally.
+            pairingRelays.removeValue(forKey: macID)?.stop()
+            reconcileRelays()
 
         case .revoked:
             disconnect(macID: macID, notifyWaiting: true)
@@ -315,14 +356,16 @@ final class LocalNetworkClient {
                 switch envelope.kind {
                 case .snapshot:
                     let snapshot = try channel.open(envelope, as: CompanionSnapshot.self)
-                    try session.replayGuard.accept(envelope, recipient: deviceID, requireFresh: false)
-                    onConnectionChanged(macID, .local)
+                    try replayGuards[macID, default: .init()].accept(envelope, recipient: deviceID, requireFresh: false)
+                    onConnectionChanged(macID, connection)
                     onSnapshot(macID, snapshot)
                 case .commandResult:
                     let result = try channel.open(envelope, as: CompanionCommandResult.self)
-                    try session.replayGuard.accept(envelope, recipient: deviceID, requireFresh: true)
-                    onConnectionChanged(macID, .local)
-                    onCommandResult(macID, result)
+                    try replayGuards[macID, default: .init()].accept(envelope, recipient: deviceID, requireFresh: true)
+                    onConnectionChanged(macID, connection)
+                    if quietRequests.remove(result.requestID) == nil {
+                        onCommandResult(macID, result)
+                    }
                 case .command, .alert, .syncProgress:
                     break
                 }
@@ -337,5 +380,68 @@ final class LocalNetworkClient {
 
     private func send(_ message: CompanionWireMessage, over connection: NWConnection) {
         CompanionWebSocket.send(message, over: connection)
+    }
+
+    // MARK: Relay
+
+    /// Uses the relay for each Mac that isn't reachable locally: its pairing room while a pairing
+    /// request is waiting, its channel room once paired. Stops them when the Mac is here locally.
+    private func reconcileRelays() {
+        guard !isSuspended else { return }
+        for mac in macsProvider() where !mac.isDemo {
+            let isLocal = sessions[mac.id]?.isReady == true
+            let host = mac.relayHost ?? CompanionRelay.defaultHost
+            if let pending = mac.pendingRequest {
+                relays.removeValue(forKey: mac.id)?.stop()
+                if isLocal {
+                    pairingRelays.removeValue(forKey: mac.id)?.stop()
+                } else if pairingRelays[mac.id] == nil, let token = mac.pendingRelayToken,
+                          let link = CompanionRelayLink(host: host, room: .pairing, side: .device, token: token, queue: queue) {
+                    let macID = mac.id
+                    link.onConnected = { [weak link] up in
+                        // The relay keeps the latest request for the Mac, so sending on every
+                        // (re)connect is safe.
+                        if up { link?.send(.pair(pending)) }
+                    }
+                    link.onMessage = { [weak self] message in
+                        guard case .pairAck = message else { return }
+                        self?.handle(message, from: macID, via: .relay)
+                    }
+                    pairingRelays[mac.id] = link
+                    Self.logger.notice("Squawk sending the pairing request through the relay")
+                    link.start()
+                }
+            } else {
+                pairingRelays.removeValue(forKey: mac.id)?.stop()
+                if isLocal {
+                    relays.removeValue(forKey: mac.id)?.stop()
+                } else if relays[mac.id] == nil, let channel = PairingKeychain.channel(for: mac.id),
+                          let link = CompanionRelayLink(host: host, room: .channel, side: .device, token: channel.relayToken, queue: queue) {
+                    let macID = mac.id
+                    link.onConnected = { [weak self] up in
+                        guard let self else { return }
+                        if up {
+                            // Ask for the latest state; the answer also shows the Mac is there.
+                            let refresh = CompanionCommandRequest(command: .refresh)
+                            if self.sendCommand(refresh, to: macID) { self.quietRequests.insert(refresh.id) }
+                        } else if self.sessions[macID]?.isReady != true {
+                            self.onConnectionChanged(macID, .waiting)
+                        }
+                    }
+                    link.onMessage = { [weak self] message in
+                        guard case .envelope = message else { return }
+                        self?.handle(message, from: macID, via: .relay)
+                    }
+                    relays[mac.id] = link
+                    Self.logger.notice("Squawk reaching the Mac through the relay")
+                    link.start()
+                }
+            }
+        }
+    }
+
+    private func stopRelays(for macID: UUID) {
+        relays.removeValue(forKey: macID)?.stop()
+        pairingRelays.removeValue(forKey: macID)?.stop()
     }
 }

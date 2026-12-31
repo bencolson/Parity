@@ -501,7 +501,7 @@ private struct WaitingView: View {
                 }
                 .font(.inter(16, .medium))
             } else {
-                Text("Parity needs to be open on the Mac, with Squawk turned on, and this \(Format.device) on the same Wi-Fi.")
+                Text("Parity needs to be open on the Mac, with Squawk turned on. On the same Wi-Fi this \(Format.device) connects directly; anywhere else it goes through the encrypted relay.")
                     .font(.inter(16)).foregroundStyle(Theme.textDim)
                     // A paragraph is hard to read across a whole iPad, so it keeps a line length.
                     .frame(maxWidth: Layout.readableWidth, alignment: .leading)

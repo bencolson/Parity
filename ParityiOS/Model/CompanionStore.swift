@@ -73,6 +73,7 @@ final class CompanionStore {
             guard let self, let idx = self.macs.firstIndex(where: { $0.id == macID }) else { return }
             let wasPending = self.macs[idx].pendingRequest != nil
             self.macs[idx].pendingRequest = nil
+            self.macs[idx].pendingRelayToken = nil
             if !ack.macName.isEmpty { self.macs[idx].name = ack.macName }
             if let role = ack.role { self.macs[idx].role = role }
             self.save()
@@ -81,12 +82,14 @@ final class CompanionStore {
             }
         }
         client.onPairingRejected = { [weak self] macID, error in
-            guard let self else { return }
+            // The request can reach the Mac both locally and through the relay. Once one copy has
+            // been accepted, the other is refused because the code is used up: that isn't news.
+            guard let self, let idx = self.macs.firstIndex(where: { $0.id == macID }),
+                  self.macs[idx].pendingRequest != nil else { return }
             self.toast = Toast(text: error, tone: .problem)
-            if let idx = self.macs.firstIndex(where: { $0.id == macID }) {
-                self.macs[idx].pendingRequest = nil
-                self.save()
-            }
+            self.macs[idx].pendingRequest = nil
+            self.macs[idx].pendingRelayToken = nil
+            self.save()
         }
         client.onSnapshot = { [weak self] macID, snapshot in
             guard let self else { return }
@@ -147,7 +150,8 @@ final class CompanionStore {
         try PairingKeychain.save(.init(deviceKey: deviceKey.rawRepresentation, channel: channel.storedSecrets), for: invitation.macID)
         let request = PairingRequest.make(for: invitation, deviceID: deviceID, deviceName: UIDevice.current.name, deviceKey: deviceKey)
         let mac = PairedMac(id: invitation.macID, name: invitation.macName, role: invitation.role,
-                            relayHost: invitation.relayHost, pairedAt: now, pendingRequest: request)
+                            relayHost: invitation.relayHost, pairedAt: now, pendingRequest: request,
+                            pendingRelayToken: invitation.pairingRoomToken)
         macs.removeAll { $0.id == mac.id }
         macs.append(mac)
         connections[mac.id] = .waiting
@@ -199,7 +203,7 @@ final class CompanionStore {
             if localClient?.sendCommand(request, to: mac.id) == true {
                 return
             }
-            toast = Toast(text: "\(mac.name) isn't connected yet. Check Parity is running on the same Wi-Fi network.", tone: .warning)
+            toast = Toast(text: "\(mac.name) isn't connected yet. Check Parity is open on the Mac with Squawk turned on.", tone: .warning)
             return
         }
         show(demoAnswer(to: request, mac: mac))

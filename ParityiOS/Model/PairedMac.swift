@@ -13,6 +13,9 @@ struct PairedMac: Codable, Identifiable, Hashable, Sendable {
     var isDemo = false
     /// The reply to the Mac's pairing code, kept until the Mac has received it.
     var pendingRequest: PairingRequest?
+    /// Names the relay room where that reply can reach a Mac on another network. It only opens a
+    /// room for the code's ten minutes, and the reply inside is still checked against the code.
+    var pendingRelayToken: Data?
 }
 
 /// How the app is reaching a Mac right now.
