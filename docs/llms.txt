@@ -22,7 +22,7 @@ Parity's copy and verification engine has been hardened through adversarial data
 
 ## Links
 
-- Website: https://bencolson.github.io/Parity/
+- Website: https://paritycapture.com/
 - Download (latest release): https://github.com/bencolson/Parity/releases/latest
 - Source code & documentation: https://github.com/bencolson/Parity
 - Issue tracker: https://github.com/bencolson/Parity/issues
