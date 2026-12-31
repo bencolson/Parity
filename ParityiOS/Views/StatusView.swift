@@ -75,40 +75,28 @@ private struct MacStatusScroll: View {
     var connection: MacConnection
 
     var body: some View {
-        GeometryReader { geo in
-            // Two columns once there's room for both (an iPad mini in landscape, or a big iPad);
-            // otherwise one column at a comfortable reading width.
-            let twoColumns = geo.size.width >= Layout.twoColumnWidth
-            ScrollView {
-                Group {
-                    if let snapshot {
-                        if twoColumns {
-                            HStack(alignment: .top, spacing: 40) {
-                                VStack(alignment: .leading, spacing: 36) { primary(snapshot) }
-                                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                                VStack(alignment: .leading, spacing: 36) { secondary(snapshot) }
-                                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                            }
-                        } else {
-                            VStack(alignment: .leading, spacing: 36) {
-                                primary(snapshot)
-                                secondary(snapshot)
-                            }
-                            .readableWidth()
-                        }
-                    } else {
-                        WaitingView(mac: mac).readableWidth()
-                    }
+        // One column that fills the width, on iPhone and iPad alike.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 36) {
+                if let snapshot {
+                    primary(snapshot)
+                    secondary(snapshot)
+                } else {
+                    WaitingView(mac: mac)
                 }
-                .padding(.horizontal, twoColumns ? 32 : Theme.gutter)
-                .padding(.top, 8)
-                .padding(.bottom, 80)
             }
-            .refreshable { store.send(.refresh, to: mac) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 8)
+            .padding(.bottom, 80)
         }
+        .refreshable { store.send(.refresh, to: mac) }
     }
 
-    /// What needs a glance or a tap: the session, anything wrong, the controls and the card.
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private var horizontalPadding: CGFloat { sizeClass == .regular ? 32 : Theme.gutter }
+
+    /// The session, anything wrong, the controls and the card.
     @ViewBuilder
     private func primary(_ s: CompanionSnapshot) -> some View {
         header(s)
@@ -121,7 +109,7 @@ private struct MacStatusScroll: View {
         }
     }
 
-    /// The detail: backups, timeline and wrap report.
+    /// Backups, timeline and wrap report.
     @ViewBuilder
     private func secondary(_ s: CompanionSnapshot) -> some View {
         SectionBlock(index: number(.backups, in: s), title: "Backups") {
