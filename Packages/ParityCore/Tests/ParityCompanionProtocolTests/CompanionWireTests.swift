@@ -32,6 +32,23 @@ struct CompanionWireTests {
         }
     }
 
+    @Test("Envelopes use the plain JSON shape the relay reads")
+    func relayShape() throws {
+        let macKey = CompanionKeyPair(), deviceKey = CompanionKeyPair()
+        let invitation = PairingInvitation.make(macID: UUID(), macName: "Cart A", macKey: macKey, role: .controller)
+        let request = PairingRequest.make(for: invitation, deviceID: UUID(), deviceName: "iPhone", deviceKey: deviceKey)
+        let channel = try CompanionChannel.forMac(macKey: macKey, request: request, invitation: invitation)
+        let env = try channel.seal(CompanionCommandResult(requestID: UUID(), status: .accepted, message: "ok"),
+                                   kind: .commandResult, sender: invitation.macID, recipient: request.deviceID, counter: 1)
+        let json = try #require(try JSONSerialization.jsonObject(with: CompanionWireMessage.envelope(env).encoded()) as? [String: Any])
+        #expect(json["type"] as? String == "envelope")
+        let envelope = try #require(json["envelope"] as? [String: Any])
+        #expect(envelope["kind"] as? String == "commandResult")
+        #expect(envelope["sealed"] is String)
+        let revoked = try #require(try JSONSerialization.jsonObject(with: CompanionWireMessage.revoked.encoded()) as? [String: Any])
+        #expect(revoked as NSDictionary == ["type": "revoked"])
+    }
+
     @Test("Empty and oversized messages are refused")
     func limits() {
         #expect(throws: CompanionWireError.emptyMessage) { _ = try CompanionWireMessage.decode(Data()) }
