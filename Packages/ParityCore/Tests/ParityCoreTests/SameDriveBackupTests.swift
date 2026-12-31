@@ -23,7 +23,7 @@ struct SameDriveBackupTests {
         #expect(BackupDiscovery.isOnSameDrive(backup, as: session))
     }
 
-    @Test("The verifier flags a same-drive backup and wrap notes say so")
+    @Test("The verifier flags a same-drive backup and the wrap report says so")
     func statusAndWrapNotes() throws {
         let root = try tempDir()
         defer { try? FileManager.default.removeItem(at: root) }
