@@ -16,6 +16,8 @@ final class CompanionStore {
     }
     private(set) var snapshots: [UUID: CompanionSnapshot] = [:]
     private(set) var connections: [UUID: MacConnection] = [:]
+    /// Local Network access is off for Squawk, so no Mac on the network can be found.
+    private(set) var localNetworkDenied = false
     /// The answer to the last command, shown briefly at the bottom of the screen.
     var toast: Toast?
     /// Alert categories switched off on this iPhone.
@@ -62,6 +64,9 @@ final class CompanionStore {
         client.macsProvider = { [weak self] in self?.macs ?? [] }
         client.onConnectionChanged = { [weak self] macID, state in
             self?.connections[macID] = state
+        }
+        client.onLocalNetworkDenied = { [weak self] denied in
+            self?.localNetworkDenied = denied
         }
         client.onPairingAccepted = { [weak self] macID, ack in
             guard let self, let idx = self.macs.firstIndex(where: { $0.id == macID }) else { return }

@@ -102,7 +102,14 @@ struct SquawkSettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-        } else if server.isListening {
+        } else if server.advertisingStalled {
+            HStack(spacing: 5) {
+                Circle().fill(.orange).frame(width: 7, height: 7)
+                Text("Not visible on the network. Check Local Network for Parity in System Settings › Privacy & Security.")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if server.isListening && server.isAdvertising {
             HStack(spacing: 5) {
                 Circle().fill(.green).frame(width: 7, height: 7)
                 let count = server.connectedDeviceIDs.count

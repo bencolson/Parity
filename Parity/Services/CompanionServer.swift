@@ -108,6 +108,10 @@ final class CompanionServer {
     @ObservationIgnored private let defaults: UserDefaults
 
     private(set) var isListening = false
+    /// Bonjour has published `_parity._tcp`, so Squawk on the same network can find this Mac.
+    private(set) var isAdvertising = false
+    /// Listening, but the Bonjour advertisement hasn't appeared after a few seconds.
+    private(set) var advertisingStalled = false
     private(set) var listenerError: String?
     private(set) var pairedDevices: [PairedCompanionDevice] = []
     private(set) var connectedDeviceIDs: Set<UUID> = []
@@ -124,6 +128,7 @@ final class CompanionServer {
     @ObservationIgnored private var replayGuard = CompanionReplayGuard()
     @ObservationIgnored private var invitationExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSnapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var advertisingWatchdog: Task<Void, Never>?
 
     private final class ActiveClient {
         let id = UUID()
@@ -172,6 +177,20 @@ final class CompanionServer {
                     self?.handleListenerState(state)
                 }
             }
+            l.serviceRegistrationUpdateHandler = { [weak self] change in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch change {
+                    case .add:
+                        self.isAdvertising = true
+                        self.advertisingStalled = false
+                    case .remove:
+                        self.isAdvertising = false
+                    @unknown default:
+                        break
+                    }
+                }
+            }
             l.newConnectionHandler = { [weak self] connection in
                 Task { @MainActor [weak self] in
                     self?.acceptConnection(connection)
@@ -190,6 +209,9 @@ final class CompanionServer {
         listener?.cancel()
         listener = nil
         isListening = false
+        isAdvertising = false
+        advertisingStalled = false
+        advertisingWatchdog?.cancel()
         listenerError = nil
         for client in activeConnections.values {
             client.connection.cancel()
@@ -203,8 +225,16 @@ final class CompanionServer {
         case .ready:
             isListening = true
             listenerError = nil
+            advertisingWatchdog?.cancel()
+            advertisingWatchdog = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, !Task.isCancelled, self.isListening, !self.isAdvertising else { return }
+                self.advertisingStalled = true
+                Self.logger.error("Squawk listener is up but Bonjour hasn't published _parity._tcp")
+            }
         case .failed(let error):
             isListening = false
+            isAdvertising = false
             listenerError = error.localizedDescription
             listener?.cancel()
             listener = nil
