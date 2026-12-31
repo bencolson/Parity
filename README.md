@@ -48,6 +48,18 @@ Download the latest signed and notarized build from [GitHub Releases](https://gi
 
 > **Looking for a more customisable DIT backup tool?** Parity is focused on Capture One sessions and intentionally stays lightweight and opinionated. For more customisable or comprehensive backup and offload workflows (such as dedicated DIT work), I recommend [Mirror](https://mirror.fainimade.com/capture-one-backup/) or [OffShoot](https://hedge.co/products/offshoot).
 
+## Parity Squawk for iPhone & iPad
+
+**Parity Squawk** is the companion app for Parity, built for an iPhone in your pocket or an iPad mini on the cart. It's in development and not yet on the App Store.
+
+- **Status at a glance.** The session, card, backup drives, timeline and any notices, laid out like Parity's menu bar panel. On an iPad mini in landscape they spread across two columns.
+- **Wrap report.** Read the wrap report on the phone, copy it, or share it straight to email or messages.
+- **Alerts.** Wrong session open, dropped frames, incomplete transfers, low space, checksum mismatches and more, with the ones that can cost frames sent as Time Sensitive. Each kind can be turned off.
+- **Back up from the set.** **Back Up Now**, **Pause** and **Verify Checksums** from the phone. A backup on a Safety Hold says why it stopped and how to sort it out on the Mac, where those decisions always stay.
+- **Private by design.** Pair by scanning a code in Parity on the Mac (**Settings › Squawk**), with no account. Messages are end-to-end encrypted (Curve25519 and ChaCha20-Poly1305), so neither Apple nor the relay can read session, client or drive names. Each phone is paired as a **Controller** or a read-only **Viewer**.
+
+Pairing with the Mac arrives in a coming Parity update. Until then the app runs on a built-in demo. Progress is tracked in [#105](https://github.com/bencolson/Parity/issues/105).
+
 ## Verification & Privacy
 
 - **Structural validation, preflight checks & checksums.** Session CR3s are checked for a valid `ftypcrx ` header, clean ISOBMFF box boundaries, and non-zero payload samples. Before syncing, Parity probes destination volumes for free space, FAT32 4 GB limits, case-sensitivity collisions, and open Capture One backup sessions. Every repaired, recovered, or synced file is streamed to a temporary file, flushed to disk, verified with native `xxHash64`, and atomically committed into place, with `ctime`-tracked records to detect later tampering.
@@ -78,7 +90,7 @@ xcodegen generate
 open Parity.xcodeproj
 ```
 
-Signing, Sparkle, and Sentry keys are optional and live in the git-ignored `Config/Secrets.xcconfig`; the app builds and runs without them. The matching, scanning, and file-handling logic lives in the `ParityCore` Swift package, which has its own test suite:
+The `Parity` scheme builds the Mac app and `ParityiOS` builds Parity Squawk. Signing, Sparkle, and Sentry keys are optional and live in the git-ignored `Config/Secrets.xcconfig`; the app builds and runs without them. The matching, scanning, and file-handling logic lives in the `ParityCore` Swift package, alongside `ParityCompanionProtocol` (what the Mac and Parity Squawk exchange, and its encryption). Both have test suites:
 
 ```sh
 swift test --package-path Packages/ParityCore
