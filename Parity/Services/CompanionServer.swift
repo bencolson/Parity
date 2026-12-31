@@ -184,11 +184,13 @@ final class CompanionServer {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     switch change {
-                    case .add:
+                    case .add(let endpoint):
                         self.isAdvertising = true
                         self.advertisingStalled = false
+                        Self.logger.notice("Squawk advertised on the network as \(String(describing: endpoint), privacy: .public)")
                     case .remove:
                         self.isAdvertising = false
+                        Self.logger.notice("Squawk Bonjour advertisement removed")
                     @unknown default:
                         break
                     }
@@ -228,6 +230,7 @@ final class CompanionServer {
         case .ready:
             isListening = true
             listenerError = nil
+            Self.logger.notice("Squawk listening on port \(self.listener?.port?.rawValue ?? 0, privacy: .public)")
             advertisingWatchdog?.cancel()
             advertisingWatchdog = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(5))
@@ -335,12 +338,16 @@ final class CompanionServer {
         let client = ActiveClient(connection: connection)
         let clientID = client.id
         activeConnections[clientID] = client
+        Self.logger.notice("Squawk connection from \(String(describing: connection.endpoint), privacy: .public)")
 
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch state {
-                case .failed, .cancelled:
+                case .failed(let error):
+                    Self.logger.notice("Squawk connection failed: \(error.localizedDescription, privacy: .public)")
+                    self.removeClient(clientID)
+                case .cancelled:
                     self.removeClient(clientID)
                 default:
                     break
@@ -387,6 +394,7 @@ final class CompanionServer {
         switch message {
         case .pair(let request):
             guard let invitation = activeInvitation else {
+                Self.logger.notice("Squawk pairing refused: no pairing code is showing")
                 send(.pairAck(PairingAck(accepted: false, macName: macName, error: "No active pairing code on this Mac.")), over: client.connection)
                 return
             }
@@ -408,6 +416,7 @@ final class CompanionServer {
 
                 // One-time invitation consumed on successful pair.
                 cancelPairing()
+                Self.logger.notice("Squawk paired with \(device.name) as \(device.role.displayName, privacy: .public)")
                 lastPairedNotice = "Paired with \(device.name) (\(device.role.displayName))."
 
                 client.deviceID = device.id
@@ -417,14 +426,17 @@ final class CompanionServer {
                     sendSnapshot(snapshot, to: device.id, over: client.connection)
                 }
             } catch CompanionError.invitationExpired {
+                Self.logger.notice("Squawk pairing refused: the code has expired")
                 send(.pairAck(PairingAck(accepted: false, macName: macName, error: "That pairing code has expired.")), over: client.connection)
             } catch {
+                Self.logger.notice("Squawk pairing refused: \(String(describing: error), privacy: .public)")
                 send(.pairAck(PairingAck(accepted: false, macName: macName, error: "Pairing verification failed.")), over: client.connection)
             }
 
         case .hello(let deviceID):
             guard let idx = pairedDevices.firstIndex(where: { $0.id == deviceID }),
                   CompanionMacKeychain.loadChannel(for: deviceID, identityKey: identityKey) != nil else {
+                Self.logger.notice("Squawk hello from a device this Mac doesn't know; telling it to unpair")
                 send(.revoked, over: client.connection)
                 client.connection.cancel()
                 return
@@ -433,6 +445,7 @@ final class CompanionServer {
             savePairedDevices()
             client.deviceID = deviceID
             connectedDeviceIDs.insert(deviceID)
+            Self.logger.notice("Squawk reconnected: \(self.pairedDevices[idx].name)")
             if let snapshot = onRequestSnapshot?() {
                 sendSnapshot(snapshot, to: deviceID, over: client.connection)
             }
