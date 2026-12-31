@@ -18,6 +18,8 @@ final class LocalNetworkClient {
     var onSnapshot: (UUID, CompanionSnapshot) -> Void = { _, _ in }
     var onCommandResult: (UUID, CompanionCommandResult) -> Void = { _, _ in }
     var onRevoked: (UUID) -> Void = { _ in }
+    /// Whether iOS is blocking Bonjour because Local Network access is off for the app.
+    var onLocalNetworkDenied: (Bool) -> Void = { _ in }
 
     private let queue = DispatchQueue(label: "com.paritycapture.parity.squawk-ios-net", qos: .utility)
     private var browser: NWBrowser?
@@ -122,9 +124,19 @@ final class LocalNetworkClient {
         b.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .failed(let error) = state {
+                switch state {
+                case .ready:
+                    self.onLocalNetworkDenied(false)
+                case .waiting(let error):
+                    // iOS parks the browser in .waiting with PolicyDenied while Local Network access is off.
+                    if Self.isPolicyDenied(error) { self.onLocalNetworkDenied(true) }
+                    Self.logger.notice("Squawk Bonjour browser waiting: \(error.localizedDescription)")
+                case .failed(let error):
+                    if Self.isPolicyDenied(error) { self.onLocalNetworkDenied(true) }
                     Self.logger.error("Squawk Bonjour browser failed: \(error.localizedDescription)")
                     self.stopBrowser()
+                default:
+                    break
                 }
             }
         }
@@ -145,6 +157,12 @@ final class LocalNetworkClient {
         }
         browser = b
         b.start(queue: queue)
+    }
+
+    /// kDNSServiceErr_PolicyDenied: the user hasn't allowed Local Network access.
+    nonisolated private static func isPolicyDenied(_ error: NWError) -> Bool {
+        if case .dns(let code) = error { return code == -65570 }
+        return false
     }
 
     private func stopBrowser() {

@@ -1,5 +1,6 @@
 import ParityCompanionProtocol
 import SwiftUI
+import UIKit
 
 /// The selected Mac at a glance: the same sections as the Mac's menu (card, backups, timeline),
 /// laid out like the site.
@@ -497,16 +498,28 @@ private struct WrapReportTeaser: View {
 // MARK: - Waiting
 
 private struct WaitingView: View {
+    @Environment(CompanionStore.self) private var store
+    @Environment(\.openURL) private var openURL
     var mac: PairedMac
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Waiting for \(mac.name).")
                 .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
-            Text("Parity on the Mac needs to be open, up to date, and on the same network the first time. After that it's reached through the encrypted relay from anywhere.")
-                .font(.inter(16)).foregroundStyle(Theme.textDim)
-                // A paragraph is hard to read across a whole iPad, so it keeps a line length.
-                .frame(maxWidth: Layout.readableWidth, alignment: .leading)
+            if store.localNetworkDenied {
+                Text("Squawk isn't allowed to look for your Mac on this network. Turn on Local Network for Parity Squawk in Settings, then come back.")
+                    .font(.inter(16)).foregroundStyle(Theme.color(.problem))
+                    .frame(maxWidth: Layout.readableWidth, alignment: .leading)
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+                .font(.inter(16, .medium))
+            } else {
+                Text("Parity needs to be open on the Mac, with Squawk turned on, and this \(Format.device) on the same Wi-Fi.")
+                    .font(.inter(16)).foregroundStyle(Theme.textDim)
+                    // A paragraph is hard to read across a whole iPad, so it keeps a line length.
+                    .frame(maxWidth: Layout.readableWidth, alignment: .leading)
+            }
             Readout(parts: ["Paired " + mac.pairedAt.formatted(date: .abbreviated, time: .omitted), mac.role.displayName])
         }
         .padding(.top, 24)
