@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -132,14 +133,64 @@ final class CompanionServer {
     @ObservationIgnored private var invitationExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSnapshotTask: Task<Void, Never>?
     @ObservationIgnored private var advertisingWatchdog: Task<Void, Never>?
+    @ObservationIgnored private var relayDevices: [UUID: RelayDevice] = [:]
+    @ObservationIgnored private var pairingRelay: ActiveClient?
+    /// Paired devices whose relay room this Mac is connected to.
+    private(set) var relayConnectedDeviceIDs: Set<UUID> = []
+    /// At most one relayed snapshot per device this often, to stay well inside the relay's limits.
+    private static let relaySnapshotInterval: TimeInterval = 10
 
+    /// One way of reaching a phone: a local WebSocket, or a relay room.
+    @MainActor
     private final class ActiveClient {
+        enum Route {
+            case local(NWConnection)
+            /// A paired device's channel room: sealed envelopes only.
+            case relayChannel(CompanionRelayLink)
+            /// The pairing room for the QR code on screen: `pair` in, `pairAck` out.
+            case relayPairing(CompanionRelayLink)
+        }
+
         let id = UUID()
-        let connection: NWConnection
+        let route: Route
         var deviceID: UUID?
 
-        init(connection: NWConnection) {
-            self.connection = connection
+        init(_ route: Route, deviceID: UUID? = nil) {
+            self.route = route
+            self.deviceID = deviceID
+        }
+
+        var isLocal: Bool {
+            if case .local = route { return true }
+            return false
+        }
+
+        func send(_ message: CompanionWireMessage) {
+            switch route {
+            case .local(let connection): CompanionWebSocket.send(message, over: connection)
+            case .relayChannel(let link), .relayPairing(let link): link.send(message)
+            }
+        }
+
+        /// Hangs up a local connection. Relay rooms belong to the server, which stops them itself.
+        func close() {
+            if case .local(let connection) = route { connection.cancel() }
+        }
+    }
+
+    /// A paired device's relay room, and what was last sent there, so unchanged snapshots aren't
+    /// sent again and changed ones are spaced out.
+    @MainActor
+    private final class RelayDevice {
+        let link: CompanionRelayLink
+        let client: ActiveClient
+        var lastSnapshotDigest: Data?
+        var lastSnapshotAt: Date?
+        var pendingSnapshot: Task<Void, Never>?
+
+        init(link: CompanionRelayLink, client: ActiveClient) {
+            self.link = link
+            self.client = client
         }
     }
 
@@ -203,6 +254,7 @@ final class CompanionServer {
             }
             listener = l
             l.start(queue: queue)
+            for device in pairedDevices { startRelay(for: device.id) }
         } catch {
             listenerError = error.localizedDescription
             isListening = false
@@ -219,10 +271,12 @@ final class CompanionServer {
         advertisingWatchdog?.cancel()
         listenerError = nil
         for client in activeConnections.values {
-            client.connection.cancel()
+            client.close()
         }
         activeConnections.removeAll()
         connectedDeviceIDs.removeAll()
+        for deviceID in Array(relayDevices.keys) { stopRelay(for: deviceID) }
+        stopPairingRelay(after: 0)
     }
 
     private func handleListenerState(_ state: NWListener.State) {
@@ -263,9 +317,10 @@ final class CompanionServer {
             macName: macName,
             macKey: identityKey,
             role: role,
-            relayHost: "relay.paritycapture.com"
+            relayHost: CompanionRelay.defaultHost
         )
         activeInvitation = inv
+        startPairingRelay(for: inv)
         invitationExpiryTask?.cancel()
         invitationExpiryTask = Task { [weak self] in
             let delay = max(1, inv.expiresAt.timeIntervalSinceNow)
@@ -273,6 +328,7 @@ final class CompanionServer {
             guard !Task.isCancelled else { return }
             if self?.activeInvitation?.secret == inv.secret {
                 self?.activeInvitation = nil
+                self?.stopPairingRelay(after: 0)
             }
         }
         return inv
@@ -282,6 +338,8 @@ final class CompanionServer {
         invitationExpiryTask?.cancel()
         invitationExpiryTask = nil
         activeInvitation = nil
+        // Give a pairing answer that's just been sent time to leave before hanging up.
+        stopPairingRelay(after: 3)
     }
 
     func updateRole(for deviceID: UUID, to role: CompanionRole) {
@@ -289,7 +347,7 @@ final class CompanionServer {
         pairedDevices[idx].role = role
         savePairedDevices()
         for client in activeConnections.values where client.deviceID == deviceID {
-            send(.pairAck(PairingAck(accepted: true, macName: macName, role: role)), over: client.connection)
+            client.send(.pairAck(PairingAck(accepted: true, macName: macName, role: role)))
         }
     }
 
@@ -298,10 +356,102 @@ final class CompanionServer {
         savePairedDevices()
         CompanionMacKeychain.deleteChannel(for: deviceID)
         for client in activeConnections.values where client.deviceID == deviceID {
-            send(.revoked, over: client.connection)
-            client.connection.cancel()
+            client.send(.revoked)
+            client.close()
         }
         connectedDeviceIDs.remove(deviceID)
+        // The relay only carries envelopes, so a phone that's away learns of this when it next
+        // reaches the Mac locally; until then its room just goes quiet.
+        stopRelay(for: deviceID)
+    }
+
+    // MARK: Relay
+
+    /// Joins a paired device's relay room, so the phone can reach this Mac from another network.
+    private func startRelay(for deviceID: UUID) {
+        guard relayDevices[deviceID] == nil,
+              let channel = CompanionMacKeychain.loadChannel(for: deviceID, identityKey: identityKey),
+              let link = CompanionRelayLink(host: CompanionRelay.defaultHost, room: .channel, side: .mac,
+                                            token: channel.relayToken, queue: queue) else { return }
+        let client = ActiveClient(.relayChannel(link), deviceID: deviceID)
+        let relay = RelayDevice(link: link, client: client)
+        link.onMessage = { [weak self, weak client] message in
+            guard let self, let client else { return }
+            Task { @MainActor in await self.handle(message, from: client) }
+        }
+        link.onConnected = { [weak self] up in
+            guard let self else { return }
+            if up {
+                self.relayConnectedDeviceIDs.insert(deviceID)
+                // Leave the latest state in the room, so the phone has it the moment it arrives.
+                self.sendRelaySnapshot(to: deviceID, force: true)
+            } else {
+                self.relayConnectedDeviceIDs.remove(deviceID)
+            }
+        }
+        relayDevices[deviceID] = relay
+        link.start()
+    }
+
+    private func stopRelay(for deviceID: UUID) {
+        guard let relay = relayDevices.removeValue(forKey: deviceID) else { return }
+        relay.pendingSnapshot?.cancel()
+        relay.link.stop()
+        relayConnectedDeviceIDs.remove(deviceID)
+    }
+
+    /// Waits in the QR code's pairing room, for a phone that can't see this Mac on the network.
+    private func startPairingRelay(for invitation: PairingInvitation) {
+        stopPairingRelay(after: 0)
+        guard let host = invitation.relayHost,
+              let link = CompanionRelayLink(host: host, room: .pairing, side: .mac,
+                                            token: invitation.pairingRoomToken, queue: queue) else { return }
+        let client = ActiveClient(.relayPairing(link))
+        link.onMessage = { [weak self, weak client] message in
+            guard let self, let client, case .pair = message else { return }
+            Task { @MainActor in await self.handle(message, from: client) }
+        }
+        pairingRelay = client
+        link.start()
+    }
+
+    private func stopPairingRelay(after delay: TimeInterval) {
+        guard let client = pairingRelay, case .relayPairing(let link) = client.route else { return }
+        pairingRelay = nil
+        guard delay > 0 else { link.stop(); return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(delay))
+            link.stop()
+        }
+    }
+
+    /// Sends the current snapshot to a device's relay room if it changed, at most once per
+    /// `relaySnapshotInterval` unless forced (the room just opened, or the phone asked).
+    private func sendRelaySnapshot(to deviceID: UUID, force: Bool = false) {
+        guard let relay = relayDevices[deviceID], relay.link.isConnected,
+              let snapshot = onRequestSnapshot?() else { return }
+        // Compare without the timestamp, which changes every time.
+        var unstamped = snapshot
+        unstamped.generatedAt = .distantPast
+        let digest = (try? CompanionCoding.encoder().encode(unstamped)).map { Data(SHA256.hash(data: $0)) }
+        if !force, digest != nil, digest == relay.lastSnapshotDigest { return }
+
+        let wait = relay.lastSnapshotAt.map { Self.relaySnapshotInterval - Date().timeIntervalSince($0) } ?? 0
+        if !force, wait > 0 {
+            guard relay.pendingSnapshot == nil else { return }
+            relay.pendingSnapshot = Task { @MainActor [weak self, weak relay] in
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled else { return }
+                relay?.pendingSnapshot = nil
+                self?.sendRelaySnapshot(to: deviceID)
+            }
+            return
+        }
+        relay.pendingSnapshot?.cancel()
+        relay.pendingSnapshot = nil
+        relay.lastSnapshotDigest = digest
+        relay.lastSnapshotAt = Date()
+        sendSnapshot(snapshot, to: deviceID, via: relay.client)
     }
 
     private func savePairedDevices() {
@@ -314,7 +464,7 @@ final class CompanionServer {
 
     /// Schedules a debounced encrypted snapshot push to all currently connected paired devices.
     func scheduleSnapshotBroadcast() {
-        guard !connectedDeviceIDs.isEmpty else { return }
+        guard !connectedDeviceIDs.isEmpty || !relayConnectedDeviceIDs.isEmpty else { return }
         guard pendingSnapshotTask == nil else { return }
         pendingSnapshotTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -325,17 +475,22 @@ final class CompanionServer {
     }
 
     func broadcastSnapshotNow() {
-        guard !connectedDeviceIDs.isEmpty, let snapshot = onRequestSnapshot?() else { return }
-        for client in activeConnections.values {
-            guard let deviceID = client.deviceID else { continue }
-            sendSnapshot(snapshot, to: deviceID, over: client.connection)
+        if !connectedDeviceIDs.isEmpty, let snapshot = onRequestSnapshot?() {
+            for client in activeConnections.values {
+                guard let deviceID = client.deviceID else { continue }
+                sendSnapshot(snapshot, to: deviceID, via: client)
+            }
+        }
+        // Devices that aren't here locally get it through the relay, spaced out.
+        for deviceID in relayConnectedDeviceIDs where !connectedDeviceIDs.contains(deviceID) {
+            sendRelaySnapshot(to: deviceID)
         }
     }
 
     // MARK: Connection Handling
 
     private func acceptConnection(_ connection: NWConnection) {
-        let client = ActiveClient(connection: connection)
+        let client = ActiveClient(.local(connection))
         let clientID = client.id
         activeConnections[clientID] = client
         Self.logger.notice("Squawk connection from \(String(describing: connection.endpoint), privacy: .public)")
@@ -395,7 +550,7 @@ final class CompanionServer {
         case .pair(let request):
             guard let invitation = activeInvitation else {
                 Self.logger.notice("Squawk pairing refused: no pairing code is showing")
-                send(.pairAck(PairingAck(accepted: false, macName: macName, error: "No active pairing code on this Mac.")), over: client.connection)
+                client.send(.pairAck(PairingAck(accepted: false, macName: macName, error: "No active pairing code on this Mac.")))
                 return
             }
             do {
@@ -420,25 +575,28 @@ final class CompanionServer {
                 lastPairedNotice = "Paired with \(device.name) (\(device.role.displayName))."
 
                 client.deviceID = device.id
-                connectedDeviceIDs.insert(device.id)
-                send(.pairAck(PairingAck(accepted: true, macName: macName, role: device.role)), over: client.connection)
+                if client.isLocal { connectedDeviceIDs.insert(device.id) }
+                client.send(.pairAck(PairingAck(accepted: true, macName: macName, role: device.role)))
                 if let snapshot = onRequestSnapshot?() {
-                    sendSnapshot(snapshot, to: device.id, over: client.connection)
+                    sendSnapshot(snapshot, to: device.id, via: client)
                 }
+                // From now on the phone can also reach this Mac from another network.
+                stopRelay(for: device.id)
+                startRelay(for: device.id)
             } catch CompanionError.invitationExpired {
                 Self.logger.notice("Squawk pairing refused: the code has expired")
-                send(.pairAck(PairingAck(accepted: false, macName: macName, error: "That pairing code has expired.")), over: client.connection)
+                client.send(.pairAck(PairingAck(accepted: false, macName: macName, error: "That pairing code has expired.")))
             } catch {
                 Self.logger.notice("Squawk pairing refused: \(String(describing: error), privacy: .public)")
-                send(.pairAck(PairingAck(accepted: false, macName: macName, error: "Pairing verification failed.")), over: client.connection)
+                client.send(.pairAck(PairingAck(accepted: false, macName: macName, error: "Pairing verification failed.")))
             }
 
         case .hello(let deviceID):
             guard let idx = pairedDevices.firstIndex(where: { $0.id == deviceID }),
                   CompanionMacKeychain.loadChannel(for: deviceID, identityKey: identityKey) != nil else {
                 Self.logger.notice("Squawk hello from a device this Mac doesn't know; telling it to unpair")
-                send(.revoked, over: client.connection)
-                client.connection.cancel()
+                client.send(.revoked)
+                client.close()
                 return
             }
             pairedDevices[idx].lastSeenAt = Date()
@@ -447,15 +605,20 @@ final class CompanionServer {
             connectedDeviceIDs.insert(deviceID)
             Self.logger.notice("Squawk reconnected: \(self.pairedDevices[idx].name)")
             if let snapshot = onRequestSnapshot?() {
-                sendSnapshot(snapshot, to: deviceID, over: client.connection)
+                sendSnapshot(snapshot, to: deviceID, via: client)
             }
 
         case .envelope(let envelope):
             let deviceID = client.deviceID ?? envelope.sender
             guard let idx = pairedDevices.firstIndex(where: { $0.id == deviceID }),
                   let channel = CompanionMacKeychain.loadChannel(for: deviceID, identityKey: identityKey) else {
-                send(.revoked, over: client.connection)
-                client.connection.cancel()
+                if client.isLocal {
+                    client.send(.revoked)
+                    client.close()
+                } else {
+                    // The relay doesn't carry `revoked`; just leave the room.
+                    stopRelay(for: deviceID)
+                }
                 return
             }
             guard envelope.kind == .command else { return }
@@ -465,7 +628,7 @@ final class CompanionServer {
                 pairedDevices[idx].lastSeenAt = Date()
                 savePairedDevices()
                 client.deviceID = deviceID
-                connectedDeviceIDs.insert(deviceID)
+                if client.isLocal { connectedDeviceIDs.insert(deviceID) }
 
                 let role = pairedDevices[idx].role
                 let result: CompanionCommandResult
@@ -480,10 +643,14 @@ final class CompanionServer {
                 let replyEnv = try channel.seal(
                     result, kind: .commandResult, sender: macID, recipient: deviceID, counter: sendCounter.next()
                 )
-                send(.envelope(replyEnv), over: client.connection)
+                client.send(.envelope(replyEnv))
 
-                if let snapshot = onRequestSnapshot?() {
-                    sendSnapshot(snapshot, to: deviceID, over: client.connection)
+                if client.isLocal {
+                    if let snapshot = onRequestSnapshot?() {
+                        sendSnapshot(snapshot, to: deviceID, via: client)
+                    }
+                } else {
+                    sendRelaySnapshot(to: deviceID, force: true)
                 }
             } catch {
                 Self.logger.warning("Rejected Squawk command envelope: \(String(describing: error))")
@@ -494,17 +661,15 @@ final class CompanionServer {
         }
     }
 
-    private func sendSnapshot(_ snapshot: CompanionSnapshot, to deviceID: UUID, over connection: NWConnection) {
+    private func sendSnapshot(_ snapshot: CompanionSnapshot, to deviceID: UUID, via client: ActiveClient) {
+        // The pairing room only carries the pairing answer; the snapshot follows in the channel room.
+        if case .relayPairing = client.route { return }
         guard let channel = CompanionMacKeychain.loadChannel(for: deviceID, identityKey: identityKey) else { return }
         do {
             let env = try channel.seal(snapshot, kind: .snapshot, sender: macID, recipient: deviceID, counter: sendCounter.next())
-            send(.envelope(env), over: connection)
+            client.send(.envelope(env))
         } catch {
             Self.logger.error("Failed to seal snapshot: \(error.localizedDescription)")
         }
-    }
-
-    private func send(_ message: CompanionWireMessage, over connection: NWConnection) {
-        CompanionWebSocket.send(message, over: connection)
     }
 }
