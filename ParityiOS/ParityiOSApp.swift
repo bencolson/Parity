@@ -13,8 +13,12 @@ struct ParityiOSApp: App {
                 .tint(Theme.text)
                 .onOpenURL { url in
                     // A pairing link opened from the Camera app or a message.
-                    if let invitation = try? PairingInvitation(url: url) {
-                        _ = try? store.pair(with: invitation)
+                    do {
+                        try store.pair(with: PairingInvitation(url: url))
+                    } catch CompanionError.invitationExpired {
+                        store.toast = .init(text: "That pairing code has expired. Show a new one on the Mac.", tone: .warning)
+                    } catch {
+                        store.toast = .init(text: "Couldn't pair from that link: \(error.localizedDescription)", tone: .warning)
                     }
                 }
         }
@@ -23,6 +27,7 @@ struct ParityiOSApp: App {
 
 struct RootView: View {
     @Environment(CompanionStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
@@ -34,5 +39,15 @@ struct RootView: View {
         }
         .animation(.easeOut(duration: 0.3), value: store.macs.isEmpty)
         .task { await NotificationPermission.requestOnFirstLaunch() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                store.resumeNetworking()
+            case .background:
+                store.suspendNetworking()
+            default:
+                break
+            }
+        }
     }
 }

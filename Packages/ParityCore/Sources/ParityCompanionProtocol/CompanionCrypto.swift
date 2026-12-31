@@ -1,14 +1,17 @@
 import CryptoKit
 import Foundation
 
-// End-to-end encryption between a Mac and a paired iPhone.
+// End-to-end encryption between a Mac and a paired iPhone or iPad.
 //
-// Pairing: the Mac shows a QR code holding its public key and a one-time secret. The iPhone scans it,
+// Pairing: the Mac shows a QR code holding its public key and a one-time secret. The device scans it,
 // makes its own key pair and sends back its public key with a proof (an HMAC under the secret) that
-// it really saw the code. Both sides then run Curve25519 key agreement and derive, with HKDF-SHA256
-// salted by the secret, one ChaCha20-Poly1305 key per direction plus a token that names the pairing
-// to the relay. Nothing that can decrypt a message ever leaves the two devices: the relay and Apple's
-// push service only handle sealed envelopes.
+// it really saw the code.
+//
+// Messages: every envelope is sealed with HPKE (RFC 9180) in authenticated pre-shared-key mode, using
+// CryptoKit's DHKEM(X25519, HKDF-SHA256) + ChaCha20-Poly1305 suite. "Authenticated" means only the
+// holder of the sender's private key could have sealed it; the pre-shared key, derived from the QR
+// code's secret, ties every message to that one pairing. Nothing that can open a message ever leaves
+// the two devices: the relay and Apple's push service only handle sealed envelopes.
 
 public enum CompanionError: Error, Equatable, Sendable {
     case invalidInvitation
@@ -186,64 +189,133 @@ public struct PairingRequest: Codable, Sendable, Hashable {
     }
 }
 
-/// The keys one pairing uses. Each side derives the same set independently.
-public struct CompanionChannelKeys: Sendable {
-    public let macToDevice: SymmetricKey
-    public let deviceToMac: SymmetricKey
-    /// Names this pairing to the relay (it can route by it, but can't decrypt anything with it).
+/// One side of a pairing: its own key pair, the other side's public key, and the pre-shared key
+/// from the QR code. Both sides build theirs independently and can then seal for, and open from,
+/// the other.
+public struct CompanionChannel: Sendable {
+    public static let ciphersuite = HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly
+    static let info = Data("parity-companion/v2".utf8)
+
+    public let macID: UUID
+    public let deviceID: UUID
+    public let ownKey: CompanionKeyPair
+    public let peerPublicKey: Curve25519.KeyAgreement.PublicKey
+    let presharedKey: SymmetricKey
+    /// Names this pairing to the relay, which can route by it but can't open anything with it.
     public let relayToken: Data
 
-    /// On the iPhone, after scanning.
+    /// On the device, after scanning.
     public static func forDevice(deviceKey: CompanionKeyPair, deviceID: UUID, invitation: PairingInvitation) throws -> Self {
-        try derive(shared: deviceKey.sharedSecret(with: invitation.macPublicKey), salt: invitation.secret,
-                   macID: invitation.macID, deviceID: deviceID)
+        try Self(macID: invitation.macID, deviceID: deviceID, ownKey: deviceKey,
+                 peerPublicKey: invitation.macPublicKey, secret: invitation.secret)
     }
 
     /// On the Mac, once `request.verify(against:)` has passed.
     public static func forMac(macKey: CompanionKeyPair, request: PairingRequest, invitation: PairingInvitation) throws -> Self {
-        try derive(shared: macKey.sharedSecret(with: request.devicePublicKey), salt: invitation.secret,
-                   macID: invitation.macID, deviceID: request.deviceID)
+        try Self(macID: invitation.macID, deviceID: request.deviceID, ownKey: macKey,
+                 peerPublicKey: request.devicePublicKey, secret: invitation.secret)
     }
 
-    static func derive(shared: SharedSecret, salt: Data, macID: UUID, deviceID: UUID) throws -> Self {
-        func key(_ purpose: String) -> SymmetricKey {
-            shared.hkdfDerivedSymmetricKey(
-                using: SHA256.self, salt: salt,
-                sharedInfo: Data("parity-companion/v1|\(purpose)|\(macID.uuidString)|\(deviceID.uuidString)".utf8),
+    init(macID: UUID, deviceID: UUID, ownKey: CompanionKeyPair, peerPublicKey: Data, secret: Data) throws {
+        guard secret.count == 32 else { throw CompanionError.invalidKey }
+        let ikm = SymmetricKey(data: secret)
+        func derive(_ purpose: String) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: ikm,
+                info: Data("parity-companion/v2|\(purpose)|\(macID.uuidString)|\(deviceID.uuidString)".utf8),
                 outputByteCount: 32
             )
         }
-        return Self(
-            macToDevice: key("mac-to-device"),
-            deviceToMac: key("device-to-mac"),
-            relayToken: key("relay-token").withUnsafeBytes { Data($0) }
-        )
+        try self.init(macID: macID, deviceID: deviceID, ownKey: ownKey, peerPublicKey: peerPublicKey,
+                      presharedKey: derive("psk"), relayToken: derive("relay-token").withUnsafeBytes { Data($0) })
     }
 
-    init(macToDevice: SymmetricKey, deviceToMac: SymmetricKey, relayToken: Data) {
-        self.macToDevice = macToDevice
-        self.deviceToMac = deviceToMac
+    init(macID: UUID, deviceID: UUID, ownKey: CompanionKeyPair, peerPublicKey: Data, presharedKey: SymmetricKey, relayToken: Data) throws {
+        guard let peer = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPublicKey) else {
+            throw CompanionError.invalidKey
+        }
+        self.macID = macID
+        self.deviceID = deviceID
+        self.ownKey = ownKey
+        self.peerPublicKey = peer
+        self.presharedKey = presharedKey
         self.relayToken = relayToken
     }
 
-    /// For storing in the Keychain: 96 bytes, the two keys then the token.
-    public var rawRepresentation: Data {
-        macToDevice.withUnsafeBytes { Data($0) } + deviceToMac.withUnsafeBytes { Data($0) } + relayToken
+    /// HPKE's pre-shared-key identifier: which pairing the key belongs to.
+    var presharedKeyID: Data { Data("parity-pairing/v2|\(macID.uuidString)|\(deviceID.uuidString)".utf8) }
+
+    // MARK: Sealing
+
+    /// Encrypts `payload` for the other side. The header is bound in as associated data.
+    public func seal<T: Encodable>(
+        _ payload: T, kind: CompanionEnvelope.Kind, sender: UUID, recipient: UUID, counter: UInt64, now: Date = Date()
+    ) throws -> CompanionEnvelope {
+        var envelope = CompanionEnvelope(
+            version: CompanionEnvelope.currentVersion, kind: kind, sender: sender, recipient: recipient, counter: counter,
+            sentAt: Int64((now.timeIntervalSince1970 * 1000).rounded()), encapsulatedKey: Data(), sealed: Data()
+        )
+        var hpke = try HPKE.Sender(
+            recipientKey: peerPublicKey, ciphersuite: Self.ciphersuite, info: Self.info,
+            authenticatedBy: ownKey.privateKey, presharedKey: presharedKey, presharedKeyIdentifier: presharedKeyID
+        )
+        let plaintext = try CompanionCoding.encoder().encode(payload)
+        envelope.sealed = try hpke.seal(plaintext, authenticating: envelope.associatedData)
+        envelope.encapsulatedKey = hpke.encapsulatedKey
+        return envelope
     }
 
-    public init(rawRepresentation data: Data) throws {
-        guard data.count == 96 else { throw CompanionError.invalidKey }
-        let bytes = [UInt8](data)
-        macToDevice = SymmetricKey(data: bytes[0..<32])
-        deviceToMac = SymmetricKey(data: bytes[32..<64])
-        relayToken = Data(bytes[64..<96])
+    /// Decrypts an envelope from the other side. Throws `authenticationFailed` if it wasn't sealed by
+    /// the other side of this pairing, or if any of it was changed.
+    public func open<T: Decodable>(_ envelope: CompanionEnvelope, as type: T.Type) throws -> T {
+        guard envelope.version == CompanionEnvelope.currentVersion else {
+            throw CompanionError.unsupportedVersion(envelope.version)
+        }
+        let plaintext: Data
+        do {
+            var hpke = try HPKE.Recipient(
+                privateKey: ownKey.privateKey, ciphersuite: Self.ciphersuite, info: Self.info,
+                encapsulatedKey: envelope.encapsulatedKey, authenticatedBy: peerPublicKey,
+                presharedKey: presharedKey, presharedKeyIdentifier: presharedKeyID
+            )
+            plaintext = try hpke.open(envelope.sealed, authenticating: envelope.associatedData)
+        } catch {
+            throw CompanionError.authenticationFailed
+        }
+        return try CompanionCoding.decoder().decode(T.self, from: plaintext)
+    }
+
+    // MARK: Storage
+
+    /// What to keep in the Keychain alongside this side's own private key: the other side's public
+    /// key, the pre-shared key, the relay token and the two IDs. Restore with `init(ownKey:stored:)`.
+    public var storedSecrets: Data {
+        let stored = Stored(macID: macID, deviceID: deviceID, peerPublicKey: peerPublicKey.rawRepresentation,
+                            presharedKey: presharedKey.withUnsafeBytes { Data($0) }, relayToken: relayToken)
+        return (try? CompanionCoding.encoder().encode(stored)) ?? Data()
+    }
+
+    public init(ownKey: CompanionKeyPair, stored: Data) throws {
+        guard let s = try? CompanionCoding.decoder().decode(Stored.self, from: stored), s.presharedKey.count == 32 else {
+            throw CompanionError.invalidKey
+        }
+        try self.init(macID: s.macID, deviceID: s.deviceID, ownKey: ownKey, peerPublicKey: s.peerPublicKey,
+                      presharedKey: SymmetricKey(data: s.presharedKey), relayToken: s.relayToken)
+    }
+
+    private struct Stored: Codable {
+        var macID: UUID
+        var deviceID: UUID
+        var peerPublicKey: Data
+        var presharedKey: Data
+        var relayToken: Data
     }
 }
 
 /// One encrypted message. The header travels in the clear so it can be routed, but it's bound into
 /// the authentication tag, so changing any of it makes the envelope fail to open.
 public struct CompanionEnvelope: Codable, Sendable, Hashable {
-    public static let currentVersion = 1
+    public static let currentVersion = 2
 
     public enum Kind: String, Codable, Sendable {
         case snapshot, alert, command, commandResult, syncProgress
@@ -257,33 +329,10 @@ public struct CompanionEnvelope: Codable, Sendable, Hashable {
     public var counter: UInt64
     /// Milliseconds since 1970.
     public var sentAt: Int64
-    /// ChaCha20-Poly1305 combined box: nonce, ciphertext and tag.
+    /// HPKE's encapsulated key: the sender's one-off public key for this message.
+    public var encapsulatedKey: Data
+    /// HPKE ciphertext and tag.
     public var sealed: Data
-
-    public static func seal<T: Encodable>(
-        _ payload: T, kind: Kind, sender: UUID, recipient: UUID, counter: UInt64,
-        key: SymmetricKey, now: Date = Date()
-    ) throws -> CompanionEnvelope {
-        var envelope = CompanionEnvelope(
-            version: currentVersion, kind: kind, sender: sender, recipient: recipient, counter: counter,
-            sentAt: Int64((now.timeIntervalSince1970 * 1000).rounded()), sealed: Data()
-        )
-        let plaintext = try CompanionCoding.encoder().encode(payload)
-        envelope.sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: envelope.associatedData).combined
-        return envelope
-    }
-
-    /// Decrypts and decodes. Throws `authenticationFailed` for a wrong key or any tampering.
-    public func open<T: Decodable>(_ type: T.Type, key: SymmetricKey) throws -> T {
-        guard version == Self.currentVersion else { throw CompanionError.unsupportedVersion(version) }
-        let plaintext: Data
-        do {
-            plaintext = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: sealed), using: key, authenticating: associatedData)
-        } catch {
-            throw CompanionError.authenticationFailed
-        }
-        return try CompanionCoding.decoder().decode(T.self, from: plaintext)
-    }
 
     public var sentDate: Date { Date(timeIntervalSince1970: Double(sentAt) / 1000) }
 

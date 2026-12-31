@@ -44,12 +44,15 @@ struct PairingView: View {
                             .font(.inter(14)).foregroundStyle(Theme.warning)
                     }
 
-                    Button {
-                        if let text = UIPasteboard.general.string { handle(text) }
-                    } label: {
-                        Label("Paste Pairing Link", systemImage: "doc.on.clipboard")
+                    // PasteButton reads the clipboard only when tapped, so iOS doesn't ask permission.
+                    PasteButton(payloadType: String.self) { strings in
+                        Task { @MainActor in
+                            if let text = strings.first { handle(text) } else { error = "There's no pairing link on the clipboard." }
+                        }
                     }
-                    .buttonStyle(.compactPill)
+                    .tint(Theme.text)
+                    .labelStyle(.titleAndIcon)
+                    .buttonBorderShape(.capsule)
 
                     Spacer()
                     Readout(parts: ["End-to-end encrypted", "No account"])

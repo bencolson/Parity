@@ -324,6 +324,13 @@ private final class SettingsTabViewController: NSTabViewController {
         addTab(title: "General", symbol: "gearshape", view: GeneralSettingsView())
         addTab(title: "Backups", symbol: "externaldrive", view: BackupSettingsView())
         addTab(title: "Verification", symbol: "checkmark.shield", view: VerificationSettingsView())
+        addTab(
+            title: "Squawk",
+            symbol: "iphone.radiowaves.left.and.right",
+            view: SquawkSettingsView(onLayoutChange: { [weak self] in
+                self?.scheduleResize()
+            })
+        )
         addTab(title: "Updates", symbol: "arrow.down.circle", view: UpdateSettingsView())
         addTab(
             title: "Advanced",
@@ -352,6 +359,9 @@ private final class SettingsTabViewController: NSTabViewController {
             _ = model.settings.projectRoots
             _ = model.settings.backupDestinations
             _ = model.settings.archiveRemovedBackupFiles
+            _ = model.settings.squawkEnabled
+            _ = model.companion.activeInvitation
+            _ = model.companion.pairedDevices
             _ = model.c1Session
             _ = model.sessions
         } onChange: { [weak self] in

@@ -44,6 +44,9 @@ targets:
       Release: Config/Parity.xcconfig
     dependencies:
       - package: ParityCore
+        product: ParityCore
+      - package: ParityCore
+        product: ParityCompanionProtocol
       - package: Sparkle
       - package: Sentry
         product: Sentry

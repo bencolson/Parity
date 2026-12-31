@@ -28,6 +28,7 @@ final class CompanionStore {
     }
 
     private let defaults: UserDefaults
+    private var localClient: LocalNetworkClient?
     private var demoTask: Task<Void, Never>?
     // Demo state.
     private var demoSyncA: CompanionSnapshot.SyncProgress?
@@ -53,6 +54,62 @@ final class CompanionStore {
         selectedMacID = defaults.string(forKey: Keys.selected).flatMap(UUID.init(uuidString:)) ?? macs.first?.id
         for mac in macs { connections[mac.id] = mac.isDemo ? .demo : .waiting }
         if macs.contains(where: \.isDemo) { startDemo() }
+        startLocalClient()
+    }
+
+    private func startLocalClient() {
+        let client = LocalNetworkClient(deviceID: deviceID)
+        client.macsProvider = { [weak self] in self?.macs ?? [] }
+        client.onConnectionChanged = { [weak self] macID, state in
+            self?.connections[macID] = state
+        }
+        client.onPairingAccepted = { [weak self] macID, ack in
+            guard let self, let idx = self.macs.firstIndex(where: { $0.id == macID }) else { return }
+            let wasPending = self.macs[idx].pendingRequest != nil
+            self.macs[idx].pendingRequest = nil
+            if !ack.macName.isEmpty { self.macs[idx].name = ack.macName }
+            if let role = ack.role { self.macs[idx].role = role }
+            self.save()
+            if wasPending {
+                self.toast = Toast(text: "Connected to \(self.macs[idx].name).", tone: .ok)
+            }
+        }
+        client.onPairingRejected = { [weak self] macID, error in
+            guard let self else { return }
+            self.toast = Toast(text: error, tone: .problem)
+            if let idx = self.macs.firstIndex(where: { $0.id == macID }) {
+                self.macs[idx].pendingRequest = nil
+                self.save()
+            }
+        }
+        client.onSnapshot = { [weak self] macID, snapshot in
+            guard let self else { return }
+            self.snapshots[macID] = snapshot
+            if let idx = self.macs.firstIndex(where: { $0.id == macID }), !snapshot.macName.isEmpty {
+                if self.macs[idx].name != snapshot.macName {
+                    self.macs[idx].name = snapshot.macName
+                    self.save()
+                }
+            }
+        }
+        client.onCommandResult = { [weak self] _, result in
+            self?.show(result)
+        }
+        client.onRevoked = { [weak self] macID in
+            guard let self else { return }
+            let name = self.macs.first(where: { $0.id == macID })?.name ?? "that Mac"
+            self.toast = Toast(text: "Removed from \(name). Scan a new pairing code to reconnect.", tone: .warning)
+        }
+        localClient = client
+        client.sync(with: macs)
+    }
+
+    func resumeNetworking() {
+        localClient?.resume()
+    }
+
+    func suspendNetworking() {
+        localClient?.suspend()
     }
 
     // MARK: Lookups
@@ -74,14 +131,14 @@ final class CompanionStore {
 
     // MARK: Pairing
 
-    /// Accepts a scanned code: makes this iPhone's key, derives the channel keys, keeps them in the
-    /// Keychain and adds the Mac. The reply to the Mac is held until it can be delivered.
+    /// Accepts a scanned code: makes this device's key, sets up the pairing's encrypted channel, keeps
+    /// it in the Keychain and adds the Mac. The reply to the Mac is held until it can be delivered.
     @discardableResult
     func pair(with invitation: PairingInvitation, now: Date = Date()) throws -> PairedMac {
         try invitation.validate(now: now)
         let deviceKey = CompanionKeyPair()
-        let keys = try CompanionChannelKeys.forDevice(deviceKey: deviceKey, deviceID: deviceID, invitation: invitation)
-        try PairingKeychain.save(.init(deviceKey: deviceKey.rawRepresentation, channelKeys: keys.rawRepresentation), for: invitation.macID)
+        let channel = try CompanionChannel.forDevice(deviceKey: deviceKey, deviceID: deviceID, invitation: invitation)
+        try PairingKeychain.save(.init(deviceKey: deviceKey.rawRepresentation, channel: channel.storedSecrets), for: invitation.macID)
         let request = PairingRequest.make(for: invitation, deviceID: deviceID, deviceName: UIDevice.current.name, deviceKey: deviceKey)
         let mac = PairedMac(id: invitation.macID, name: invitation.macName, role: invitation.role,
                             relayHost: invitation.relayHost, pairedAt: now, pendingRequest: request)
@@ -90,6 +147,7 @@ final class CompanionStore {
         connections[mac.id] = .waiting
         selectedMacID = mac.id
         save()
+        localClient?.sync(with: macs)
         return mac
     }
 
@@ -109,6 +167,7 @@ final class CompanionStore {
         if selectedMacID == mac.id { selectedMacID = macs.first?.id }
         if !hasDemo { stopDemo() }
         save()
+        localClient?.sync(with: macs)
     }
 
     // MARK: Alerts
@@ -131,7 +190,10 @@ final class CompanionStore {
             return
         }
         guard mac.isDemo else {
-            toast = Toast(text: "\(mac.name) isn't connected yet. Check Parity is running on the Mac.", tone: .warning)
+            if localClient?.sendCommand(request, to: mac.id) == true {
+                return
+            }
+            toast = Toast(text: "\(mac.name) isn't connected yet. Check Parity is running on the same Wi-Fi network.", tone: .warning)
             return
         }
         show(demoAnswer(to: request, mac: mac))

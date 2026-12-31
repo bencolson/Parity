@@ -38,6 +38,12 @@
 	<string>Parity checks Capture One sessions stored in Documents.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>Parity checks Capture One sessions stored on network volumes.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Parity shares encrypted session and backup status with paired Parity Squawk devices on your local network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_parity._tcp</string>
+	</array>
 	<key>SUFeedURL</key>
 	<string>https://github.com/bencolson/Parity/releases/latest/download/appcast.xml</string>
 	<key>SUBetaFeedURL</key>
