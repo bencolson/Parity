@@ -25,7 +25,7 @@ struct WelcomeView: View {
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared ? 0 : 10)
 
-            Text("Wrap notes, backup status and alerts from Parity on your Mac. Start or pause a backup from the cart, the set or the car park.")
+            Text("Wrap reports, backup status and alerts from Parity on your Mac. Start or pause a backup from the cart, the set or the car park.")
                 .font(.inter(17))
                 .foregroundStyle(Theme.textDim)
                 .padding(.top, 18)
@@ -60,6 +60,7 @@ struct WelcomeView: View {
             }
             .padding(.bottom, 12)
         }
+        .readableWidth(560)
         .padding(.horizontal, Theme.gutter)
         .screenBackground()
         .sheet(isPresented: $showPairing) { PairingView() }

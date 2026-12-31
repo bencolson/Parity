@@ -42,7 +42,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Parity uses the camera to scan the pairing code shown on your Mac.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Parity looks for your Mac on this network to show its backup status and wrap notes.</string>
+	<string>Parity looks for your Mac on this network to show its backup status and wrap report.</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>InterTight.ttf</string>
@@ -57,6 +57,13 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UIUserInterfaceStyle</key>
 	<string>Dark</string>

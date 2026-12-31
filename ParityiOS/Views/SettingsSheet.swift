@@ -1,5 +1,6 @@
 import ParityCompanionProtocol
 import SwiftUI
+import UIKit
 import UserNotifications
 
 /// Paired Macs, which alerts to receive, and about.
@@ -7,8 +8,6 @@ struct SettingsSheet: View {
     @Environment(CompanionStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var notificationsAllowed: Bool?
-    @State private var renaming: PairedMac?
-    @State private var newName = ""
 
     var body: some View {
         NavigationStack {
@@ -29,8 +28,15 @@ struct SettingsSheet: View {
 
                     SectionBlock(index: 2, title: "Alerts") {
                         if notificationsAllowed == false {
-                            Text("Notifications are off for Parity. Turn them on in the Settings app to get alerts.")
+                            // Once refused, iOS won't ask again, so the button goes to the Settings app.
+                            Text("Notifications are off for Parity, so alerts from the Mac won't reach you.")
                                 .font(.inter(14)).foregroundStyle(Theme.warning)
+                            Button("Turn On in Settings") {
+                                if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(.compactPill)
                         } else if notificationsAllowed == nil {
                             Button("Allow Notifications") { Task { await requestNotifications() } }
                                 .buttonStyle(.compactPill)
@@ -55,7 +61,7 @@ struct SettingsSheet: View {
                                 .padding(14)
                             }
                         }
-                        Text("Alerts are encrypted on the Mac and opened on this iPhone. Neither Apple nor the relay can read them. Time Sensitive alerts break through Focus.")
+                        Text("Alerts are encrypted on the Mac and opened on this \(Format.device). Neither Apple nor the relay can read them. Time Sensitive alerts break through Focus.")
                             .font(.inter(13)).foregroundStyle(Theme.textFaint)
                     }
 
@@ -70,6 +76,7 @@ struct SettingsSheet: View {
                         .foregroundStyle(Theme.text)
                     }
                 }
+                .readableWidth()
                 .padding(.horizontal, Theme.gutter)
                 .padding(.vertical, 12)
             }
@@ -78,11 +85,6 @@ struct SettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
-            .alert("Rename Mac", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newName)
-                Button("Save") { if let mac = renaming { store.rename(mac, to: newName) } }
-                Button("Cancel", role: .cancel) {}
             }
             .task { await checkNotifications() }
         }
@@ -94,14 +96,11 @@ struct SettingsSheet: View {
             Image(systemName: Theme.symbol(store.snapshot(for: mac)?.overallTone ?? .neutral))
                 .foregroundStyle(Theme.color(store.snapshot(for: mac)?.overallTone ?? .neutral))
             VStack(alignment: .leading, spacing: 2) {
-                Text(mac.name).font(.inter(16, .medium)).foregroundStyle(Theme.text)
+                MacNameField(mac: mac)
                 Readout(parts: [mac.role.displayName, store.connection(for: mac).label])
             }
             Spacer()
             Menu {
-                if !mac.isDemo {
-                    Button("Rename…") { newName = mac.name; renaming = mac }
-                }
                 Button(mac.isDemo ? "Remove Demo Mac" : "Unpair", role: .destructive) { store.remove(mac) }
             } label: {
                 Image(systemName: "ellipsis.circle").foregroundStyle(Theme.textDim).font(.system(size: 18))
@@ -121,7 +120,35 @@ struct SettingsSheet: View {
     }
 
     private func requestNotifications() async {
-        let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        notificationsAllowed = granted
+        await NotificationPermission.request()
+        await checkNotifications()
+    }
+}
+
+/// The Mac's name, edited in place: tap it and type.
+private struct MacNameField: View {
+    @Environment(CompanionStore.self) private var store
+    var mac: PairedMac
+    @State private var name = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        TextField("Mac name", text: $name)
+            .font(.inter(16, .medium))
+            .foregroundStyle(Theme.text)
+            .submitLabel(.done)
+            .textInputAutocapitalization(.words)
+            .autocorrectionDisabled()
+            .focused($editing)
+            .onAppear { name = mac.name }
+            .onSubmit(save)
+            .onChange(of: editing) { _, isEditing in if !isEditing { save() } }
+            .accessibilityLabel("Mac name")
+            .accessibilityHint("Double-tap to rename")
+    }
+
+    private func save() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { name = mac.name } else if trimmed != mac.name { store.rename(mac, to: trimmed) }
     }
 }

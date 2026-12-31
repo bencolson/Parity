@@ -33,5 +33,6 @@ struct RootView: View {
             }
         }
         .animation(.easeOut(duration: 0.3), value: store.macs.isEmpty)
+        .task { await NotificationPermission.requestOnFirstLaunch() }
     }
 }
