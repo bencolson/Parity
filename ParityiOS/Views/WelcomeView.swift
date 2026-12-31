@@ -69,3 +69,9 @@ struct WelcomeView: View {
         }
     }
 }
+
+#Preview("Welcome") {
+    WelcomeView()
+        .environment(CompanionStore.preview(demo: false))
+        .preferredColorScheme(.dark)
+}

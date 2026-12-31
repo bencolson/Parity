@@ -232,3 +232,8 @@ private enum QRCodeRenderer {
         return NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 }
+
+#Preview("Squawk") {
+    SquawkSettingsView()
+        .environment(AppModel.preview())
+}

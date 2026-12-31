@@ -189,3 +189,9 @@ struct QRScannerView: UIViewRepresentable {
         }
     }
 }
+
+#Preview("Pairing") {
+    PairingView()
+        .environment(CompanionStore.preview(demo: false))
+        .preferredColorScheme(.dark)
+}

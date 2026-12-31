@@ -543,3 +543,21 @@ private struct ToastView: View {
         .animation(.spring(duration: 0.35), value: store.toast)
     }
 }
+
+#Preview("Cart A · Controller") {
+    NavigationStack { StatusView() }
+        .environment(CompanionStore.preview())
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Cart B · Viewer, mid-backup") {
+    NavigationStack { StatusView() }
+        .environment(CompanionStore.preview(selecting: DemoMacs.cartB))
+        .preferredColorScheme(.dark)
+}
+
+#Preview("iPad mini, landscape", traits: .fixedLayout(width: 1133, height: 744)) {
+    NavigationStack { StatusView() }
+        .environment(CompanionStore.preview())
+        .preferredColorScheme(.dark)
+}

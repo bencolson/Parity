@@ -30,6 +30,9 @@ enum CompanionMacKeychain {
     private static let identityAccount = "mac-identity-key"
 
     static func loadOrCreateIdentityKey() -> CompanionKeyPair {
+        #if DEBUG
+        if AppModel.isRunningForPreviews { return CompanionKeyPair() }
+        #endif
         if let raw = load(account: identityAccount), let kp = try? CompanionKeyPair(rawRepresentation: raw) {
             return kp
         }

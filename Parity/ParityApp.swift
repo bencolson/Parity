@@ -416,7 +416,11 @@ private final class SettingsTabViewController: NSTabViewController {
             width: newFrame.width,
             height: newFrame.height
         )
-        window.setFrame(adjusted, display: true, animate: animated)
+        // Grow at once: animating a taller window leaves the new content spilling past the bottom edge
+        // until the animation catches up (the pairing code did this). Shrinking still animates, since
+        // the content is already smaller and only empty space is left behind.
+        let isGrowing = adjusted.height > window.frame.height + 0.5 || adjusted.width > window.frame.width + 0.5
+        window.setFrame(adjusted, display: true, animate: animated && !isGrowing)
     }
 }
 

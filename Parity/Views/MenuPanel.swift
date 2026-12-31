@@ -1269,3 +1269,21 @@ struct ProxyList: View {
         return parts.joined(separator: " · ")
     }
 }
+
+#Preview("Menu: session with backups") {
+    MenuPanel(expanded: true)
+        .environment(AppModel.preview())
+        .frame(width: 360)
+}
+
+#Preview("Menu: no backups yet") {
+    MenuPanel(expanded: true)
+        .environment(AppModel.preview(backups: false))
+        .frame(width: 360)
+}
+
+#Preview("Menu: no session") {
+    MenuPanel(expanded: true)
+        .environment(AppModel())
+        .frame(width: 360)
+}

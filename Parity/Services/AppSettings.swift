@@ -15,6 +15,9 @@ final class AppSettings {
         if let suite = ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"], let isolated = UserDefaults(suiteName: suite) {
             return isolated
         }
+        if AppModel.isRunningForPreviews, let previews = UserDefaults(suiteName: "com.paritycapture.Parity.previews") {
+            return previews
+        }
         #endif
         return .standard
     }()
@@ -201,7 +204,7 @@ final class AppSettings {
         guard !target.bool(forKey: markerKey) else { return }
         #if DEBUG
         // An isolated test run starts from defaults, not a copy of the real legacy settings.
-        if ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil { return }
+        if ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil || AppModel.isRunningForPreviews { return }
         #endif
         defer { target.set(true, forKey: markerKey) }
         guard Bundle.main.bundleIdentifier != "com.bencolson.Parity",

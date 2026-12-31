@@ -205,3 +205,14 @@ struct MenuFooterRow: View {
         .onHover { isHovered = $0 }
     }
 }
+
+#Preview("Section header and footer rows") {
+    VStack(alignment: .leading, spacing: 8) {
+        SectionHeader(title: "Backups", trailing: "2 drives")
+        MenuFooterRow(title: "Copy Wrap Report", shortcut: "⇧⌘C") {}
+        MenuFooterRow(title: "Preparing Wrap Report…", isWorking: true) {}
+        MenuFooterRow(title: "Wrap Report Copied", isDone: true) {}
+    }
+    .frame(width: 320)
+    .padding()
+}

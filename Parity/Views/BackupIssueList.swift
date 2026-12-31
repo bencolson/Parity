@@ -78,3 +78,14 @@ struct BackupIssueRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
+
+#Preview("Backup errors") {
+    BackupIssueList(issues: [
+        BackupIssue(volumeName: "Cart_B", error: "Capture/Selects/A_0412.CR3: The drive was disconnected."),
+        BackupIssue(volumeName: "Cart_B", error: "Capture/Selects/A_0413.CR3: The drive was disconnected."),
+        BackupIssue(volumeName: "Shuttle", error: "Not enough space on the drive."),
+    ])
+    .environment(AppModel.preview())
+    .frame(width: 360)
+    .padding()
+}

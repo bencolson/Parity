@@ -710,3 +710,9 @@ struct TrialSyncView: View {
         }
     }
 }
+
+#Preview("Trial Sync") {
+    TrialSyncView()
+        .environment(AppModel.preview())
+        .frame(width: 720, height: 520)
+}

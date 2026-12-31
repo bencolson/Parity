@@ -152,3 +152,9 @@ private struct MacNameField: View {
         if trimmed.isEmpty { name = mac.name } else if trimmed != mac.name { store.rename(mac, to: trimmed) }
     }
 }
+
+#Preview("Settings") {
+    SettingsSheet()
+        .environment(CompanionStore.preview())
+        .preferredColorScheme(.dark)
+}

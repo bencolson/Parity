@@ -70,3 +70,12 @@ struct BackupChecksumSummaryTests {
         #expect(BackupVerifier.combinedFrames([full, drive("B", new.frames, connected: false)]) == full.frames)
     }
 }
+
+@Suite("Backup status for previews")
+struct BackupStatusPublicInitTests {
+    @Test func publicInitialiserBuildsAStatus() {
+        let dest = BackupDestination(primarySessionID: "/Shoot", backupURL: URL(fileURLWithPath: "/Volumes/A/Shoot"), volumeName: "A")
+        let s = BackupStatus(destination: dest, isConnected: true, primaryCR3Count: 10, matchedCount: 8, missingCount: 2, hashCheckedCount: 8)
+        #expect(s.matchedCount == 8 && s.missingCount == 2 && s.hashPendingCount == 0 && !s.hashInterrupted)
+    }
+}
