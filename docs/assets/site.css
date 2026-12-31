@@ -294,6 +294,9 @@ h1 span, h2 span { color: var(--text-dim); }
   }
 }
 
+.lede + .columns { margin-top: 28px; }
+.columns + .readout { margin-top: 28px; }
+
 /* 02: verification statement */
 .statement {
   padding-top: 28px;
