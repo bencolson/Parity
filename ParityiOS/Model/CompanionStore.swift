@@ -41,7 +41,8 @@ final class CompanionStore {
         static let deviceID = "companion.deviceID"
     }
 
-    init(defaults: UserDefaults = .standard) {
+    /// `networking: false` skips looking for Macs on the network (previews).
+    init(defaults: UserDefaults = .standard, networking: Bool = true) {
         self.defaults = defaults
         if let data = defaults.data(forKey: Keys.macs), let saved = try? JSONDecoder().decode([PairedMac].self, from: data) {
             macs = saved
@@ -54,7 +55,7 @@ final class CompanionStore {
         selectedMacID = defaults.string(forKey: Keys.selected).flatMap(UUID.init(uuidString:)) ?? macs.first?.id
         for mac in macs { connections[mac.id] = mac.isDemo ? .demo : .waiting }
         if macs.contains(where: \.isDemo) { startDemo() }
-        startLocalClient()
+        if networking { startLocalClient() }
     }
 
     private func startLocalClient() {

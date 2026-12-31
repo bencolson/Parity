@@ -172,8 +172,17 @@ final class AppModel {
         if let dir = ProcessInfo.processInfo.environment["PARITY_SUPPORT_DIR"] {
             return URL(fileURLWithPath: dir, isDirectory: true)
         }
+        // Xcode Previews get a throwaway index, never the real one.
+        if isRunningForPreviews {
+            return FileManager.default.temporaryDirectory.appendingPathComponent("ParityPreviews", isDirectory: true)
+        }
         #endif
         return IndexStore.defaultDirectory
+    }
+
+    /// True inside Xcode Previews, which must never touch real settings, data or the Keychain.
+    nonisolated static var isRunningForPreviews: Bool {
+        ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
     }
 
     func showSettings() {

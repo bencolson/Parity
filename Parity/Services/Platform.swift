@@ -206,7 +206,7 @@ final class Updater: NSObject, SPUUpdaterDelegate {
         var isolatedTestRun = false
         #if DEBUG
         // Sparkle keeps its state in the real preferences domain, so an isolated test run leaves it off.
-        isolatedTestRun = ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil
+        isolatedTestRun = ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil || AppModel.isRunningForPreviews
         #endif
         // Without a real EdDSA key Sparkle refuses to start; skip so dev builds run cleanly.
         controller = key.count >= 40 && !isolatedTestRun

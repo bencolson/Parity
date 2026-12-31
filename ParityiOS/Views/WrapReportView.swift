@@ -58,3 +58,9 @@ struct WrapReportView: View {
         }
     }
 }
+
+#Preview("Wrap report") {
+    NavigationStack { WrapReportView(mac: PreviewData.cartAMac, snapshot: PreviewData.cartA) }
+        .environment(CompanionStore.preview())
+        .preferredColorScheme(.dark)
+}

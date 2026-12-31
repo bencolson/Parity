@@ -1542,3 +1542,20 @@ public enum WrapNotes {
         return lines.joined(separator: "\n")
     }
 }
+
+extension BackupStatus {
+    /// A status built directly, for previews and tests. Real statuses come from `BackupVerifier.check`.
+    public init(
+        destination: BackupDestination, isConnected: Bool, primaryCR3Count: Int, matchedCount: Int,
+        missingCount: Int, damagedCount: Int = 0, hashCheckedCount: Int, hashMismatchCount: Int = 0,
+        checkedAt: Date = Date(), lastHashVerifiedAt: Date? = nil
+    ) {
+        self.init(
+            destination: destination, isConnected: isConnected, primaryCR3Count: primaryCR3Count,
+            matchedCount: matchedCount, missingCount: missingCount, damagedCount: damagedCount,
+            hashCheckedCount: hashCheckedCount, hashMismatchCount: hashMismatchCount, checkedAt: checkedAt,
+            // Passing a parameter this initialiser lacks makes the call resolve to the memberwise one.
+            lastHashVerifiedAt: lastHashVerifiedAt, hashInterrupted: false
+        )
+    }
+}

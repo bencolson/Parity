@@ -82,3 +82,9 @@ struct BackupIssueSheet: View {
         .presentationDetents([.medium, .large])
     }
 }
+
+#Preview("Held for review") {
+    let backup = PreviewData.heldBackup
+    return BackupIssueSheet(backup: backup, issue: backup.issue!, macName: "Cart A")
+        .preferredColorScheme(.dark)
+}
