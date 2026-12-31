@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.bencolson
   deploymentTarget:
     macOS: "14.0"
+    iOS: "17.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
@@ -58,11 +59,66 @@ targets:
         COMBINE_HIDPI_IMAGES: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
 
+  # Parity for iOS: the on-set companion (#105). Reaches the Mac through ParityCompanionProtocol only.
+  ParityiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: ParityiOS
+      - path: Parity/Parity.icon
+        type: file
+    configFiles:
+      Debug: Config/Parity.xcconfig
+      Release: Config/Parity.xcconfig
+    dependencies:
+      - package: ParityCore
+        product: ParityCompanionProtocol
+    info:
+      path: ParityiOS/Info.plist
+      properties:
+        CFBundleDisplayName: Parity
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        ITSAppUsesNonExemptEncryption: false
+        UIAppFonts: [InterTight.ttf]
+        UILaunchScreen:
+          UIColorName: ""
+        UIUserInterfaceStyle: Dark
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: Parity uses the camera to scan the pairing code shown on your Mac.
+        NSLocalNetworkUsageDescription: Parity looks for your Mac on this network to show its backup status and wrap notes.
+        NSBonjourServices: [_parity._tcp]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.paritycapture.Parity.pairing
+            CFBundleURLSchemes: [parity]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.paritycapture.Parity
+        PRODUCT_NAME: Parity
+        MARKETING_VERSION: "0.7.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: Parity
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: NO
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+
 schemes:
   Parity:
     build:
       targets:
         Parity: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  ParityiOS:
+    build:
+      targets:
+        ParityiOS: all
     run:
       config: Debug
     archive:

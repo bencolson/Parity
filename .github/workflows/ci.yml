@@ -21,3 +21,8 @@ jobs:
           xcodegen generate
           xcodebuild -project Parity.xcodeproj -scheme Parity -configuration Debug \
             -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build
+      - name: Build iOS app (simulator, unsigned)
+        run: |
+          xcodebuild -project Parity.xcodeproj -scheme ParityiOS -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd-ios \
+            CODE_SIGNING_ALLOWED=NO build
