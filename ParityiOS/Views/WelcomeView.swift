@@ -8,7 +8,7 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Wordmark(subtitle: "for Capture One")
+            Wordmark(subtitle: "Squawk")
                 .padding(.top, 12)
 
             Spacer(minLength: 32)
@@ -53,7 +53,7 @@ struct WelcomeView: View {
                 }
                 .buttonStyle(.pill)
 
-                Text("In Parity on your Mac, open Settings › Companion and show the pairing code.")
+                Text("In Parity on your Mac, open Settings › Squawk and show the pairing code.")
                     .font(.inter(13))
                     .foregroundStyle(Theme.textFaint)
                     .padding(.top, 6)

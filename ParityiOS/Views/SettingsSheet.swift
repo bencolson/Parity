@@ -29,7 +29,7 @@ struct SettingsSheet: View {
                     SectionBlock(index: 2, title: "Alerts") {
                         if notificationsAllowed == false {
                             // Once refused, iOS won't ask again, so the button goes to the Settings app.
-                            Text("Notifications are off for Parity, so alerts from the Mac won't reach you.")
+                            Text("Notifications are off for Parity Squawk, so alerts from the Mac won't reach you.")
                                 .font(.inter(14)).foregroundStyle(Theme.warning)
                             Button("Turn On in Settings") {
                                 if let url = URL(string: UIApplication.openNotificationSettingsURLString) {

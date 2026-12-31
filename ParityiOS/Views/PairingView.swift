@@ -2,7 +2,7 @@
 import ParityCompanionProtocol
 import SwiftUI
 
-/// Scans the pairing code Parity shows on the Mac (Settings › Companion), or takes it pasted.
+/// Scans the pairing code Parity shows on the Mac (Settings › Squawk), or takes it pasted.
 struct PairingView: View {
     @Environment(CompanionStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -18,7 +18,7 @@ struct PairingView: View {
                 } else {
                     Text("Scan the pairing code.")
                         .font(.inter(23, .medium, relativeTo: .title2)).tracking(-0.6).foregroundStyle(Theme.text)
-                    Text("In Parity on your Mac, open Settings › Companion, choose Controller or Viewer, and show the code.")
+                    Text("In Parity on your Mac, open Settings › Squawk, choose Controller or Viewer, and show the code.")
                         .font(.inter(16)).foregroundStyle(Theme.textDim)
 
                     ZStack {

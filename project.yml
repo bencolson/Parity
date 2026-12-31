@@ -76,7 +76,7 @@ targets:
     info:
       path: ParityiOS/Info.plist
       properties:
-        CFBundleDisplayName: Parity
+        CFBundleDisplayName: Parity Squawk
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
@@ -92,8 +92,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSCameraUsageDescription: Parity uses the camera to scan the pairing code shown on your Mac.
-        NSLocalNetworkUsageDescription: Parity looks for your Mac on this network to show its backup status and wrap report.
+        NSCameraUsageDescription: Parity Squawk uses the camera to scan the pairing code shown on your Mac.
+        NSLocalNetworkUsageDescription: Parity Squawk looks for your Mac on this network to show its backup status and wrap report.
         NSBonjourServices: [_parity._tcp]
         CFBundleURLTypes:
           - CFBundleURLName: com.paritycapture.Parity.pairing
