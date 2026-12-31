@@ -539,6 +539,7 @@ extension BackupSyncer {
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
             res.writeSpeed = finish(fanoutSpeeds[id], store: store)
             if let tally {
+                let alreadyLoggedDurability = res.durabilityUnconfirmed
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied
                 res.bytesCopied &+= tally.bytes
@@ -547,11 +548,7 @@ extension BackupSyncer {
                 if tally.interrupted { res.interrupted = true }
                 if tally.datesNotPreserved { res.datesNotPreserved = true }
                 if tally.metadataDegraded { res.metadataDegraded = true }
-                if tally.durabilityUnconfirmed {
-                    res.durabilityUnconfirmed = true
-                    logAudit(audit, for: p)?.append(.init(action: "backup-warning", destination: p.backupRoot.path,
-                                                          note: "Destination filesystem didn't confirm writes were flushed to disk"))
-                }
+                if tally.durabilityUnconfirmed { res.durabilityUnconfirmed = true }
                 if res.archiveFolderURL == nil { res.archiveFolderURL = tally.archiveFolderUsed }
                 res.errors.insert(contentsOf: tally.errors, at: 0)
                 // Fan-out directories still need F_FULLFSYNC and post-order metadata finalization so
@@ -566,6 +563,10 @@ extension BackupSyncer {
                         backupRoot: p.backupRoot,
                         profile: p.volumeProfile
                     )
+                }
+                if !alreadyLoggedDurability && res.durabilityUnconfirmed {
+                    logAudit(audit, for: p)?.append(.init(action: "backup-warning", destination: p.backupRoot.path,
+                                                          note: "Destination filesystem didn't confirm writes were flushed to disk"))
                 }
             }
             remainderBox.lock.lock()

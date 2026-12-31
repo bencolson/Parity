@@ -240,6 +240,39 @@ public enum BackupSyncer {
             return target
         }
 
+        /// Flushes every directory changed since the last call, so the renames and moves in them
+        /// survive a power cut. Done before recording copies or moves in the index, so the index never
+        /// says a copy is verified before its directory entry is on disk.
+        func syncAwaitingDirectories() {
+            shared.lock.lock()
+            let dirs = shared.dirsAwaitingSync
+            shared.dirsAwaitingSync.removeAll()
+            shared.lock.unlock()
+            var unconfirmed = false
+            for dir in dirs where fm.fileExists(atPath: dir.path) {
+                if !AttributePreserver.fsyncDirectory(dir) { unconfirmed = true }
+            }
+            if unconfirmed {
+                shared.lock.lock(); shared.durabilityUnconfirmed = true; shared.lock.unlock()
+            }
+        }
+
+        func finishEarly() -> BackupSyncResult {
+            // Stopped (shooting resumed) or the drive went: flush what was committed so far, if the
+            // drive is still there, rather than leaving it to the end-of-run flush that won't happen.
+            if !result.disconnected { syncAwaitingDirectories() }
+            shared.lock.lock()
+            if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
+            if result.archiveFolderURL == nil { result.archiveFolderURL = shared.archiveFolderUsed }
+            shared.lock.unlock()
+            if result.durabilityUnconfirmed {
+                audit?.append(.init(action: "backup-warning", destination: backupRoot.path,
+                                    note: "Destination filesystem didn't confirm writes were flushed to disk"))
+            }
+            result.finishedAt = Date()
+            return result
+        }
+
         // MARK: Phase 1 — Cycle-safe moves & renames
 
         if !plan.moves.isEmpty {
@@ -292,7 +325,7 @@ public enum BackupSyncer {
                 }
                 for dr in dirRenamesByKey.values.sorted(by: { ($0.depth, $0.canonicalFull) < ($1.depth, $1.canonicalFull) }) {
                     if stopped() {
-                        result.interrupted = true; result.finishedAt = Date(); return result
+                        result.interrupted = true; return finishEarly()
                     }
                     var parentURL = backupRoot
                     for c in dr.parentComponents { parentURL = parentURL.appendingPathComponent(c, isDirectory: true) }
@@ -313,7 +346,7 @@ public enum BackupSyncer {
                         }
                     } catch {
                         failedDirRenameKeys.insert(dr.canonicalFull)
-                        if checkDisconnected(error) { result.disconnected = true; result.finishedAt = Date(); return result }
+                        if checkDisconnected(error) { result.disconnected = true; return finishEarly() }
                         let rel = (dr.parentComponents + [dr.toComponent]).joined(separator: "/")
                         result.errors.append("\(rel): Couldn't rename backup folder. \(error.localizedDescription)")
                     }
@@ -349,7 +382,7 @@ public enum BackupSyncer {
             for (i, m) in plan.moves.enumerated() {
                 if stopped() {
                     rollbackStaged(from: 0)
-                    result.interrupted = true; result.finishedAt = Date(); return result
+                    result.interrupted = true; return finishEarly()
                 }
                 if isHandledByDirRenameOnly(m) { continue }
                 let needsStage = m.isCaseOnlyRename || toKeys.contains(key(m.fromRelativePath))
@@ -360,7 +393,7 @@ public enum BackupSyncer {
                         try fm.moveItem(at: m.fromDestinationURL, to: stageURL)
                         stagedPaths[i] = stageURL
                     } catch {
-                        if checkDisconnected(error) { result.disconnected = true; result.finishedAt = Date(); return result }
+                        if checkDisconnected(error) { result.disconnected = true; return finishEarly() }
                         result.errors.append("\(m.fromRelativePath): Couldn't rename the backup copy. \(error.localizedDescription)")
                     }
                 }
@@ -419,11 +452,11 @@ public enum BackupSyncer {
                     result.errors.append("\(m.fromRelativePath): Couldn't move the backup copy to \(m.toRelativePath). \(error.localizedDescription)")
                 }
             }
+            if !result.disconnected { syncAwaitingDirectories() }
             store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: manifestRemoves)
             store?.recordBackupManifest(destinationID: plan.destination.id, manifestAdds)
             if result.interrupted || result.disconnected {
-                result.finishedAt = Date()
-                return result
+                return finishEarly()
             }
         }
 
@@ -435,22 +468,6 @@ public enum BackupSyncer {
         var manifestBatch: [BackupManifestRecord] = []
         var hashBatch: [String: BackupHashRecord] = [:]
         var fileCheckBatch: [String: BackupHashRecord] = [:]
-        /// Flushes every directory changed since the last call, so the renames and moves in them
-        /// survive a power cut. Done before recording copies in the index, so the index never says
-        /// a copy is verified before its directory entry is on disk.
-        func syncAwaitingDirectories() {
-            shared.lock.lock()
-            let dirs = shared.dirsAwaitingSync
-            shared.dirsAwaitingSync.removeAll()
-            shared.lock.unlock()
-            var unconfirmed = false
-            for dir in dirs where fm.fileExists(atPath: dir.path) {
-                if !AttributePreserver.fsyncDirectory(dir) { unconfirmed = true }
-            }
-            if unconfirmed {
-                shared.lock.lock(); shared.durabilityUnconfirmed = true; shared.lock.unlock()
-            }
-        }
 
         func flushStoreBatches() {
             syncAwaitingDirectories()
@@ -541,6 +558,12 @@ public enum BackupSyncer {
                 if !ok.datesPreserved { result.datesNotPreserved = true }
                 if ok.metadataDegraded { result.metadataDegraded = true }
                 if ok.flushUnconfirmed { result.durabilityUnconfirmed = true }
+                if let archivedDir = ok.archivedHistoryDirectory {
+                    shared.lock.lock()
+                    shared.touchedParentDirs.insert(archivedDir.standardizedFileURL)
+                    shared.dirsAwaitingSync.insert(archivedDir.standardizedFileURL)
+                    shared.lock.unlock()
+                }
                 noteTouchedParent(item.relativePath, item.destinationURL)
                 result.copiedCount += 1
                 result.bytesCopied &+= item.sourceSize
@@ -813,8 +836,9 @@ public enum BackupSyncer {
                             }
                         )
                         switch stageOutcome {
-                        case .interrupted(let chunkBytes):
+                        case .interrupted(let chunkBytes, let flushUnconfirmed):
                             result.bytesCopied &+= chunkBytes
+                            if flushUnconfirmed { result.durabilityUnconfirmed = true }
                             result.interrupted = true
                         case .sourceChangedMidCopy:
                             if !mutationRetried {
@@ -893,14 +917,7 @@ public enum BackupSyncer {
         }
 
         if result.interrupted || result.disconnected {
-            // Stopped (shooting resumed) or the drive went: flush what was committed so far, if the
-            // drive is still there, rather than leaving it to the end-of-run flush that won't happen.
-            if !result.disconnected { syncAwaitingDirectories() }
-            shared.lock.lock()
-            if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
-            shared.lock.unlock()
-            result.finishedAt = Date()
-            return result
+            return finishEarly()
         }
 
         // MARK: Phase 3 — Archive or remove orphaned files
@@ -1334,7 +1351,7 @@ public enum BackupSyncer {
 
     private enum StageOutcome {
         case staged(tmpURL: URL, expectedHash: UInt64, copiedBytes: UInt64, resumeMode: ResumeMode, sourceMtime: Double, sourceStamp: FileStamp)
-        case interrupted(bytesCopied: UInt64)
+        case interrupted(bytesCopied: UInt64, flushUnconfirmed: Bool)
         case sourceChangedMidCopy
     }
 
@@ -1558,6 +1575,7 @@ public enum BackupSyncer {
         var copiedThisPass: UInt64 = 0
         var interrupted = false
         var pauseFlushed = true
+        var pauseFlushUnconfirmed = false
 
         // Hash and stride state describing exactly the bytes written so far. The reader advances its
         // own copy and hands a snapshot over with each chunk; the writer adopts it once that chunk is on
@@ -1581,7 +1599,9 @@ public enum BackupSyncer {
                 if let gate {
                     let keepGoing = gate.waitIfPaused(idleReleaseDelay: 5.0) {
                         if outFD >= 0 {
-                            pauseFlushed = (try? PosixIOHints.flushDescriptor(outFD, strict: false)) != nil
+                            let flushResult = try? PosixIOHints.flushDescriptor(outFD, strict: false)
+                            pauseFlushed = flushResult == .flushed
+                            if flushResult == .unsupported { pauseFlushUnconfirmed = true }
                             close(outFD); outFD = -1
                         }
                         if srcFD >= 0 {
@@ -1679,7 +1699,9 @@ public enum BackupSyncer {
                 // start the next file while the drive drains. (Phase 4 still fsyncs touched directories with
                 // F_FULLFSYNC.) A paused file is flushed now, because its checkpoint below claims a clean flush.
                 if interrupted {
-                    pauseFlushed = (try? PosixIOHints.flushDescriptor(outFD, strict: false)) != nil
+                    let flushResult = try? PosixIOHints.flushDescriptor(outFD, strict: false)
+                    pauseFlushed = flushResult == .flushed
+                    if flushResult == .unsupported { pauseFlushUnconfirmed = true }
                 }
                 close(outFD); outFD = -1
             }
@@ -1735,7 +1757,7 @@ public enum BackupSyncer {
                 unlink(tmpURL.path)
                 if useResumable { store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath) }
             }
-            return .interrupted(bytesCopied: copiedThisPass)
+            return .interrupted(bytesCopied: copiedThisPass, flushUnconfirmed: pauseFlushUnconfirmed)
         }
 
         // Verify source did not mutate (size, mtime, or ctime) while we were reading it.
@@ -1774,6 +1796,7 @@ public enum BackupSyncer {
         var datesPreserved: Bool
         var metadataDegraded: Bool
         var flushUnconfirmed = false
+        var archivedHistoryDirectory: URL? = nil
     }
 
     private static func copySQLiteSessionDB(
@@ -1931,7 +1954,8 @@ public enum BackupSyncer {
             completed: true,
             datesPreserved: deferredMeta.datesPreserved,
             metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
-            flushUnconfirmed: flushUnconfirmed
+            flushUnconfirmed: flushUnconfirmed,
+            archivedHistoryDirectory: archivedDB != nil ? historyDirectory : nil
         )
     }
 
