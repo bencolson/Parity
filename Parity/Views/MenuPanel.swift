@@ -192,6 +192,11 @@ struct MenuPanel: View {
             }
             .keyboardShortcut(",", modifiers: .command)
 
+            MenuFooterRow(title: "Reset Parity…") {
+                model.confirmAndReset()
+            }
+            .help("Forget all backup destinations and followed sessions. Nothing on disk is deleted.")
+
             MenuFooterRow(title: "Quit Parity", shortcut: "⌘Q") {
                 NSApp.terminate(nil)
             }

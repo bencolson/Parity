@@ -203,8 +203,13 @@ final class Updater: NSObject, SPUUpdaterDelegate {
     override init() {
         super.init()
         let key = (Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String) ?? ""
+        var isolatedTestRun = false
+        #if DEBUG
+        // Sparkle keeps its state in the real preferences domain, so an isolated test run leaves it off.
+        isolatedTestRun = ProcessInfo.processInfo.environment["PARITY_DEFAULTS_SUITE"] != nil
+        #endif
         // Without a real EdDSA key Sparkle refuses to start; skip so dev builds run cleanly.
-        controller = key.count >= 40
+        controller = key.count >= 40 && !isolatedTestRun
             ? SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
             : nil
     }
