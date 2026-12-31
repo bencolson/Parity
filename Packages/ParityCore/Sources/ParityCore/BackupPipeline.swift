@@ -399,12 +399,23 @@ enum PosixIOHints {
         return msync(map, len, MS_INVALIDATE) == 0
     }
 
-    static func flushDescriptor(_ fd: Int32, strict: Bool) throws {
-        if strict && fcntl(fd, F_FULLFSYNC) == 0 { return }
-        if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
-        if fsync(fd) == 0 { return }
+    enum FlushOutcome: Sendable {
+        /// The filesystem accepted a flush.
+        case flushed
+        /// The filesystem doesn't support any flush we can ask for, so durability is unconfirmed.
+        case unsupported
+    }
+
+    /// Flushes a file's data to the device. Throws on a real failure; returns `.unsupported`, rather
+    /// than pretending to succeed, when the filesystem can't be asked (some network and third-party
+    /// filesystems answer ENOTSUP or EINVAL to every flush).
+    @discardableResult
+    static func flushDescriptor(_ fd: Int32, strict: Bool) throws -> FlushOutcome {
+        if strict && fcntl(fd, F_FULLFSYNC) == 0 { return .flushed }
+        if fcntl(fd, F_BARRIERFSYNC) == 0 { return .flushed }
+        if fsync(fd) == 0 { return .flushed }
         let err = errno
-        if err == ENOTSUP || err == EINVAL { return }
+        if err == ENOTSUP || err == EINVAL { return .unsupported }
         throw ParityError.io("Flush file", err)
     }
 }
@@ -441,6 +452,8 @@ final class PipelinedVerifier: @unchecked Sendable {
         var sourceStamp: FileStamp?
         var datesPreserved: Bool
         var metadataDegraded: Bool
+        /// The destination filesystem couldn't be asked to flush the staged file.
+        var flushUnconfirmed: Bool = false
         var resumeModeWasZeroReread: Bool
         var resumeModeWasStride: Bool
     }
@@ -581,8 +594,9 @@ final class PipelinedVerifier: @unchecked Sendable {
             //    the drive actually stored.
             let syncFD = open(tmpURL.path, O_RDONLY | O_NOFOLLOW)
             guard syncFD >= 0 else { throw ParityError.io("Open staged \(item.relativePath)", errno) }
+            let flushOutcome: PosixIOHints.FlushOutcome
             do {
-                try PosixIOHints.flushDescriptor(syncFD, strict: false)
+                flushOutcome = try PosixIOHints.flushDescriptor(syncFD, strict: false)
             } catch {
                 close(syncFD)
                 throw error
@@ -666,6 +680,7 @@ final class PipelinedVerifier: @unchecked Sendable {
                 sourceStamp: job.sourceStamp,
                 datesPreserved: deferredMeta.datesPreserved,
                 metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
+                flushUnconfirmed: flushOutcome == .unsupported,
                 resumeModeWasZeroReread: job.resumeModeWasZeroReread,
                 resumeModeWasStride: job.resumeModeWasStride
             ))

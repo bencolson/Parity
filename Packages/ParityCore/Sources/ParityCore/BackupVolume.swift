@@ -533,14 +533,16 @@ enum AttributePreserver {
 
     /// Flushes directory metadata (and volume write cache via `F_FULLFSYNC` when supported) so atomic
     /// renames and file extents inside `dirURL` are durable on non-volatile storage.
-    static func fsyncDirectory(_ dirURL: URL) {
+    /// Makes a directory's entries (a rename or move into it) durable. Returns false if neither
+    /// F_FULLFSYNC nor fsync(2) succeeded, so the caller can say durability is unconfirmed.
+    @discardableResult
+    static func fsyncDirectory(_ dirURL: URL) -> Bool {
         let fd = open(dirURL.path, O_RDONLY)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
         // F_FULLFSYNC returns 0 on success; fall back to fsync(2) on filesystems where F_FULLFSYNC is unsupported.
-        if fcntl(fd, F_FULLFSYNC) != 0 {
-            _ = fsync(fd)
-        }
-        close(fd)
+        if fcntl(fd, F_FULLFSYNC) == 0 { return true }
+        return fsync(fd) == 0
     }
 
     /// Restores directory timestamps, xattrs, and permissions in post-order (deepest first) so creating

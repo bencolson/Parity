@@ -606,6 +606,11 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var disconnected: Bool = false
     public var datesNotPreserved: Bool = false
     public var metadataDegraded: Bool = false
+    /// The destination filesystem didn't confirm a file or directory flush, so the copies are
+    /// verified but may not survive a power cut until the filesystem writes them out itself.
+    public var durabilityUnconfirmed: Bool = false
+    /// Removals skipped because the file was back in the master session by the time of removing it.
+    public var keptReappearedCount: Int = 0
     public var resumedZeroRereadCount: Int = 0
     public var strideRecoveredCount: Int = 0
     /// Backup copies re-copied because they failed a checksum comparison.

@@ -196,12 +196,16 @@ public enum BackupSyncer {
             var touchedParentDirs = Set<URL>()
             var touchedRelativeDirs = Set<String>()
             var archiveFolderUsed: URL?
+            /// Directories changed (by a commit, move or archive) since they were last flushed.
+            var dirsAwaitingSync = Set<URL>()
+            var durabilityUnconfirmed = false
         }
         let shared = SyncSharedState()
 
         let noteTouchedParent: @Sendable (String, URL) -> Void = { relativePath, destinationURL in
             shared.lock.lock()
             shared.touchedParentDirs.insert(destinationURL.deletingLastPathComponent().standardizedFileURL)
+            shared.dirsAwaitingSync.insert(destinationURL.deletingLastPathComponent().standardizedFileURL)
             var rel = (relativePath as NSString).deletingLastPathComponent
             while !rel.isEmpty && rel != "." && rel != "/" {
                 shared.touchedRelativeDirs.insert(rel)
@@ -225,7 +229,13 @@ public enum BackupSyncer {
             let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relativePath))
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: fileURL, to: target)
-            shared.lock.lock(); shared.archiveFolderUsed = runArchiveRoot; shared.lock.unlock()
+            shared.lock.lock()
+            shared.archiveFolderUsed = runArchiveRoot
+            // A move changes both directories; both need flushing for it to survive a power cut.
+            shared.touchedParentDirs.insert(target.deletingLastPathComponent().standardizedFileURL)
+            shared.dirsAwaitingSync.insert(target.deletingLastPathComponent().standardizedFileURL)
+            shared.dirsAwaitingSync.insert(fileURL.deletingLastPathComponent().standardizedFileURL)
+            shared.lock.unlock()
             audit?.append(.init(action: "backup-archive", source: fileURL.path, destination: target.path))
             return target
         }
@@ -425,7 +435,25 @@ public enum BackupSyncer {
         var manifestBatch: [BackupManifestRecord] = []
         var hashBatch: [String: BackupHashRecord] = [:]
         var fileCheckBatch: [String: BackupHashRecord] = [:]
+        /// Flushes every directory changed since the last call, so the renames and moves in them
+        /// survive a power cut. Done before recording copies in the index, so the index never says
+        /// a copy is verified before its directory entry is on disk.
+        func syncAwaitingDirectories() {
+            shared.lock.lock()
+            let dirs = shared.dirsAwaitingSync
+            shared.dirsAwaitingSync.removeAll()
+            shared.lock.unlock()
+            var unconfirmed = false
+            for dir in dirs where fm.fileExists(atPath: dir.path) {
+                if !AttributePreserver.fsyncDirectory(dir) { unconfirmed = true }
+            }
+            if unconfirmed {
+                shared.lock.lock(); shared.durabilityUnconfirmed = true; shared.lock.unlock()
+            }
+        }
+
         func flushStoreBatches() {
+            syncAwaitingDirectories()
             shared.lock.lock()
             let m = manifestBatch; manifestBatch.removeAll()
             let h = hashBatch; hashBatch.removeAll()
@@ -438,6 +466,7 @@ public enum BackupSyncer {
 
         func recordCompletedCopy(_ c: PipelinedVerifier.CompletedCommit, wasCloned: Bool = false, countProgress: Bool = true) {
             shared.lock.lock()
+            if c.flushUnconfirmed { shared.durabilityUnconfirmed = true }
             if !c.datesPreserved { result.datesNotPreserved = true }
             if c.metadataDegraded { result.metadataDegraded = true }
             if c.resumeModeWasZeroReread { result.resumedZeroRereadCount += 1 }
@@ -511,6 +540,7 @@ public enum BackupSyncer {
                 }
                 if !ok.datesPreserved { result.datesNotPreserved = true }
                 if ok.metadataDegraded { result.metadataDegraded = true }
+                if ok.flushUnconfirmed { result.durabilityUnconfirmed = true }
                 noteTouchedParent(item.relativePath, item.destinationURL)
                 result.copiedCount += 1
                 result.bytesCopied &+= item.sourceSize
@@ -863,6 +893,12 @@ public enum BackupSyncer {
         }
 
         if result.interrupted || result.disconnected {
+            // Stopped (shooting resumed) or the drive went: flush what was committed so far, if the
+            // drive is still there, rather than leaving it to the end-of-run flush that won't happen.
+            if !result.disconnected { syncAwaitingDirectories() }
+            shared.lock.lock()
+            if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
+            shared.lock.unlock()
             result.finishedAt = Date()
             return result
         }
@@ -874,6 +910,15 @@ public enum BackupSyncer {
             if stopped() { result.interrupted = true; break }
             guard fm.fileExists(atPath: item.destinationURL.path) else {
                 removedManifestPaths.append(item.relativePath)
+                continue
+            }
+            // The plan was made before the copies ran, which can take a while. If the file is back in
+            // the master session (restored from Trash, say), its backup copy isn't an orphan any more:
+            // keep it, and let the next sync plan decide what to do with it.
+            if fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
+                result.keptReappearedCount += 1
+                audit?.append(.init(action: "backup-warning", destination: item.destinationURL.path,
+                                    note: "Kept: back in the session since the sync was planned"))
                 continue
             }
             emit(plan.policy.archiveRemovedFiles ? "Archiving removed files" : "Removing files", item.relativePath)
@@ -911,7 +956,9 @@ public enum BackupSyncer {
             result.archiveFolderURL = shared.archiveFolderUsed
             shared.lock.unlock()
             for dirURL in dirsToSync where fm.fileExists(atPath: dirURL.path) {
-                AttributePreserver.fsyncDirectory(dirURL)
+                if !AttributePreserver.fsyncDirectory(dirURL) {
+                    shared.lock.lock(); shared.durabilityUnconfirmed = true; shared.lock.unlock()
+                }
             }
             AttributePreserver.finalizeDirectoriesPostOrder(
                 touchedRelativeDirectories: relDirs,
@@ -920,11 +967,19 @@ public enum BackupSyncer {
                 profile: plan.volumeProfile
             )
         } else {
+            if !result.disconnected { syncAwaitingDirectories() }
             shared.lock.lock()
             result.archiveFolderURL = shared.archiveFolderUsed
             shared.lock.unlock()
         }
+        shared.lock.lock()
+        if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
+        shared.lock.unlock()
 
+        if result.durabilityUnconfirmed {
+            audit?.append(.init(action: "backup-warning", destination: backupRoot.path,
+                                note: "Destination filesystem didn't confirm writes were flushed to disk"))
+        }
         if result.datesNotPreserved {
             audit?.append(.init(action: "backup-warning", destination: backupRoot.path,
                                 note: "File dates not kept by destination filesystem"))
@@ -1718,6 +1773,7 @@ public enum BackupSyncer {
         var completed: Bool
         var datesPreserved: Bool
         var metadataDegraded: Bool
+        var flushUnconfirmed = false
     }
 
     private static func copySQLiteSessionDB(
@@ -1830,9 +1886,10 @@ public enum BackupSyncer {
 
         // Flush the staged SQLite database before replacing the live backup copy.
         let flushFD = open(tmpURL.path, O_RDONLY | O_NOFOLLOW)
+        var flushUnconfirmed = flushFD < 0
         if flushFD >= 0 {
             defer { close(flushFD) }
-            try PosixIOHints.flushDescriptor(flushFD, strict: false)
+            flushUnconfirmed = try PosixIOHints.flushDescriptor(flushFD, strict: false) == .unsupported
         }
 
         // Keep the version being replaced (with any sidecars) in a bounded history so a bad edit or a
@@ -1873,7 +1930,8 @@ public enum BackupSyncer {
         return SQLiteBackupOutcome(
             completed: true,
             datesPreserved: deferredMeta.datesPreserved,
-            metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded
+            metadataDegraded: deferredMeta.metadataDegraded || postCommitDegraded,
+            flushUnconfirmed: flushUnconfirmed
         )
     }
 
