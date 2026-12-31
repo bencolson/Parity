@@ -2135,18 +2135,22 @@ final class AppModel {
                 case .alertFirstButtonReturn:
                     let audit = op?.audit
                     let result = await Task.detached(priority: .userInitiated) {
-                        BackupArchiveReclaimer.execute(plan: plan, audit: audit)
+                        BackupArchiveReclaimer.execute(plan: plan, audit: audit, store: store)
                     }.value
+                    // Files whose master copy went (or changed) while the dialog was open are kept.
+                    let kept = result.skippedChangedCount > 0
+                        ? " Kept \(Fmt.plural(result.skippedChangedCount, "file")) that changed in the session since the check."
+                        : ""
                     if result.succeeded {
-                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName)."
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName).\(kept)"
                         backupSyncNoticeIsWarning = false
                     } else {
-                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error"))."
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error")).\(kept)"
                         backupSyncNoticeIsWarning = true
                     }
                     backupSyncNoticeAt = Date()
                     await refreshBackups(verifyHash: false)
-                    if retrySyncAfterReclaim && plan.satisfiesTarget && result.succeeded {
+                    if retrySyncAfterReclaim && plan.satisfiesTarget && result.succeeded && result.skippedChangedCount == 0 {
                         syncBackupsNow(onlyDestinationID: dest.id)
                     }
                 case .alertSecondButtonReturn:
