@@ -104,7 +104,7 @@ private struct MacStatusScroll: View {
         if !s.notices.isEmpty { NoticesBlock(notices: s.notices) }
         ControlsBlock(mac: mac, snapshot: s)
         if !s.cards.isEmpty {
-            SectionBlock(index: number(.card, in: s), title: s.cards.count == 1 ? "Card" : "Cards") {
+            SectionBlock(title: s.cards.count == 1 ? "Card" : "Cards") {
                 ForEach(s.cards) { CardPanel(card: $0) }
             }
         }
@@ -113,15 +113,15 @@ private struct MacStatusScroll: View {
     /// Backups, timeline and wrap report.
     @ViewBuilder
     private func secondary(_ s: CompanionSnapshot) -> some View {
-        SectionBlock(index: number(.backups, in: s), title: "Backups") {
+        SectionBlock(title: "Backups") {
             BackupsPanel(snapshot: s, macName: mac.name)
         }
         if !s.timeline.isEmpty {
-            SectionBlock(index: number(.timeline, in: s), title: "Timeline") {
+            SectionBlock(title: "Timeline") {
                 TimelinePanel(days: s.timeline)
             }
         }
-        SectionBlock(index: number(.wrapReport, in: s), title: "Wrap report") {
+        SectionBlock(title: "Wrap report") {
             NavigationLink {
                 WrapReportView(mac: mac, snapshot: s)
             } label: {
@@ -129,20 +129,6 @@ private struct MacStatusScroll: View {
             }
             .buttonStyle(.plain)
         }
-    }
-
-    private enum Section: CaseIterable { case card, backups, timeline, wrapReport }
-
-    /// Sections are numbered 01, 02… in reading order, skipping any that aren't shown.
-    private func number(_ section: Section, in s: CompanionSnapshot) -> Int {
-        let shown = Section.allCases.filter {
-            switch $0 {
-            case .card: !s.cards.isEmpty
-            case .timeline: !s.timeline.isEmpty
-            case .backups, .wrapReport: true
-            }
-        }
-        return (shown.firstIndex(of: section) ?? 0) + 1
     }
 
     private func header(_ s: CompanionSnapshot) -> some View {

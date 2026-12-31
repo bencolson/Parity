@@ -56,15 +56,14 @@ extension Font {
 
 // MARK: - Text styles
 
-/// "01 · BACKUPS": the numbered section label from the site.
+/// "BACKUPS": a section's small uppercase label.
 struct Eyebrow: View {
-    var index: Int?
     var title: String
     var trailing: String?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(index.map { String(format: "%02d · ", $0) + title } ?? title)
+            Text(title)
             Spacer(minLength: 8)
             if let trailing { Text(trailing) }
         }
@@ -94,15 +93,13 @@ struct Readout: View {
 
 /// A site section: hairline rule on top, eyebrow, then content.
 struct SectionBlock<Content: View>: View {
-    var index: Int?
     var title: String
     var trailing: String?
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Rectangle().fill(Theme.line).frame(height: 1)
-            Eyebrow(index: index, title: title, trailing: trailing)
+            Eyebrow(title: title, trailing: trailing)
             content
         }
     }
