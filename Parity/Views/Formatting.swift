@@ -206,6 +206,7 @@ struct MenuFooterRow: View {
     }
 }
 
+#if DEBUG
 #Preview("Section header and footer rows") {
     VStack(alignment: .leading, spacing: 8) {
         SectionHeader(title: "Backups", trailing: "2 drives")
@@ -216,3 +217,4 @@ struct MenuFooterRow: View {
     .frame(width: 320)
     .padding()
 }
+#endif

@@ -79,6 +79,7 @@ struct BackupIssueRow: View {
     }
 }
 
+#if DEBUG
 #Preview("Backup errors") {
     BackupIssueList(issues: [
         BackupIssue(volumeName: "Cart_B", error: "Capture/Selects/A_0412.CR3: The drive was disconnected."),
@@ -89,3 +90,4 @@ struct BackupIssueRow: View {
     .frame(width: 360)
     .padding()
 }
+#endif

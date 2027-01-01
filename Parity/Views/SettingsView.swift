@@ -488,9 +488,11 @@ struct AboutSettingsView: View {
     }
 }
 
+#if DEBUG
 #Preview("General") { GeneralSettingsView().environment(AppModel.preview()) }
 #Preview("Backups") { BackupSettingsView().environment(AppModel.preview()) }
 #Preview("Verification") { VerificationSettingsView().environment(AppModel.preview()) }
 #Preview("Updates") { UpdateSettingsView().environment(AppModel.preview()) }
 #Preview("Advanced") { AdvancedSettingsView().environment(AppModel.preview()) }
 #Preview("About") { AboutSettingsView().environment(AppModel.preview()) }
+#endif

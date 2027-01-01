@@ -212,8 +212,10 @@ struct Thumbnail: View {
     }
 }
 
+#if DEBUG
 #Preview("Missing frames review") {
     MissingReviewView()
         .environment(AppModel.preview())
         .frame(width: 720, height: 520)
 }
+#endif

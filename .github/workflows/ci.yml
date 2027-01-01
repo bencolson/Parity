@@ -26,6 +26,13 @@ jobs:
           xcodebuild -project Parity.xcodeproj -scheme ParityiOS -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd-ios \
             CODE_SIGNING_ALLOWED=NO build
+      - name: Build Release (macOS & iOS, unsigned)
+        run: |
+          xcodebuild -project Parity.xcodeproj -scheme Parity -configuration Release \
+            -derivedDataPath build/dd CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project Parity.xcodeproj -scheme ParityiOS -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/dd-ios \
+            CODE_SIGNING_ALLOWED=NO build
 
   relay:
     runs-on: ubuntu-latest
