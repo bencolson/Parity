@@ -22,6 +22,8 @@ public struct BackupVolumeProfile: Sendable, Hashable {
     public var isRotational: Bool
     /// POSIX `st_dev` of the probed mount (used to check same-volume APFS CoW cloning eligibility).
     public var deviceID: Int32
+    /// Volume UUID of the probed mount, if available, so later checks can confirm the same volume is still mounted.
+    public var volumeUUID: String? = nil
     /// Benchmarking only (`parity-bench --no-verify`): commit copies without the read-back checksum and
     /// CR3 checks, to measure what verification costs. The app never sets this.
     public var benchmarkSkipsVerification: Bool = false
@@ -44,7 +46,8 @@ public struct BackupVolumeProfile: Sendable, Hashable {
         timestampTolerance: TimeInterval? = nil,
         wholeDiskID: String? = nil,
         isRotational: Bool = false,
-        deviceID: Int32 = 0
+        deviceID: Int32 = 0,
+        volumeUUID: String? = nil
     ) {
         self.filesystemType = filesystemType
         self.isLocal = isLocal
@@ -57,6 +60,7 @@ public struct BackupVolumeProfile: Sendable, Hashable {
         self.wholeDiskID = wholeDiskID
         self.isRotational = isRotational
         self.deviceID = deviceID
+        self.volumeUUID = volumeUUID
         if let tol = timestampTolerance {
             self.timestampTolerance = tol
         } else {
@@ -136,6 +140,7 @@ public struct BackupVolumeProfile: Sendable, Hashable {
 
         var st = stat()
         let devID: Int32 = (stat(url.path, &st) == 0) ? st.st_dev : 0
+        let volUUID = BackupVolumeCheck.volumeUUID(for: url)
         let (wholeDisk, rotational) = isLocal ? probeDiskTopology(mntFromName: mntFromName) : (nil, false)
 
         return BackupVolumeProfile(
@@ -149,7 +154,8 @@ public struct BackupVolumeProfile: Sendable, Hashable {
             supportsPersistentInodes: persistentInodes,
             wholeDiskID: wholeDisk,
             isRotational: rotational,
-            deviceID: devID
+            deviceID: devID,
+            volumeUUID: volUUID
         )
     }
 

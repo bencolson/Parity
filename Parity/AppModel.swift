@@ -991,6 +991,7 @@ final class AppModel {
         add(r.deletedCount, "deleted")
         add(r.datesCorrectedCount, "dates corrected")
         add(r.changedDuringCopy.count, "changed during copy")
+        if r.cleanupPostponed { counts.append("cleanup postponed") }
         add(r.errors.count, "errors")
         let outcome: String
         if r.disconnected { outcome = "stopped: drive disconnected" }
@@ -1390,6 +1391,7 @@ final class AppModel {
         let datesCorrected = results.reduce(0) { $0 + $1.datesCorrectedCount }
         let errors = results.flatMap(\.errors)
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
+        let cleanupPostponed = results.contains(where: \.cleanupPostponed)
         let disconnected = results.contains(where: \.disconnected)
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let confirmationHeld = results.contains(where: \.confirmationBlocked)
@@ -1415,10 +1417,11 @@ final class AppModel {
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if !errors.isEmpty {
-            backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")"
+            let suffix = cleanupPostponed ? " — cleanup postponed" : ""
+            backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")\(suffix)"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
-        } else if hadChanges || changedDuringCopy > 0 {
+        } else if hadChanges || changedDuringCopy > 0 || cleanupPostponed {
             var parts: [String] = []
             if copied > repaired { parts.append("\((copied - repaired).formatted()) copied") }
             if repaired > 0 { parts.append("\(repaired.formatted()) damaged \(repaired == 1 ? "copy" : "copies") replaced") }
@@ -1428,8 +1431,9 @@ final class AppModel {
             if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
             // Files that changed on the primary mid-copy were skipped, not backed up: say so.
             if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
+            if cleanupPostponed { parts.append("cleanup postponed") }
             backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
-            backupSyncNoticeIsWarning = false
+            backupSyncNoticeIsWarning = cleanupPostponed
             backupSyncNoticeAt = Date()
         } else if let blockingIssue = results.compactMap(\.preflightIssue).first(where: { $0 != .driveNotConnected }) {
             backupSyncNotice = blockingIssue.message
