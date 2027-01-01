@@ -217,6 +217,10 @@ h1 span, h2 span { color: var(--text-dim); }
   display: grid;
   gap: 36px;
 }
+.hero h1 {
+  font-size: clamp(24px, calc((100vw - 2 * var(--gutter)) / 11.5), 42px);
+  max-width: none;
+}
 .h1-rotator { display: grid; }
 .h1-slide {
   grid-area: 1 / 1;
@@ -261,7 +265,7 @@ h1 span, h2 span { color: var(--text-dim); }
     align-items: center;
   }
   .hero-copy { padding-top: 0; }
-  .hero h1 { font-size: clamp(42px, 4.2vw, 54px); max-width: none; }
+  .hero h1 { font-size: clamp(38px, 4.2vw, 54px); max-width: none; }
   .hero-copy .lede { max-width: 48ch; }
   .hero-copy .readout { max-width: none; }
   .hero-art {
