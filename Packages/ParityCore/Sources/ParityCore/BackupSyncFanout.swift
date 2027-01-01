@@ -115,6 +115,7 @@ extension BackupSyncer {
             var interrupted: Bool = false
             var datesNotPreserved: Bool = false
             var metadataDegraded: Bool = false
+            var durabilityUnconfirmed: Bool = false
             var touchedParentDirs: Set<URL> = []
             var touchedRelativeDirs: Set<String> = []
             var archiveFolderUsed: URL? = nil
@@ -410,7 +411,11 @@ extension BackupSyncer {
                                     let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
                                     try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                                     try FileManager.default.moveItem(at: existingURL, to: target)
+                                    let archiveSynced = AttributePreserver.fsyncDirectory(target.deletingLastPathComponent())
                                     fanoutBox.lock.lock()
+                                    if !archiveSynced {
+                                        fanoutBox.tallies[lane.plan.destination.id, default: FanoutTally()].durabilityUnconfirmed = true
+                                    }
                                     fanoutBox.tallies[lane.plan.destination.id, default: FanoutTally()].archiveFolderUsed = runArchiveRoot
                                     fanoutBox.lock.unlock()
                                     logAudit(audit, for: lane.plan)?.append(.init(
@@ -422,6 +427,12 @@ extension BackupSyncer {
                                 job, profile: lane.plan.volumeProfile, tuning: lane.tuning,
                                 destinationID: lane.plan.destination.id, store: store
                             )
+                            // Fan-out files are large, so flushing each one's directory is cheap next
+                            // to the copy, and it lands before the copy is recorded as verified below.
+                            var dirSynced = true
+                            if case .success = outcome {
+                                dirSynced = AttributePreserver.fsyncDirectory(lane.item.destinationURL.deletingLastPathComponent())
+                            }
                             fanoutBox.lock.lock()
                             let id = lane.plan.destination.id
                             switch outcome {
@@ -433,6 +444,7 @@ extension BackupSyncer {
                                 t.shared += 1
                                 if !committed.datesPreserved { t.datesNotPreserved = true }
                                 if committed.metadataDegraded { t.metadataDegraded = true }
+                                if committed.flushUnconfirmed || !dirSynced { t.durabilityUnconfirmed = true }
                                 t.touchedParentDirs.insert(lane.item.destinationURL.deletingLastPathComponent().standardizedFileURL)
                                 var relDir = (relPath as NSString).deletingLastPathComponent
                                 while !relDir.isEmpty && relDir != "." && relDir != "/" {
@@ -527,6 +539,7 @@ extension BackupSyncer {
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
             res.writeSpeed = finish(fanoutSpeeds[id], store: store)
             if let tally {
+                let alreadyLoggedDurability = res.durabilityUnconfirmed
                 res.repairedCount += tally.repaired
                 res.copiedCount += tally.copied
                 res.bytesCopied &+= tally.bytes
@@ -535,13 +548,14 @@ extension BackupSyncer {
                 if tally.interrupted { res.interrupted = true }
                 if tally.datesNotPreserved { res.datesNotPreserved = true }
                 if tally.metadataDegraded { res.metadataDegraded = true }
+                if tally.durabilityUnconfirmed { res.durabilityUnconfirmed = true }
                 if res.archiveFolderURL == nil { res.archiveFolderURL = tally.archiveFolderUsed }
                 res.errors.insert(contentsOf: tally.errors, at: 0)
                 // Fan-out directories still need F_FULLFSYNC and post-order metadata finalization so
                 // renames are durable even when fan-out handled all files and `run()` did not run.
                 if !res.interrupted && !res.disconnected && !tally.touchedParentDirs.isEmpty {
                     for dirURL in tally.touchedParentDirs where FileManager.default.fileExists(atPath: dirURL.path) {
-                        AttributePreserver.fsyncDirectory(dirURL)
+                        if !AttributePreserver.fsyncDirectory(dirURL) { res.durabilityUnconfirmed = true }
                     }
                     AttributePreserver.finalizeDirectoriesPostOrder(
                         touchedRelativeDirectories: tally.touchedRelativeDirs,
@@ -549,6 +563,10 @@ extension BackupSyncer {
                         backupRoot: p.backupRoot,
                         profile: p.volumeProfile
                     )
+                }
+                if !alreadyLoggedDurability && res.durabilityUnconfirmed {
+                    logAudit(audit, for: p)?.append(.init(action: "backup-warning", destination: p.backupRoot.path,
+                                                          note: "Destination filesystem didn't confirm writes were flushed to disk"))
                 }
             }
             remainderBox.lock.lock()
