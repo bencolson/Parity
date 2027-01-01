@@ -97,4 +97,104 @@ struct BackupArchiveReclaimerTests {
         #expect(fm.fileExists(atPath: logURL.path))
         #expect(fm.fileExists(atPath: dbHistURL.path))
     }
+
+    /// A session with two archived CR3s and an archived MP4, each with a master copy in Capture, so
+    /// all three are eligible when planned.
+    private final class Fixture {
+        let root: URL
+        let primary: URL, backup: URL, capture: URL, trash: URL, run: URL
+        let cr3A: URL, cr3B: URL, video: URL
+        let masterA: URL, masterB: URL, masterVideo: URL
+
+        init() throws {
+            root = try TempDir.make()
+            primary = root.appendingPathComponent("Primary")
+            backup = root.appendingPathComponent("Backup")
+            capture = primary.appendingPathComponent("Capture")
+            trash = primary.appendingPathComponent("Trash")
+            run = backup.appendingPathComponent("_Parity/2026-10-01_100000/Capture")
+            let fm = FileManager.default
+            for d in [capture, trash, run] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+
+            let a = SyntheticCR3.make(.init(dateTimeOriginal: "2026:10:01 10:00:01", fileNumber: 2000001, payloadSize: 64 << 10, seed: 11))
+            let b = SyntheticCR3.make(.init(dateTimeOriginal: "2026:10:01 10:00:02", fileNumber: 2000002, payloadSize: 64 << 10, seed: 12))
+            let clip = Data(repeating: 0xEE, count: 90_000)
+            masterA = capture.appendingPathComponent("IMG_0001.CR3"); try a.write(to: masterA)
+            masterB = capture.appendingPathComponent("IMG_0002.CR3"); try b.write(to: masterB)
+            masterVideo = capture.appendingPathComponent("CLIP.MP4"); try clip.write(to: masterVideo)
+            cr3A = run.appendingPathComponent("IMG_0001.CR3"); try a.write(to: cr3A)
+            cr3B = run.appendingPathComponent("IMG_0002.CR3"); try b.write(to: cr3B)
+            video = run.appendingPathComponent("CLIP.MP4"); try clip.write(to: video)
+        }
+
+        deinit {
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        func plan() -> ArchiveReclaimPlan {
+            BackupArchiveReclaimer.plan(primaryRoot: primary, backupRoot: backup, destinationID: "dest-1",
+                                        volumeName: "RR_A", targetBytesToFree: 0, store: nil)
+        }
+    }
+
+    @Test("A frame deleted from the session after the plan keeps its archived copy")
+    func masterDeletedAfterPlan() throws {
+        let f = try Fixture()
+        let plan = f.plan()
+        #expect(plan.entriesToRemove.count == 3)
+
+        // While the confirmation is on screen, the master frame goes.
+        try FileManager.default.removeItem(at: f.masterA)
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.skippedChangedCount == 1)
+        #expect(res.removedCount == 2)
+        #expect(FileManager.default.fileExists(atPath: f.cr3A.path), "Its archived copy may be the last one left")
+        #expect(!FileManager.default.fileExists(atPath: f.cr3B.path))
+    }
+
+    @Test("A frame moved to the session's Trash after the plan keeps its archived copy")
+    func masterTrashedAfterPlan() throws {
+        let f = try Fixture()
+        let plan = f.plan()
+        try FileManager.default.moveItem(at: f.masterB, to: f.trash.appendingPathComponent("IMG_0002.CR3"))
+        try FileManager.default.removeItem(at: f.masterVideo)
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.skippedChangedCount == 2)
+        #expect(FileManager.default.fileExists(atPath: f.cr3B.path))
+        #expect(FileManager.default.fileExists(atPath: f.video.path))
+        #expect(!FileManager.default.fileExists(atPath: f.cr3A.path))
+    }
+
+    @Test("An archived file that changed after the plan is left alone")
+    func archivedFileChangedAfterPlan() throws {
+        let f = try Fixture()
+        let plan = f.plan()
+        // Same name, different content and size: not what was confirmed.
+        try Data(repeating: 0x11, count: 1234).write(to: f.video)
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.skippedChangedCount == 1)
+        #expect(FileManager.default.fileExists(atPath: f.video.path))
+    }
+
+    @Test("Execution never deletes more than was confirmed, even if more became eligible")
+    func neverMoreThanConfirmed() throws {
+        let f = try Fixture()
+        var plan = f.plan()
+        // Confirm only one file.
+        plan.entriesToRemove = plan.entriesToRemove.filter { $0.url.lastPathComponent == "IMG_0001.CR3" }
+        // A new eligible export arrives in the archive after the plan.
+        let export = f.backup.appendingPathComponent("_Parity/2026-10-01_100000/Output/NEW.tif")
+        try FileManager.default.createDirectory(at: export.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x22, count: 5000).write(to: export)
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.removedCount == 1)
+        #expect(!FileManager.default.fileExists(atPath: f.cr3A.path))
+        #expect(FileManager.default.fileExists(atPath: f.cr3B.path))
+        #expect(FileManager.default.fileExists(atPath: f.video.path))
+        #expect(FileManager.default.fileExists(atPath: export.path))
+    }
 }

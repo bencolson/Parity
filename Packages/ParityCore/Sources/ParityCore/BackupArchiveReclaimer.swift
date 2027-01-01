@@ -22,6 +22,8 @@ public struct ArchiveReclaimPlan: Sendable, Hashable {
 
     public var destinationID: String
     public var volumeName: String
+    /// The master session the plan was checked against, so `execute` can check it again.
+    public var primaryRoot: URL
     public var archiveRoot: URL
     public var targetBytesToFree: UInt64
     /// Oldest eligible files selected for removal (stopped once `targetBytesToFree` is reached).
@@ -45,6 +47,9 @@ public struct ArchiveReclaimResult: Sendable, Hashable {
     public var removedCount: Int = 0
     public var bytesFreed: UInt64 = 0
     public var skippedProtectedCount: Int = 0
+    /// Approved files left in place because, by the time of deleting, they no longer passed the
+    /// plan's checks: the master copy went (or moved to Trash), or the archived file changed.
+    public var skippedChangedCount: Int = 0
     public var errors: [String] = []
 
     public var succeeded: Bool { errors.isEmpty }
@@ -73,7 +78,7 @@ public enum BackupArchiveReclaimer {
 
         guard fm.fileExists(atPath: archiveRoot.path) else {
             return ArchiveReclaimPlan(
-                destinationID: destinationID, volumeName: volumeName, archiveRoot: archiveRoot,
+                destinationID: destinationID, volumeName: volumeName, primaryRoot: primaryRoot, archiveRoot: archiveRoot,
                 targetBytesToFree: targetBytesToFree, entriesToRemove: [],
                 totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0
             )
@@ -117,7 +122,7 @@ public enum BackupArchiveReclaimer {
 
         guard !rawCandidates.isEmpty else {
             return ArchiveReclaimPlan(
-                destinationID: destinationID, volumeName: volumeName, archiveRoot: archiveRoot,
+                destinationID: destinationID, volumeName: volumeName, primaryRoot: primaryRoot, archiveRoot: archiveRoot,
                 targetBytesToFree: targetBytesToFree, entriesToRemove: [],
                 totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0
             )
@@ -204,6 +209,7 @@ public enum BackupArchiveReclaimer {
         return ArchiveReclaimPlan(
             destinationID: destinationID,
             volumeName: volumeName,
+            primaryRoot: primaryRoot,
             archiveRoot: archiveRoot,
             targetBytesToFree: targetBytesToFree,
             entriesToRemove: selected,
@@ -215,11 +221,34 @@ public enum BackupArchiveReclaimer {
 
     /// Deletes the planned eligible archived files from `_Parity`, writes audit entries, and prunes
     /// any timestamped folders under `_Parity` that become empty.
-    public static func execute(plan: ArchiveReclaimPlan, audit: AuditLog?) -> ArchiveReclaimResult {
+    ///
+    /// The plan was checked when it was made, but the session can change while the confirmation is
+    /// on screen: a frame deleted or trashed in Capture One no longer counts as having a master copy.
+    /// So every approved file is checked again, the same way the plan checked it, against the disk as
+    /// it is now. Only files that were approved and still pass, at the same size, are deleted: never
+    /// more than was confirmed, and nothing that has become protected since.
+    public static func execute(plan: ArchiveReclaimPlan, audit: AuditLog?, store: IndexStore? = nil) -> ArchiveReclaimResult {
         let fm = FileManager.default
         var result = ArchiveReclaimResult(skippedProtectedCount: plan.protectedCount)
 
+        let current = Self.plan(
+            primaryRoot: plan.primaryRoot,
+            backupRoot: plan.archiveRoot.deletingLastPathComponent(),
+            destinationID: plan.destinationID,
+            volumeName: plan.volumeName,
+            targetBytesToFree: 0, // every eligible file, not just the oldest few
+            store: store
+        )
+        let stillEligible = Dictionary(
+            current.entriesToRemove.map { ($0.url.standardizedFileURL.path, $0.size) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         for entry in plan.entriesToRemove where !entry.isProtected {
+            guard stillEligible[entry.url.standardizedFileURL.path] == entry.size else {
+                result.skippedChangedCount += 1
+                continue
+            }
             do {
                 try BackupSyncer.ensureInsideRoot(entry.url, root: plan.archiveRoot)
                 var st = stat()
