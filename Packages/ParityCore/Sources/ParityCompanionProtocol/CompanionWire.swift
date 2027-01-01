@@ -41,6 +41,49 @@ public enum CompanionWireMessage: Codable, Sendable, Hashable {
     case revoked
 }
 
+// A stable JSON shape the relay (TypeScript) can read without knowing Swift's enum encoding:
+// {"type": "envelope", "envelope": {...}}, {"type": "hello", "deviceID": "..."}, {"type": "revoked"}.
+extension CompanionWireMessage {
+    private enum CodingKeys: String, CodingKey {
+        case type, pair, pairAck, deviceID, envelope
+    }
+
+    private enum Kind: String, Codable {
+        case pair, pairAck, hello, envelope, revoked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(Kind.self, forKey: .type) {
+        case .pair: self = .pair(try c.decode(PairingRequest.self, forKey: .pair))
+        case .pairAck: self = .pairAck(try c.decode(PairingAck.self, forKey: .pairAck))
+        case .hello: self = .hello(deviceID: try c.decode(UUID.self, forKey: .deviceID))
+        case .envelope: self = .envelope(try c.decode(CompanionEnvelope.self, forKey: .envelope))
+        case .revoked: self = .revoked
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pair(let request):
+            try c.encode(Kind.pair, forKey: .type)
+            try c.encode(request, forKey: .pair)
+        case .pairAck(let ack):
+            try c.encode(Kind.pairAck, forKey: .type)
+            try c.encode(ack, forKey: .pairAck)
+        case .hello(let deviceID):
+            try c.encode(Kind.hello, forKey: .type)
+            try c.encode(deviceID, forKey: .deviceID)
+        case .envelope(let envelope):
+            try c.encode(Kind.envelope, forKey: .type)
+            try c.encode(envelope, forKey: .envelope)
+        case .revoked:
+            try c.encode(Kind.revoked, forKey: .type)
+        }
+    }
+}
+
 public enum CompanionWireError: Error, Equatable, Sendable {
     case messageTooLarge(Int)
     case emptyMessage

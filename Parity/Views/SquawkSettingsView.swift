@@ -15,7 +15,7 @@ struct SquawkSettingsView: View {
         let server = model.companion
         Form {
             Section {
-                Toggle("Allow companion devices on local network", isOn: Binding(
+                Toggle("Allow Parity Squawk on iPhone and iPad", isOn: Binding(
                     get: { model.settings.squawkEnabled },
                     set: { enabled in
                         model.setSquawkEnabled(enabled)
@@ -25,10 +25,17 @@ struct SquawkSettingsView: View {
                 LabeledContent("Status") {
                     statusBadge(server: server)
                 }
+                if model.settings.squawkEnabled, !server.pairedDevices.isEmpty {
+                    LabeledContent("Relay") {
+                        let up = server.relayConnectedDeviceIDs.count
+                        Text(up == server.pairedDevices.count ? "Connected" : up > 0 ? "\(up) of \(server.pairedDevices.count) connected" : "Connecting…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 Text("Parity Squawk")
             } footer: {
-                Text("Monitor active sessions, cards, backups and wrap reports from Parity Squawk on iPhone or iPad over your local network. All traffic is end-to-end encrypted.")
+                Text("Monitor sessions, cards, backups and wrap reports from Parity Squawk on iPhone or iPad. On the same Wi-Fi it connects directly; anywhere else it goes through the relay. Everything is end-to-end encrypted, so the relay can't read it.")
             }
 
             if model.settings.squawkEnabled {
@@ -75,7 +82,7 @@ struct SquawkSettingsView: View {
                 Text("Paired Devices")
             } footer: {
                 if !server.pairedDevices.isEmpty {
-                    Text("Removing a device immediately disconnects it and deletes its encryption keys from this Mac’s Keychain.")
+                    Text("Removing a device immediately disconnects it and deletes its encryption keys from this Mac’s Keychain. To change a device’s role, remove it and pair it again.")
                 }
             }
         }
@@ -202,16 +209,9 @@ struct SquawkSettingsView: View {
                 }
             }
             Spacer(minLength: 8)
-            Picker("", selection: Binding(
-                get: { device.role },
-                set: { server.updateRole(for: device.id, to: $0) }
-            )) {
-                Text("Controller").tag(CompanionRole.controller)
-                Text("Viewer").tag(CompanionRole.viewer)
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(width: 108)
+            Text(device.role.displayName)
+                .font(.callout)
+                .foregroundStyle(.secondary)
             Button {
                 server.revokeDevice(device.id)
                 onLayoutChange?()
