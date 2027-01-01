@@ -543,6 +543,7 @@ private struct ToastView: View {
     }
 }
 
+#if DEBUG
 #Preview("Cart A · Controller") {
     NavigationStack { StatusView() }
         .environment(CompanionStore.preview())
@@ -560,3 +561,4 @@ private struct ToastView: View {
         .environment(CompanionStore.preview())
         .preferredColorScheme(.dark)
 }
+#endif

@@ -153,8 +153,10 @@ private struct MacNameField: View {
     }
 }
 
+#if DEBUG
 #Preview("Settings") {
     SettingsSheet()
         .environment(CompanionStore.preview())
         .preferredColorScheme(.dark)
 }
+#endif

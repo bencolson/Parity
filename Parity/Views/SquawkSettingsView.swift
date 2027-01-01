@@ -240,7 +240,9 @@ private enum QRCodeRenderer {
     }
 }
 
+#if DEBUG
 #Preview("Squawk") {
     SquawkSettingsView()
         .environment(AppModel.preview())
 }
+#endif

@@ -1270,6 +1270,7 @@ struct ProxyList: View {
     }
 }
 
+#if DEBUG
 #Preview("Menu: session with backups") {
     MenuPanel(expanded: true)
         .environment(AppModel.preview())
@@ -1287,3 +1288,4 @@ struct ProxyList: View {
         .environment(AppModel())
         .frame(width: 360)
 }
+#endif

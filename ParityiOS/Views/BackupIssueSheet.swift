@@ -83,8 +83,10 @@ struct BackupIssueSheet: View {
     }
 }
 
+#if DEBUG
 #Preview("Held for review") {
     let backup = PreviewData.heldBackup
     return BackupIssueSheet(backup: backup, issue: backup.issue!, macName: "Cart A")
         .preferredColorScheme(.dark)
 }
+#endif
