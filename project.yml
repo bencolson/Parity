@@ -79,7 +79,7 @@ targets:
     info:
       path: ParityiOS/Info.plist
       properties:
-        CFBundleDisplayName: Parity Squawk
+        CFBundleDisplayName: Parity
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
