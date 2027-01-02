@@ -419,6 +419,13 @@ enum PosixIOHints {
         throw ParityError.io("Flush file", err)
     }
 
+    /// Explicitly sets or clears Darwin throttled disk I/O policy (`IOPOL_THROTTLE` vs `IOPOL_DEFAULT`)
+    /// on the calling thread, allowing an in-flight background pass to restore full I/O priority
+    /// immediately when shooting pauses.
+    static func setThreadThrottledIO(_ enabled: Bool) {
+        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, enabled ? IOPOL_THROTTLE : IOPOL_DEFAULT)
+    }
+
     /// Runs `body` with thread-scoped Darwin throttled disk I/O policy (`IOPOL_THROTTLE`) so macOS
     /// schedules background backup reads/writes strictly behind interactive tethering I/O.
     static func withThrottledIOPolicy<T>(_ enabled: Bool, _ body: () throws -> T) rethrows -> T {
@@ -722,14 +729,18 @@ final class PipelinedVerifier: @unchecked Sendable {
             close(syncFD)
 
             if !tuning.skipsVerification {
-                let verifyChunkSize = job.bandwidthLimiter != nil ? min(tuning.slabBytes, 1 << 20) : tuning.slabBytes
-                let actualHash = try PosixIOHints.withThrottledIOPolicy(job.throttledIO) {
+                let currentlyThrottled = job.throttledIO && (job.bandwidthLimiter?.isEnabled ?? true)
+                let verifyChunkSize = currentlyThrottled ? min(tuning.slabBytes, 1 << 20) : tuning.slabBytes
+                let stopCheck: (() -> Bool)? = (job.gate != nil || job.shouldStop != nil) ? {
+                    (job.gate?.isCancelled == true) || (job.shouldStop?() == true)
+                } : nil
+                let actualHash = try PosixIOHints.withThrottledIOPolicy(currentlyThrottled) {
                     try XXHash64.hashFile(
                         tmpURL,
                         noCache: true,
                         readAhead: tuning.useReadAhead,
                         chunkSize: verifyChunkSize,
-                        shouldStop: job.shouldStop,
+                        shouldStop: stopCheck,
                         onChunk: job.bandwidthLimiter.map { limiter in
                             { count in
                                 limiter.consume(UInt64(count), gate: job.gate, shouldStop: job.shouldStop)
@@ -885,6 +896,7 @@ final class LargeReadBurst: @unchecked Sendable {
     private let pool: AlignedSlabPool
     private let sourceName: String
     private let throttledIO: Bool
+    private let limiter: IOBandwidthLimiter?
 
     private let condition = NSCondition()
     private var queue: [Chunk] = []
@@ -898,7 +910,7 @@ final class LargeReadBurst: @unchecked Sendable {
 
     init(fd: Int32, from offset: UInt64, size: UInt64, chunkSize: Int, state: LargeReadState,
          strideSize: UInt64, relativePath: String, readAhead: Bool, pool: AlignedSlabPool,
-         sourceName: String, throttledIO: Bool = false) {
+         sourceName: String, throttledIO: Bool = false, limiter: IOBandwidthLimiter? = nil) {
         self.fd = fd
         self.startOffset = offset
         self.size = size
@@ -910,17 +922,19 @@ final class LargeReadBurst: @unchecked Sendable {
         self.pool = pool
         self.sourceName = sourceName
         self.throttledIO = throttledIO
+        self.limiter = limiter
     }
 
     /// Runs the reader on a dedicated thread, never Swift Concurrency's cooperative pool.
     func start() {
+        let activeThrottle = throttledIO && (limiter?.isEnabled ?? true)
         let thread = Thread { [self] in
-            PosixIOHints.withThrottledIOPolicy(throttledIO) {
+            PosixIOHints.withThrottledIOPolicy(activeThrottle) {
                 run()
             }
             done.signal()
         }
-        thread.qualityOfService = throttledIO ? .background : .userInitiated
+        thread.qualityOfService = activeThrottle ? .background : .userInitiated
         thread.start()
     }
 

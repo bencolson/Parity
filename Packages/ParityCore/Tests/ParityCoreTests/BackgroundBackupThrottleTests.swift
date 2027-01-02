@@ -116,4 +116,101 @@ struct BackgroundBackupThrottleTests {
         let effectiveRate = Double(limiter.totalPacedBytes) / max(elapsedSec, 0.001)
         #expect(effectiveRate <= Double(6 << 20) * 1.15, "Effective paced I/O rate (\(effectiveRate) B/s) must stay within the configured limit")
     }
+
+    @Test("Cancelling during throttled checksum read-back reports interrupted with zero errors")
+    func pauseDuringChecksumReadBackIsCleanInterruptionNotError() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-300)
+
+        let primary = tmp.appendingPathComponent("Primary/ShootPauseVerify", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/ShootPauseVerify", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+
+        // 3 MiB file paced at 6 MiB/s: streaming consumes 3 MiB, then checksum read-back consumes another 3 MiB.
+        let payloadSize = 3 << 20
+        let fileURL = primary.appendingPathComponent("Capture/CLIP_PAUSE.MOV")
+        try Data(repeating: 0x3C, count: payloadSize).write(to: fileURL)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: fileURL.path)
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "BgDrive", syncMode: .sync)
+        var policy = BackupSyncPolicy(settleWindow: 0)
+        policy.backgroundThrottled = true
+        policy.backgroundBandwidthBytesPerSecond = 6 << 20
+
+        let plan = BackupPlanner.plan(primarySession: session, destination: dest, store: nil, policy: policy)
+        let gate = ExecutionGate()
+        let limiter = IOBandwidthLimiter(bytesPerSecond: 6 << 20, enabled: true)
+
+        // Cancel the gate as soon as streaming finishes and checksum read-back starts pacing (> payloadSize).
+        let cancelThread = Thread {
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if limiter.totalPacedBytes > UInt64(payloadSize) {
+                    gate.cancel()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        cancelThread.start()
+
+        let result = BackupSyncer.execute(plan: plan, store: nil, audit: nil, gate: gate, bandwidthLimiter: limiter)
+        #expect(result.interrupted, "Cancelling during checksum read-back must mark the run interrupted")
+        #expect(result.errors.isEmpty, "Cancelling during checksum read-back must never record a copy error: \(result.errors)")
+        #expect(!result.disconnected)
+    }
+
+    @Test("Explicit user pause snoozes the 10-minute background trigger so the next frame does not restart it")
+    func userPauseSnoozesBackgroundTriggerAcrossSubsequentFrames() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var schedule = BackgroundBackupSchedule(idleDelay: 120, maxWaitWithoutBackup: 600, now: start)
+        schedule.noteActivity(at: start)
+        let atTenMinutes = start.addingTimeInterval(600)
+        schedule.noteActivity(at: atTenMinutes)
+        #expect(schedule.decision(at: atTenMinutes) == .startBackgroundThrottled)
+
+        // User clicks Pause at 605 s.
+        let pausedAt = start.addingTimeInterval(605)
+        schedule.noteUserPaused(at: pausedAt)
+
+        // Another frame arrives 10 s later: must wait, NOT immediately restart the background backup.
+        let nextFrame = start.addingTimeInterval(615)
+        schedule.noteActivity(at: nextFrame)
+        if case .wait = schedule.decision(at: nextFrame) {
+            // expected
+        } else {
+            Issue.record("Expected .wait after user pause, got \(schedule.decision(at: nextFrame))")
+        }
+
+        // Only after a fresh 10-minute streak without an idle pause does it trigger again.
+        let tenMoreMinutes = pausedAt.addingTimeInterval(600)
+        schedule.noteActivity(at: tenMoreMinutes)
+        #expect(schedule.decision(at: tenMoreMinutes) == .startBackgroundThrottled)
+    }
+
+    @Test("Thread disk I/O policy toggles cleanly between IOPOL_THROTTLE and IOPOL_DEFAULT on a dedicated thread")
+    func threadIOPolicyTogglesBackToDefaultOnUnthrottle() {
+        final class Box: @unchecked Sendable {
+            var afterThrottle: Int32 = -1
+            var afterDefault: Int32 = -1
+        }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            PosixIOHints.setThreadThrottledIO(true)
+            box.afterThrottle = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+            PosixIOHints.setThreadThrottledIO(false)
+            box.afterDefault = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+            done.signal()
+        }
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        done.wait()
+        #expect(box.afterThrottle == IOPOL_THROTTLE)
+        #expect(box.afterDefault == IOPOL_DEFAULT)
+    }
 }

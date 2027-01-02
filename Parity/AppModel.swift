@@ -1206,7 +1206,10 @@ final class AppModel {
     /// Stops the active backup pass cleanly by cancelling its gate, flushing open staging files
     /// and recording a clean-pause checkpoint (`clean_flush = 1`) for instant zero-reread resume.
     func pauseBackupSync() {
+        let now = Date()
+        backupSchedule.noteUserPaused(at: now)
         activeSyncGate?.cancel()
+        scheduleIdleBackupTimer(now: now)
     }
 
     /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
@@ -1467,16 +1470,6 @@ final class AppModel {
 
         let interrupted = results.contains(where: \.interrupted)
         let disconnectedNow = results.contains(where: \.disconnected)
-        if !interrupted {
-            let completedAt = Date()
-            lastAutoSync = completedAt
-            if !disconnectedNow {
-                backupSchedule.noteBackupCompleted(passStartedAt: passStartedAt, finishedAt: completedAt)
-                lastCompletedBackupAt = completedAt
-            }
-            scheduleIdleBackupTimer(now: completedAt)
-        }
-
         let copied = results.reduce(0) { $0 + $1.copiedCount }
         let moved = results.reduce(0) { $0 + $1.movedCount }
         let archived = results.reduce(0) { $0 + $1.archivedCount }
@@ -1493,6 +1486,19 @@ final class AppModel {
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let confirmationHeld = results.contains(where: \.confirmationBlocked)
         let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
+
+        if !interrupted {
+            let completedAt = Date()
+            lastAutoSync = completedAt
+            let anyCleanPass = hadChanges || results.contains {
+                !$0.confirmationBlocked && $0.preflightIssue == nil && !$0.disconnected && $0.errors.isEmpty
+            }
+            if !disconnectedNow && anyCleanPass {
+                backupSchedule.noteBackupCompleted(passStartedAt: passStartedAt, finishedAt: completedAt)
+                lastCompletedBackupAt = completedAt
+            }
+            scheduleIdleBackupTimer(now: completedAt)
+        }
 
         backupSyncPaused = interrupted
         // An automatic run with nothing to do leaves the last notice up, so its details stay too.

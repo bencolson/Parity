@@ -216,6 +216,15 @@ public struct BackgroundBackupSchedule: Sendable, Hashable {
         }
     }
 
+    /// Records that the user explicitly paused an automatic backup pass, snoozing the 10-minute
+    /// background trigger from `now` so the very next frame doesn't immediately restart it.
+    public mutating func noteUserPaused(at now: Date) {
+        if now > lastFrameActivity {
+            lastFrameActivity = now
+        }
+        activityStreakStart = now
+    }
+
     /// Evaluates what automatic backup action (if any) is due at `now`.
     public func decision(at now: Date) -> Decision {
         let clampedIdle = BackupIdleDelay.clamped(idleDelay)

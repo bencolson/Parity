@@ -198,24 +198,41 @@ public enum BackupSyncer {
                 ? IOBandwidthLimiter(bytesPerSecond: IOBandwidthLimiter.recommendedBytesPerSecond(for: plan.sourceProfile, policy: plan.policy))
                 : nil
         )
-        var tuning = plan.tuning
+        let baseTuning = plan.tuning
         if throttledIO {
-            // Limit background work to a single worker, 1 MiB slabs, and non-pipelined verification
-            // so CPU, memory, and disk queue depth stay gently within ~20% during active shooting.
-            tuning.smallFileWorkers = 1
-            tuning.slabBytes = min(tuning.slabBytes, 1 << 20)
-            tuning.ringSlabCount = min(tuning.ringSlabCount, 2)
-            tuning.pipelineVerification = false
+            // Run on a dedicated POSIX Thread rather than Swift Concurrency's cooperative pool:
+            // macOS rejects `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, ...)` with EINVAL
+            // on GCD/cooperative pool threads, whereas a dedicated Thread honours IOPOL_THROTTLE
+            // and switches cleanly back to IOPOL_DEFAULT the moment shooting pauses.
+            final class ResultBox: @unchecked Sendable { var value: BackupSyncResult? }
+            let box = ResultBox()
+            let done = DispatchSemaphore(value: 0)
+            let initialResult = result
+            let thread = Thread {
+                var r = initialResult
+                PosixIOHints.setThreadThrottledIO(effectiveLimiter?.isEnabled ?? true)
+                box.value = runBody(
+                    plan: plan, result: &r, fm: FileManager.default, backupRoot: backupRoot, tuning: baseTuning,
+                    throttledIO: throttledIO, limiter: effectiveLimiter, store: store, audit: audit,
+                    gate: gate, shouldStop: shouldStop, writeSpeed: writeSpeed,
+                    priorCopyFailures: priorCopyFailures, throttleProgress: throttleProgress,
+                    progress: progress, injectDestinationError: injectDestinationError
+                )
+                done.signal()
+            }
+            thread.name = "com.paritycapture.parity.sync-throttled"
+            thread.qualityOfService = .userInitiated
+            thread.start()
+            done.wait()
+            return box.value ?? result
         }
-        return PosixIOHints.withThrottledIOPolicy(throttledIO) {
-            runBody(
-                plan: plan, result: &result, fm: fm, backupRoot: backupRoot, tuning: tuning,
-                throttledIO: throttledIO, limiter: effectiveLimiter, store: store, audit: audit,
-                gate: gate, shouldStop: shouldStop, writeSpeed: writeSpeed,
-                priorCopyFailures: priorCopyFailures, throttleProgress: throttleProgress,
-                progress: progress, injectDestinationError: injectDestinationError
-            )
-        }
+        return runBody(
+            plan: plan, result: &result, fm: fm, backupRoot: backupRoot, tuning: baseTuning,
+            throttledIO: throttledIO, limiter: effectiveLimiter, store: store, audit: audit,
+            gate: gate, shouldStop: shouldStop, writeSpeed: writeSpeed,
+            priorCopyFailures: priorCopyFailures, throttleProgress: throttleProgress,
+            progress: progress, injectDestinationError: injectDestinationError
+        )
     }
 
     private static func runBody(
@@ -241,6 +258,9 @@ public enum BackupSyncer {
                 if !gate.waitIfPaused() { return true }
             }
             return shouldStop?() == true
+        }
+        func isCurrentlyThrottled() -> Bool {
+            throttledIO && (limiter?.isEnabled ?? true)
         }
 
         // Ensure backup root exists (for newly approved folder suggestions).
@@ -723,6 +743,8 @@ public enum BackupSyncer {
 
             for batch in chunks {
                 if stopped() { result.interrupted = true; break }
+                let batchThrottled = isCurrentlyThrottled()
+                if throttledIO { PosixIOHints.setThreadThrottledIO(batchThrottled) }
 
                 final class StagedSmallBox: @unchecked Sendable {
                     let lock = NSLock()
@@ -735,7 +757,8 @@ public enum BackupSyncer {
                 }
                 let box = StagedSmallBox()
                 let batchSnapshot = batch
-                let effectiveWorkers = min(workerCount, batchSnapshot.count)
+                let batchWorkers = batchThrottled ? 1 : workerCount
+                let effectiveWorkers = min(batchWorkers, batchSnapshot.count)
 
                 // Use concurrentPerform so the calling thread participates directly, preventing
                 // libdispatch cooperative-pool starvation when called from Swift Concurrency tasks.
@@ -768,7 +791,7 @@ public enum BackupSyncer {
                                 gate: gate,
                                 shouldStop: shouldStop,
                                 limiter: limiter,
-                                throttledIO: throttledIO
+                                throttledIO: batchThrottled
                             ) {
                             case .staged(let staged):
                                 addProgressBytes(item.sourceSize, phaseLabel, item.relativePath)
@@ -808,15 +831,16 @@ public enum BackupSyncer {
                         var nextIndex = 0
                         var completed: [(PipelinedVerifier.CompletedCommit, Bool)] = []
                         var disconnected = false
+                        var interrupted = false
                         var errors: [String] = []
                     }
                     let cbox = CommitBox()
-                    let commitWorkers = min(workerCount, stagedSnapshot.count)
+                    let commitWorkers = min(batchWorkers, stagedSnapshot.count)
                     DispatchQueue.concurrentPerform(iterations: commitWorkers) { _ in
                         while true {
                             cbox.lock.lock()
                             let idx = cbox.nextIndex
-                            if cbox.disconnected || idx >= stagedSnapshot.count {
+                            if cbox.disconnected || cbox.interrupted || idx >= stagedSnapshot.count {
                                 cbox.lock.unlock()
                                 return
                             }
@@ -856,26 +880,38 @@ public enum BackupSyncer {
                                 cbox.completed.append((committed, entry.wasCloned))
                                 cbox.lock.unlock()
                             case .failure(let error):
-                                let disc = checkDisconnected(error)
-                                cbox.lock.lock()
-                                if disc { cbox.disconnected = true }
-                                else {
-                                    cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit))
-                                    _ = recordDestinationFailure(error)
+                                if error is XXHash64.HashCancelled {
+                                    cbox.lock.lock()
+                                    cbox.interrupted = true
+                                    cbox.lock.unlock()
+                                } else {
+                                    let disc = checkDisconnected(error)
+                                    cbox.lock.lock()
+                                    if disc { cbox.disconnected = true }
+                                    else {
+                                        cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit))
+                                        _ = recordDestinationFailure(error)
+                                    }
+                                    cbox.lock.unlock()
                                 }
-                                cbox.lock.unlock()
                             }
+                        }
+                    }
+                    if cbox.interrupted {
+                        for idx in cbox.nextIndex..<stagedSnapshot.count {
+                            unlink(stagedSnapshot[idx].tmpURL.path)
                         }
                     }
                     for (committed, wasCloned) in cbox.completed {
                         recordCompletedCopy(committed, wasCloned, false, 20)
                     }
                     if cbox.disconnected { result.disconnected = true }
+                    if cbox.interrupted { result.interrupted = true }
                     if !cbox.errors.isEmpty { result.errors.append(contentsOf: cbox.errors) }
                 }
 
-                if box.disconnected { result.disconnected = true; break }
-                if box.interrupted { result.interrupted = true; break }
+                if result.disconnected || box.disconnected { result.disconnected = true; break }
+                if result.interrupted || box.interrupted { result.interrupted = true; break }
                 if !box.errors.isEmpty { result.errors.append(contentsOf: box.errors) }
                 if ioErrors.tripped { noteDriveFailingIfTripped(); break }
             }
@@ -907,6 +943,8 @@ public enum BackupSyncer {
 
             for item in largeCopies {
                 if stopped() { result.interrupted = true; break }
+                let itemThrottled = isCurrentlyThrottled()
+                if throttledIO { PosixIOHints.setThreadThrottledIO(itemThrottled) }
                 emit(phaseLabel, item.relativePath)
 
                 let maxAttempts = 1 + plan.policy.maxTransientRetries
@@ -959,7 +997,12 @@ public enum BackupSyncer {
                                         destinationID: plan.destination.id, store: store
                                     ) {
                                     case .success(let committed): recordCompletedCopy(committed, true, true, 4)
-                                    case .failure(let err): throw err
+                                    case .failure(let err):
+                                        if err is XXHash64.HashCancelled {
+                                            result.interrupted = true
+                                        } else {
+                                            throw err
+                                        }
                                     }
                                     break
                                 }
@@ -1023,7 +1066,7 @@ public enum BackupSyncer {
                                 }
                             )
                             submittedToVerifier = true
-                            verifier.submit(job, synchronous: !tuning.pipelineVerification)
+                            verifier.submit(job, synchronous: isCurrentlyThrottled() || !tuning.pipelineVerification)
                         }
                         break
                     } catch {
@@ -1058,7 +1101,9 @@ public enum BackupSyncer {
             }
             let verified = verifier.waitAll()
             for (item, error) in verified.errors {
-                if checkDisconnected(error) {
+                if error is XXHash64.HashCancelled {
+                    result.interrupted = true
+                } else if checkDisconnected(error) {
                     result.disconnected = true
                 } else {
                     result.errors.append(failure(item, error, plan: plan, audit: audit))
@@ -1933,12 +1978,15 @@ public enum BackupSyncer {
                 // One burst: a reader thread reads and hashes ahead into the slab ring while this thread
                 // writes, so the source read and the hashing overlap the destination write. A pause or stop
                 // ends the burst at the next chunk boundary; chunks read ahead are dropped and re-read later.
+                let burstChunkSize = (throttledIO && (limiter?.isEnabled ?? true))
+                    ? min(chunkSize, 1 << 20)
+                    : chunkSize
                 let burst = LargeReadBurst(
-                    fd: srcFD, from: offset, size: item.sourceSize, chunkSize: chunkSize,
+                    fd: srcFD, from: offset, size: item.sourceSize, chunkSize: burstChunkSize,
                     state: readState, strideSize: useResumable ? strideSize : 0,
                     relativePath: item.relativePath, readAhead: tuning.useReadAhead,
                     pool: slabPool, sourceName: item.sourceURL.lastPathComponent,
-                    throttledIO: throttledIO
+                    throttledIO: throttledIO, limiter: limiter
                 )
                 burst.start()
                 var writeError: Error?

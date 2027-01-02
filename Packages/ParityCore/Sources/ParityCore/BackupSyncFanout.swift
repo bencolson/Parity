@@ -339,7 +339,7 @@ extension BackupSyncer {
                     strideSize: 0, relativePath: relPath,
                     readAhead: liveTargets[0].plan.sourceProfile.isLocal,
                     pool: slabPool, sourceName: relPath,
-                    throttledIO: throttledIO
+                    throttledIO: throttledIO, limiter: sharedLimiter
                 )
                 burst.start()
                 var stopWriting = false
@@ -553,7 +553,9 @@ extension BackupSyncer {
                                 ))
                             case .failure(let err):
                                 var t = fanoutBox.tallies[id, default: FanoutTally()]
-                                if BackupIOErrors.isDestinationDisconnected(
+                                if err is XXHash64.HashCancelled {
+                                    t.interrupted = true
+                                } else if BackupIOErrors.isDestinationDisconnected(
                                     err,
                                     backupRoot: lane.plan.backupRoot,
                                     expectedDeviceID: lane.plan.volumeProfile.deviceID,
@@ -580,7 +582,11 @@ extension BackupSyncer {
                             }
                         }
                     }
-                    if pipelineCommits { commitThread.submit(commitAll) } else { commitAll() }
+                    if pipelineCommits && !(throttledIO && (sharedLimiter?.isEnabled ?? true)) {
+                        commitThread.submit(commitAll)
+                    } else {
+                        commitAll()
+                    }
                 }
             }
         }
