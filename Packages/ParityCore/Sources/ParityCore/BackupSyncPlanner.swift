@@ -1021,13 +1021,9 @@ public enum BackupPlanner {
         return ha == hb
     }
 
-    /// Non-CR3 camera RAW and video extensions protected by manifest-based backup-only detection.
-    private static let nonCR3CameraCaptureExtensions: Set<String> = CardScanner.videoExtensions.union([
-        "cr2", "nef", "nrw", "arw", "srf", "sr2", "raf", "iiq", "dng", "orf", "rw2", "pef", "srw", "3fr", "fff", "eip",
-    ])
-
+    /// Non-CR3 camera RAW, video, and still capture extensions protected by backup-only detection.
     static func isNonCR3CameraCapture(_ relativePath: String) -> Bool {
         let ext = (relativePath as NSString).pathExtension.lowercased()
-        return nonCR3CameraCaptureExtensions.contains(ext)
+        return CaptureFormats.isNonCR3Capture(extension: ext)
     }
 }
