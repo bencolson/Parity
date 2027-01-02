@@ -1114,21 +1114,23 @@ public enum BackupVerifier {
         var fileOutOfDate: [String] = []
         var pendingFiles: [PendingPair] = []
         let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
-        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
-            let backupURL = destination.backupURL.appendingPathComponent(rel)
-            guard let bs = FileStamp.of(backupURL) else {
-                fileMissing.append(rel)
-                continue
-            }
-            guard bs.size == ps.size, abs(bs.mtime - ps.mtime) <= mtimeTolerance else {
-                fileOutOfDate.append(rel)
-                continue
-            }
-            if let r = storedFiles[rel], r.isCurrent(primary: ps, backup: bs) {
-                fileChecked += 1
-                if r.matched { lastVerified = max(lastVerified ?? r.at, r.at) } else { fileMismatches.append(rel) }
-            } else {
-                pendingFiles.append(PendingPair(key: rel, primary: primaryURL, backup: backupURL))
+        if !isWholeDrive {
+            for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
+                let backupURL = destination.backupURL.appendingPathComponent(rel)
+                guard let bs = FileStamp.of(backupURL) else {
+                    fileMissing.append(rel)
+                    continue
+                }
+                guard bs.size == ps.size, abs(bs.mtime - ps.mtime) <= mtimeTolerance else {
+                    fileOutOfDate.append(rel)
+                    continue
+                }
+                if let r = storedFiles[rel], r.isCurrent(primary: ps, backup: bs) {
+                    fileChecked += 1
+                    if r.matched { lastVerified = max(lastVerified ?? r.at, r.at) } else { fileMismatches.append(rel) }
+                } else {
+                    pendingFiles.append(PendingPair(key: rel, primary: primaryURL, backup: backupURL))
+                }
             }
         }
 
