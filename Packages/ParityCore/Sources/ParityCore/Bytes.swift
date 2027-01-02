@@ -7,13 +7,16 @@ public enum ParityError: Error, LocalizedError, Sendable, Equatable {
     /// sector on the primary is never mistaken for the backup drive being disconnected.
     case sourceIO(String, Int32)
     case preflight(String)
+    /// The only connected, verified backup for a card frame lives on the same physical drive as the
+    /// session. Refused by default; callers may offer an explicit user override.
+    case sameDriveBackupOnly(String)
     case verification(String)
     case unsupported(String)
 
     public var errorDescription: String? {
         switch self {
         case .io(let what, let code), .sourceIO(let what, let code): return "\(what): \(String(cString: strerror(code)))"
-        case .preflight(let why): return "Safety check failed: \(why)"
+        case .preflight(let why), .sameDriveBackupOnly(let why): return "Safety check failed: \(why)"
         case .verification(let why): return "Verification failed: \(why)"
         case .unsupported(let why): return why
         }

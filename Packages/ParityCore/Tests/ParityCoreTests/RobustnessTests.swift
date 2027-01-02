@@ -205,18 +205,24 @@ struct Scenario {
 // MARK: - Operator refuses unsafe work
 
 @Suite struct OperatorSafetyTests {
-    func setup() throws -> (Scenario, Operator, URL, URL, URL) {
+    func setup() throws -> (Scenario, Operator, URL, URL, BackupDestination) {
         var s = try Scenario()
         let f = s.frame(hours: 0)
         let sessionCopy = try s.putInSession(f, name: "A_0001.CR3")
         let cardCopy = try s.putOnCard(f.data, name: "IMG_0001.CR3")
         let support = s.root.appendingPathComponent("support")
         let store = try IndexStore(directory: support)
-        return (s, Operator(store: store, audit: AuditLog(directory: support)), sessionCopy, cardCopy, support)
+        let sessionRef = SessionRef(url: s.session)
+        let backupRoot = s.root.appendingPathComponent("BackupSetup/\(sessionRef.name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "BackupSetup", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+        return (s, Operator(store: store, audit: AuditLog(directory: support), isSameDrive: { _, _ in false }), sessionCopy, cardCopy, dest)
     }
 
     @Test func keepsCardFileWhenSessionCopyDiffers() throws {
-        let (s, op, sessionCopy, cardCopy, _) = try setup()
+        let (s, op, sessionCopy, cardCopy, dest) = try setup()
         let item = try #require(s.reconcile(s.scan()).items.first)
         #expect(item.verdict == .intact)
         // Same size and metadata, different payload bytes (e.g. bit rot on the session drive).
@@ -224,17 +230,133 @@ struct Scenario {
         bytes[bytes.count - 5000] ^= 0xFF
         try bytes.write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, hashVerify: true) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest]) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
     }
 
     @Test func keepsCardFileWhenSessionCopyBecameAStub() throws {
-        let (s, op, sessionCopy, cardCopy, _) = try setup()
+        let (s, op, sessionCopy, cardCopy, dest) = try setup()
         let item = try #require(s.reconcile(s.scan()).items.first)
         try SyntheticCR3.stub(of: Data(contentsOf: sessionCopy)).write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, hashVerify: false) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest]) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
+    }
+
+    @Test("Card clearing requires a connected, verified backup (#136)")
+    func cardClearingRequiresVerifiedBackup() throws {
+        let fm = FileManager.default
+        var s = try Scenario()
+        let f1 = s.frame(hours: 0)
+        let f2 = s.frame(hours: 0.01)
+        let fTrash = s.frame(hours: 0.02)
+        _ = try s.putInSession(f1, name: "A_0001.CR3")
+        _ = try s.putInSession(f2, name: "A_0002.CR3")
+        _ = try s.putInSession(fTrash, folder: "Trash", name: "A_0003.CR3")
+        let card1 = try s.putOnCard(f1.data, name: "IMG_0001.CR3")
+        let card2 = try s.putOnCard(f2.data, name: "IMG_0002.CR3")
+        let cardTrash = try s.putOnCard(fTrash.data, name: "IMG_0003.CR3")
+
+        let support = s.root.appendingPathComponent("support")
+        let store = try IndexStore(directory: support)
+        let op = Operator(store: store, audit: AuditLog(directory: support), isSameDrive: { _, _ in false })
+        let report = s.reconcile(s.scan())
+        let item1 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0001.CR3" })
+        let item2 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0002.CR3" })
+        let itemTrash = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0003.CR3" })
+        #expect(itemTrash.verdict == .trashed)
+
+        // 1. No backup configured: every frame (including Trash) stays on the card.
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: []) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(itemTrash, cardID: s.card.id, backupDestinations: []) }
+        #expect(fm.fileExists(atPath: card1.path))
+        #expect(fm.fileExists(atPath: cardTrash.path))
+
+        let sessionRef = SessionRef(url: s.session)
+
+        // 2. Unverified backup copy (file exists on drive, no verified hash record): stays on the card.
+        let backupRoot = s.root.appendingPathComponent("BackupA/\(sessionRef.name)", isDirectory: true)
+        try fm.createDirectory(at: backupRoot.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        let unverifiedCopy = backupRoot.appendingPathComponent("Capture/A_0001.CR3")
+        try f1.data.write(to: unverifiedCopy)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "BackupA", syncMode: .sync)
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest]) }
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 3. Sync ONLY f1 and fTrash (remove f2 temporarily or sync all then corrupt f2 on backup).
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+
+        // 4. Disconnected backup (non-existent folder / wrong volume UUID): keeps frame on card.
+        let disconnectedDest = BackupDestination(
+            primarySessionID: sessionRef.id,
+            backupURL: s.root.appendingPathComponent("MissingDrive/\(sessionRef.name)", isDirectory: true),
+            volumeName: "Missing",
+            syncMode: .sync
+        )
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [disconnectedDest]) }
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 5. Mismatched backup on f2 (corrupted bytes on backup drive): keeps f2 on card.
+        let backup2 = backupRoot.appendingPathComponent("Capture/A_0002.CR3")
+        var tampered = try Data(contentsOf: backup2)
+        tampered[tampered.count - 4096] ^= 0xFF
+        try tampered.write(to: backup2)
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item2, cardID: s.card.id, backupDestinations: [dest]) }
+        #expect(fm.fileExists(atPath: card2.path))
+
+        // 6. Mixed selection: f1 (intact + verified backup) and fTrash (trashed + verified backup) clear;
+        //    f2 (mismatched backup) stays on the card.
+        var cleared: [String] = []
+        for item in [item1, item2, itemTrash] {
+            if (try? op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest])) != nil {
+                cleared.append(item.file.cameraName)
+            }
+        }
+        #expect(Set(cleared) == Set(["IMG_0001.CR3", "IMG_0003.CR3"]))
+        #expect(!fm.fileExists(atPath: card1.path))
+        #expect(fm.fileExists(atPath: card2.path))
+        #expect(!fm.fileExists(atPath: cardTrash.path))
+    }
+
+    @Test("Same-drive verified backup refuses by default and succeeds with explicit override (#136)")
+    func sameDriveBackupRefusedByDefaultAndAllowedWithOverride() throws {
+        let fm = FileManager.default
+        var s = try Scenario()
+        let f1 = s.frame(hours: 0)
+        _ = try s.putInSession(f1, name: "A_0001.CR3")
+        let card1 = try s.putOnCard(f1.data, name: "IMG_0001.CR3")
+
+        let support = s.root.appendingPathComponent("support")
+        let store = try IndexStore(directory: support)
+        let audit = AuditLog(directory: support)
+        // Scan before creating the backup copy under the same root so SessionLocator matches the master session.
+        let item1 = try #require(s.reconcile(s.scan()).items.first)
+        // Use the default Operator with the real BackupDiscovery.isOnSameDrive check:
+        // both session and backup live on the same temp volume.
+        let op = Operator(store: store, audit: audit)
+        let sessionRef = SessionRef(url: s.session)
+        let backupRoot = s.root.appendingPathComponent("SameDiskBackup/\(sessionRef.name)", isDirectory: true)
+        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "Macintosh HD", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+
+        // 1. Default: refuses with `.sameDriveBackupOnly` and keeps the frame on the card.
+        var caughtSameDrive = false
+        do {
+            _ = try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest])
+        } catch ParityError.sameDriveBackupOnly {
+            caughtSameDrive = true
+        }
+        #expect(caughtSameDrive, "Verified backup on the same physical drive must throw sameDriveBackupOnly by default")
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 2. Explicit user override: succeeds after full off-disk checksum verification and logs override.
+        _ = try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest], allowSameDriveBackup: true)
+        #expect(!fm.fileExists(atPath: card1.path))
+        let auditText = try String(contentsOf: audit.url, encoding: .utf8)
+        #expect(auditText.contains("same-drive-override"))
     }
 
     @Test func unmatchedDeleteRefusesFramesThatHaveASessionCopy() throws {

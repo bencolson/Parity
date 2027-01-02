@@ -468,12 +468,10 @@ struct CardPanel: View {
     }
 
     private func deleteMessage(verified: Int, skipped: Int) -> String {
-        var message = model.settings.hashBeforeDelete
-            ? "Each session copy is verified byte-for-byte before its card file is removed. Any file that does not match stays on the card."
-            : "Each session copy is rechecked before its card file is removed. Any unverified file stays on the card."
+        var message = "Each matched frame is checked byte-for-byte against the session copy on disk and requires at least one connected, verified backup on a separate drive before it is removed. Matched frames without a verified backup stay on the card."
         if skipped > 0 {
             let verb = skipped == 1 ? "exists" : "exist"
-            message += "\n\n\(Fmt.plural(skipped, "skipped frame")) \(verb) only on this card and will be permanently deleted."
+            message += "\n\n\(Fmt.plural(skipped, "skipped frame")) \(verb) only on this card and will be permanently deleted without a backup check."
         }
         return message
     }

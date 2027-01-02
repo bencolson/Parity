@@ -2751,7 +2751,7 @@ final class AppModel {
     }
 
     /// Clears verified frames and skipped frames, so the card can return to the camera empty.
-    func deleteVerified(_ card: CardModel, items snapshot: [CardItem]? = nil) {
+    func deleteVerified(_ card: CardModel, items snapshot: [CardItem]? = nil, allowSameDriveBackup: Bool = false) {
         guard !card.isBusy else { return }
         let liveClearable = deletableItems(card) + skippedItems(card)
         let toDelete: [CardItem]
@@ -2771,19 +2771,69 @@ final class AppModel {
             toDelete = liveClearable
         }
         let total = toDelete.count
-        guard total > 0 else { return }
+        guard total > 0, let op else { return }
         card.phase = .working(label: "Clearing card", done: 0, total: total)
         card.lastRecoveredURLs = []
-        let hash = settings.hashBeforeDelete
+        let destinations = settings.backupDestinations
+        let cardID = card.ref.id
         Task {
-            let done = await run(card, label: "Clearing card", items: toDelete) { op, item, id in
-                item.verdict == .missing
-                    ? try op.deleteUnmatchedFromCard(item, cardID: id)
-                    : try op.deleteFromCard(item, cardID: id, hashVerify: hash)
+            let (done, errors, sameDriveItems) = await Task.detached(priority: .userInitiated) {
+                () -> ([OperationRecord], [String], [CardItem]) in
+                var ok: [OperationRecord] = []
+                var errs: [String] = []
+                var sameDrive: [CardItem] = []
+                for (i, item) in toDelete.enumerated() {
+                    do {
+                        let rec = item.verdict == .missing
+                            ? try op.deleteUnmatchedFromCard(item, cardID: cardID)
+                            : try op.deleteFromCard(
+                                item,
+                                cardID: cardID,
+                                backupDestinations: destinations,
+                                allowSameDriveBackup: allowSameDriveBackup
+                            )
+                        ok.append(rec)
+                    } catch let err as ParityError {
+                        if case .sameDriveBackupOnly = err, !allowSameDriveBackup {
+                            sameDrive.append(item)
+                        }
+                        errs.append("\(item.file.cameraName): \(err.localizedDescription)")
+                        Diagnostics.capture(err, context: "Clearing card")
+                    } catch {
+                        errs.append("\(item.file.cameraName): \(error.localizedDescription)")
+                        Diagnostics.capture(error, context: "Clearing card")
+                    }
+                    await MainActor.run { card.phase = .working(label: "Clearing card", done: i + 1, total: total) }
+                }
+                return (ok, errs, sameDrive)
+            }.value
+
+            card.errors = errors
+            await rescanProject()
+            card.phase = .ready
+
+            if !sameDriveItems.isEmpty && !allowSameDriveBackup {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Backup Is on the Same Drive as the Session"
+                alert.informativeText = "The only verified backup for \(Fmt.plural(sameDriveItems.count, "frame")) on \(card.ref.name) is on the same physical drive as the session. Clearing the card leaves both copies on one disk.\n\nConnect a backup on a separate drive, or continue anyway if you know what you’re doing."
+                alert.addButton(withTitle: "Keep on Card")
+                let overrideButton = alert.addButton(withTitle: "I know what I’m doing")
+                overrideButton.hasDestructiveAction = true
+                if alert.runModal() == .alertSecondButtonReturn {
+                    deleteVerified(card, items: sameDriveItems, allowSameDriveBackup: true)
+                    return
+                }
             }
-            card.lastResult = done.count == total
-                ? "Cleared \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") from \(card.ref.name)."
-                : "Cleared \(done.count.formatted()) of \(total.formatted()) frames from \(card.ref.name)."
+
+            let kept = total - done.count
+            if kept == 0 {
+                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name)."
+            } else if done.count == 0 {
+                card.lastResult = "Kept \(Fmt.plural(kept, "frame")) on \(card.ref.name) — check errors for details."
+            } else {
+                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name); kept \(Fmt.plural(kept, "frame")) that could not be verified."
+            }
             if cards.contains(where: { $0.id == card.id }) {
                 scan(card, preserveErrors: true)
             }

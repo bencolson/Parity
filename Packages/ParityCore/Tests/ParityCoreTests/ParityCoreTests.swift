@@ -199,9 +199,26 @@ import Testing
         }
         #expect(Reconciler.gate(report, resolutions: store.resolutions(), requireHashVerification: true).isSafe)
 
-        // Opt-in deletion from card, hash verified.
+        // Opt-in deletion from card requires at least one connected, verified backup (#136).
         let del = report.items(.intact)[0]
-        _ = try op.deleteFromCard(del, cardID: fx.card.id, hashVerify: true)
+        let backupRoot = fx.root.appendingPathComponent("BackupDrive/\(del.match!.session.name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        let backupDest = BackupDestination(
+            primarySessionID: del.match!.session.id,
+            backupURL: backupRoot,
+            volumeName: "BackupA",
+            syncMode: .sync
+        )
+        let syncPlan = BackupPlanner.plan(
+            primarySession: del.match!.session,
+            destination: backupDest,
+            store: store,
+            policy: BackupSyncPolicy(settleWindow: 0)
+        )
+        let syncRes = BackupSyncer.execute(plan: syncPlan, store: store, audit: nil)
+        #expect(syncRes.succeeded)
+
+        _ = try op.deleteFromCard(del, cardID: fx.card.id, backupDestinations: [backupDest], allowSameDriveBackup: true)
         #expect(!FileManager.default.fileExists(atPath: del.file.url.path))
         #expect(FileManager.default.fileExists(atPath: del.match!.url.path))
     }
