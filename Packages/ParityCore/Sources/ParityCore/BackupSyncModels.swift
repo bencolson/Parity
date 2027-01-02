@@ -138,6 +138,11 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     public var includeCaptureOneCaches: Bool = false
     /// Copy settings chosen by the user in place of the automatic ones.
     public var tuning = IoTuningOverrides()
+    /// Run as a slow, low-priority background pass (~20% disk I/O & single worker) so backups can
+    /// progress during non-stop shooting without interfering with Capture One tethering.
+    public var backgroundThrottled: Bool = false
+    /// Optional explicit byte-rate ceiling for throttled background passes (nil picks a profile-based ~20% cap).
+    public var backgroundBandwidthBytesPerSecond: UInt64? = nil
 
     public init(
         archiveRemovedFiles: Bool = true,

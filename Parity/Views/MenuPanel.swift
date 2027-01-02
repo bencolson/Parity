@@ -510,6 +510,11 @@ struct MenuPanel: View {
                 Text("Backups")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                if let lastBackup = model.lastCompletedBackupAt, hasSyncDest, !model.isSyncingBackups {
+                    Text("· \(Fmt.relative(lastBackup))")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
                 if model.isSyncingBackups {
                     Button("Pause") { model.pauseBackupSync() }
@@ -781,6 +786,22 @@ struct MenuPanel: View {
         let active = model.activeBackupSyncProgresses
         let showVolumeHeader = hasMultipleBackups || active.count > 1
         return VStack(alignment: .leading, spacing: 8) {
+            if model.isBackgroundBackupRunning {
+                HStack(spacing: 5) {
+                    Image(systemName: "tortoise.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let lastAt = model.lastCompletedBackupAt {
+                        Text("Background backup while shooting · last completed \(Fmt.relative(lastAt))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Background backup while shooting (throttled)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             if !active.isEmpty {
                 ForEach(active, id: \.destinationID) { p in
                     syncProgressItem(p, showVolumeHeader: showVolumeHeader)
@@ -788,7 +809,11 @@ struct MenuPanel: View {
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView().progressViewStyle(.linear)
-                    Text(model.isAutoSyncing ? "Continuing backup while shooting is paused…" : "Planning backup…")
+                    Text(
+                        model.isBackgroundBackupRunning
+                            ? "Starting throttled background backup…"
+                            : (model.isAutoSyncing ? "Continuing backup while shooting is paused…" : "Planning backup…")
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

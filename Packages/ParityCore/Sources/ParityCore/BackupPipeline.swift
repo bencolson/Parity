@@ -418,6 +418,102 @@ enum PosixIOHints {
         if err == ENOTSUP || err == EINVAL { return .unsupported }
         throw ParityError.io("Flush file", err)
     }
+
+    /// Runs `body` with thread-scoped Darwin throttled disk I/O policy (`IOPOL_THROTTLE`) so macOS
+    /// schedules background backup reads/writes strictly behind interactive tethering I/O.
+    static func withThrottledIOPolicy<T>(_ enabled: Bool, _ body: () throws -> T) rethrows -> T {
+        guard enabled else { return try body() }
+        let previous = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+        defer {
+            if previous >= 0 {
+                _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, previous)
+            }
+        }
+        return try body()
+    }
+}
+
+/// Thread-safe byte-rate pacer shared across file reads, writes, and checksum read-back during a
+/// throttled background backup pass so total disk I/O stays within its configured budget (~20%).
+/// Can be disabled dynamically when shooting pauses so an in-flight pass returns to normal speed.
+public final class IOBandwidthLimiter: @unchecked Sendable {
+    public let bytesPerSecond: UInt64
+    private let lock = NSLock()
+    private var enabled: Bool
+    private var nextAllowedNs: UInt64 = 0
+    private var pacedBytes: UInt64 = 0
+
+    public init(bytesPerSecond: UInt64, enabled: Bool = true) {
+        self.bytesPerSecond = max(1, bytesPerSecond)
+        self.enabled = enabled
+    }
+
+    public var isEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enabled
+    }
+
+    /// Enables or disables pacing dynamically (e.g. lifting the throttle when shooting pauses).
+    public func setEnabled(_ flag: Bool) {
+        lock.lock()
+        enabled = flag
+        if !flag { nextAllowedNs = 0 }
+        lock.unlock()
+    }
+
+    /// Total bytes accounted through this limiter while enabled (copy I/O + checksum read-back).
+    public var totalPacedBytes: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return pacedBytes
+    }
+
+    /// Recommended ~20% disk I/O budget for a background backup pass given the source volume profile.
+    public static func recommendedBytesPerSecond(for sourceProfile: BackupVolumeProfile, policy: BackupSyncPolicy) -> UInt64 {
+        if let override = policy.backgroundBandwidthBytesPerSecond, override > 0 {
+            return override
+        }
+        if !sourceProfile.isLocal || sourceProfile.isRotational {
+            return 20 << 20 // 20 MiB/s (~20% of HDD or gigabit/SMB share)
+        }
+        return 80 << 20 // 80 MiB/s (gentle ~20% ceiling for local SSDs alongside tethering)
+    }
+
+    /// Consumes `bytes` from the pacing budget and sleeps interruptibly until the budget allows.
+    /// Returns `false` if cancelled via `gate` or `shouldStop` while waiting.
+    @discardableResult
+    public func consume(_ bytes: UInt64, gate: ExecutionGate? = nil, shouldStop: (() -> Bool)? = nil) -> Bool {
+        guard bytes > 0 else { return true }
+        let targetNs: UInt64
+        lock.lock()
+        guard enabled else {
+            lock.unlock()
+            return true
+        }
+        pacedBytes &+= bytes
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let durationNs = UInt64((Double(bytes) * 1_000_000_000.0) / Double(bytesPerSecond))
+        let base = max(nowNs, nextAllowedNs)
+        targetNs = base &+ durationNs
+        nextAllowedNs = targetNs
+        lock.unlock()
+
+        while true {
+            if let gate, gate.isCancelled { return false }
+            if shouldStop?() == true { return false }
+            if !isEnabled { return true }
+            let cur = DispatchTime.now().uptimeNanoseconds
+            if cur >= targetNs { return true }
+            let remSec = min(0.025, Double(targetNs - cur) / 1_000_000_000.0)
+            if let gate {
+                if !gate.sleepInterruptible(remSec) { return false }
+            } else {
+                Thread.sleep(forTimeInterval: remSec)
+            }
+        }
+    }
 }
 
 // MARK: - Pipelined 1.5x Read-Back Verifier
@@ -443,6 +539,13 @@ final class PipelinedVerifier: @unchecked Sendable {
         /// When true (additive-only passes while other changes are held), never overwrite a file
         /// that unexpectedly exists at `destinationURL` by commit time.
         var refuseOverwrite: Bool = false
+        /// Optional bandwidth limiter shared with copy streaming so checksum read-back counts toward
+        /// the same ~20% background I/O limit.
+        var bandwidthLimiter: IOBandwidthLimiter? = nil
+        /// Apply thread-scoped `IOPOL_THROTTLE` during verification reads and metadata commits.
+        var throttledIO: Bool = false
+        var gate: ExecutionGate? = nil
+        var shouldStop: (@Sendable () -> Bool)? = nil
         /// Archives the existing file at `destinationURL` before replacing it, returning the archive URL if moved.
         var archiveExisting: @Sendable (URL) throws -> URL?
     }
@@ -619,12 +722,21 @@ final class PipelinedVerifier: @unchecked Sendable {
             close(syncFD)
 
             if !tuning.skipsVerification {
-                let actualHash = try XXHash64.hashFile(
-                    tmpURL,
-                    noCache: true,
-                    readAhead: tuning.useReadAhead,
-                    chunkSize: tuning.slabBytes
-                )
+                let verifyChunkSize = job.bandwidthLimiter != nil ? min(tuning.slabBytes, 1 << 20) : tuning.slabBytes
+                let actualHash = try PosixIOHints.withThrottledIOPolicy(job.throttledIO) {
+                    try XXHash64.hashFile(
+                        tmpURL,
+                        noCache: true,
+                        readAhead: tuning.useReadAhead,
+                        chunkSize: verifyChunkSize,
+                        shouldStop: job.shouldStop,
+                        onChunk: job.bandwidthLimiter.map { limiter in
+                            { count in
+                                limiter.consume(UInt64(count), gate: job.gate, shouldStop: job.shouldStop)
+                            }
+                        }
+                    )
+                }
                 guard actualHash == job.expectedHash else {
                     unlink(tmpURL.path)
                     store?.removeBackupPartial(destinationID: destinationID, relativePath: item.relativePath)
@@ -772,6 +884,7 @@ final class LargeReadBurst: @unchecked Sendable {
     private let readAhead: Bool
     private let pool: AlignedSlabPool
     private let sourceName: String
+    private let throttledIO: Bool
 
     private let condition = NSCondition()
     private var queue: [Chunk] = []
@@ -784,7 +897,8 @@ final class LargeReadBurst: @unchecked Sendable {
     private(set) var poolClosed = false
 
     init(fd: Int32, from offset: UInt64, size: UInt64, chunkSize: Int, state: LargeReadState,
-         strideSize: UInt64, relativePath: String, readAhead: Bool, pool: AlignedSlabPool, sourceName: String) {
+         strideSize: UInt64, relativePath: String, readAhead: Bool, pool: AlignedSlabPool,
+         sourceName: String, throttledIO: Bool = false) {
         self.fd = fd
         self.startOffset = offset
         self.size = size
@@ -795,15 +909,18 @@ final class LargeReadBurst: @unchecked Sendable {
         self.readAhead = readAhead
         self.pool = pool
         self.sourceName = sourceName
+        self.throttledIO = throttledIO
     }
 
     /// Runs the reader on a dedicated thread, never Swift Concurrency's cooperative pool.
     func start() {
         let thread = Thread { [self] in
-            run()
+            PosixIOHints.withThrottledIOPolicy(throttledIO) {
+                run()
+            }
             done.signal()
         }
-        thread.qualityOfService = .userInitiated
+        thread.qualityOfService = throttledIO ? .background : .userInitiated
         thread.start()
     }
 

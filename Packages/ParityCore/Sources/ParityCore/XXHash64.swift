@@ -92,12 +92,14 @@ public struct XXHash64: Sendable {
     /// `shouldStop` is polled between chunks so a long file (a multi-gigabyte clip) can be abandoned
     /// mid-read; it then throws `HashCancelled`.
     public static func hashFile(_ url: URL, noCache: Bool = true, readAhead: Bool = false, chunkSize: Int = 8 << 20,
-                                shouldStop: (() -> Bool)? = nil) throws -> UInt64 {
+                                shouldStop: (() -> Bool)? = nil,
+                                onChunk: ((Int) -> Bool)? = nil) throws -> UInt64 {
         let reader = try FileReader(url: url, noCache: noCache, readAhead: readAhead)
         var h = XXHash64()
         try reader.stream(chunkSize: chunkSize) { chunk in
             if let shouldStop, shouldStop() { throw HashCancelled() }
             h.update(chunk)
+            if let onChunk, !onChunk(chunk.count) { throw HashCancelled() }
         }
         return h.digest()
     }

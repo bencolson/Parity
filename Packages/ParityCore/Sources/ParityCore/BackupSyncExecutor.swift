@@ -20,6 +20,7 @@ public enum BackupSyncer {
         approval: BackupSyncApproval? = nil,
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
+        bandwidthLimiter: IOBandwidthLimiter? = nil,
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> BackupSyncResult {
@@ -28,14 +29,16 @@ public enum BackupSyncer {
             plan: inputPlan, store: store, audit: audit, allowBulkRemoval: allowBulkRemoval,
             allowBackupOnlyArchive: allowBackupOnlyArchive, allowSubstantialChanges: allowSubstantialChanges,
             approval: approval, gate: gate, shouldStop: shouldStop, writeSpeed: recorder,
+            bandwidthLimiter: bandwidthLimiter,
             throttleProgress: throttleProgress, progress: progress)
         result.writeSpeed = finish(recorder, store: store)
         return result
     }
 
-    /// nil for network shares: their writes land in memory first, so timing them says nothing about the drive.
+    /// nil for network shares (their writes land in memory first) and intentionally throttled
+    /// background passes (where paced speed shouldn't trigger false slow-drive warnings).
     static func writeSpeedRecorder(for plan: BackupSyncPlan, store: IndexStore?) -> WriteSpeedRecorder? {
-        guard plan.hasWork, plan.tuning.largeFileUncached else { return nil }
+        guard plan.hasWork, plan.tuning.largeFileUncached, !plan.policy.backgroundThrottled else { return nil }
         // Plain free space: `availableCapacity` adds what macOS could reclaim, which the drive still sees as used.
         let volume = BackupVolumeCheck.mountedVolume(for: plan.backupRoot)
         let values = try? volume?.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeUUIDStringKey])
@@ -76,6 +79,7 @@ public enum BackupSyncer {
         shouldStop: (@Sendable () -> Bool)? = nil,
         writeSpeed: WriteSpeedRecorder? = nil,
         priorCopyFailures: Bool = false,
+        bandwidthLimiter: IOBandwidthLimiter? = nil,
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil,
         injectDestinationError: (@Sendable (String) -> Error?)? = nil
@@ -133,8 +137,10 @@ public enum BackupSyncer {
                     shouldStop: shouldStop,
                     writeSpeed: writeSpeed,
                     priorCopyFailures: priorCopyFailures,
+                    bandwidthLimiter: bandwidthLimiter,
                     throttleProgress: throttleProgress,
-                    progress: progress
+                    progress: progress,
+                    injectDestinationError: injectDestinationError
                 )
                 partial.confirmationBlocked = true
                 partial.backupOnlyBlocked = heldBackupOnly
@@ -186,7 +192,56 @@ public enum BackupSyncer {
 
         let fm = FileManager.default
         let backupRoot = plan.backupRoot
-        let tuning = plan.tuning
+        let throttledIO = plan.policy.backgroundThrottled
+        let effectiveLimiter: IOBandwidthLimiter? = bandwidthLimiter ?? (
+            throttledIO
+                ? IOBandwidthLimiter(bytesPerSecond: IOBandwidthLimiter.recommendedBytesPerSecond(for: plan.sourceProfile, policy: plan.policy))
+                : nil
+        )
+        var tuning = plan.tuning
+        if throttledIO {
+            // Limit background work to a single worker, 1 MiB slabs, and non-pipelined verification
+            // so CPU, memory, and disk queue depth stay gently within ~20% during active shooting.
+            tuning.smallFileWorkers = 1
+            tuning.slabBytes = min(tuning.slabBytes, 1 << 20)
+            tuning.ringSlabCount = min(tuning.ringSlabCount, 2)
+            tuning.pipelineVerification = false
+        }
+        return PosixIOHints.withThrottledIOPolicy(throttledIO) {
+            runBody(
+                plan: plan, result: &result, fm: fm, backupRoot: backupRoot, tuning: tuning,
+                throttledIO: throttledIO, limiter: effectiveLimiter, store: store, audit: audit,
+                gate: gate, shouldStop: shouldStop, writeSpeed: writeSpeed,
+                priorCopyFailures: priorCopyFailures, throttleProgress: throttleProgress,
+                progress: progress, injectDestinationError: injectDestinationError
+            )
+        }
+    }
+
+    private static func runBody(
+        plan: BackupSyncPlan,
+        result: inout BackupSyncResult,
+        fm: FileManager,
+        backupRoot: URL,
+        tuning: IoTuningProfile,
+        throttledIO: Bool,
+        limiter: IOBandwidthLimiter?,
+        store: IndexStore?,
+        audit: AuditLog?,
+        gate: ExecutionGate?,
+        shouldStop: (@Sendable () -> Bool)?,
+        writeSpeed: WriteSpeedRecorder?,
+        priorCopyFailures: Bool,
+        throttleProgress: Bool,
+        progress: (@Sendable (BackupSyncProgress) -> Void)?,
+        injectDestinationError: (@Sendable (String) -> Error?)?
+    ) -> BackupSyncResult {
+        func stopped() -> Bool {
+            if let gate {
+                if !gate.waitIfPaused() { return true }
+            }
+            return shouldStop?() == true
+        }
 
         // Ensure backup root exists (for newly approved folder suggestions).
         if !fm.fileExists(atPath: backupRoot.path) {
@@ -711,7 +766,9 @@ public enum BackupSyncer {
                                 allowClone: canSameVolumeClone,
                                 policy: plan.policy,
                                 gate: gate,
-                                shouldStop: shouldStop
+                                shouldStop: shouldStop,
+                                limiter: limiter,
+                                throttledIO: throttledIO
                             ) {
                             case .staged(let staged):
                                 addProgressBytes(item.sourceSize, phaseLabel, item.relativePath)
@@ -777,6 +834,10 @@ public enum BackupSyncer {
                                 sourceMtime: entry.sourceMtime,
                                 sourceStamp: entry.sourceStamp,
                                 refuseOverwrite: plan.additiveOnly,
+                                bandwidthLimiter: limiter,
+                                throttledIO: throttledIO,
+                                gate: gate,
+                                shouldStop: shouldStop,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         return try archiveFile(existingURL, entry.item.relativePath)
@@ -884,6 +945,10 @@ public enum BackupSyncer {
                                         sourceMtime: mtimeSeconds(cloneStat),
                                         sourceStamp: stampOf(cloneStat),
                                         refuseOverwrite: plan.additiveOnly,
+                                        bandwidthLimiter: limiter,
+                                        throttledIO: throttledIO,
+                                        gate: gate,
+                                        shouldStop: shouldStop,
                                         archiveExisting: { existingURL in
                                             if plan.policy.archiveReplacedFiles { return try archiveFile(existingURL, item.relativePath) }
                                             return nil
@@ -912,6 +977,8 @@ public enum BackupSyncer {
                             gate: gate,
                             shouldStop: shouldStop,
                             writeSpeed: writeSpeed,
+                            limiter: limiter,
+                            throttledIO: throttledIO,
                             onChunkBytes: { delta in
                                 addProgressBytes(delta, phaseLabel, item.relativePath)
                             }
@@ -944,6 +1011,10 @@ public enum BackupSyncer {
                                 sourceMtime: sourceMtime,
                                 sourceStamp: sourceStamp,
                                 refuseOverwrite: plan.additiveOnly,
+                                bandwidthLimiter: limiter,
+                                throttledIO: throttledIO,
+                                gate: gate,
+                                shouldStop: shouldStop,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         return try archiveFile(existingURL, item.relativePath)
@@ -1426,7 +1497,25 @@ public enum BackupSyncer {
         allowClone: Bool,
         policy: BackupSyncPolicy,
         gate: ExecutionGate?,
-        shouldStop: (@Sendable () -> Bool)?
+        shouldStop: (@Sendable () -> Bool)?,
+        limiter: IOBandwidthLimiter? = nil,
+        throttledIO: Bool = false
+    ) throws -> SmallStageOutcome {
+        return try PosixIOHints.withThrottledIOPolicy(throttledIO) {
+            try copySmallFileToStagingBody(
+                item: item, allowClone: allowClone, policy: policy,
+                gate: gate, shouldStop: shouldStop, limiter: limiter
+            )
+        }
+    }
+
+    private static func copySmallFileToStagingBody(
+        item: BackupSyncPlan.CopyItem,
+        allowClone: Bool,
+        policy: BackupSyncPolicy,
+        gate: ExecutionGate?,
+        shouldStop: (@Sendable () -> Bool)?,
+        limiter: IOBandwidthLimiter?
     ) throws -> SmallStageOutcome {
         let tmpURL = item.destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".\(item.destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).parity-tmp")
@@ -1531,6 +1620,10 @@ public enum BackupSyncer {
                     throw error
                 }
                 close(outFD)
+                if let limiter, !limiter.consume(item.sourceSize, gate: gate, shouldStop: shouldStop) {
+                    unlink(tmpURL.path)
+                    return .interrupted
+                }
                 return .staged(StagedSmallFile(tmpURL: tmpURL, hash: hash, sourceMtime: mtimeSeconds(preStat), sourceStamp: stampOf(preStat), wasCloned: false))
             } catch {
                 unlink(tmpURL.path)
@@ -1585,6 +1678,8 @@ public enum BackupSyncer {
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?,
         writeSpeed: WriteSpeedRecorder?,
+        limiter: IOBandwidthLimiter? = nil,
+        throttledIO: Bool = false,
         onChunkBytes: (UInt64) -> Void
     ) throws -> StageOutcome {
         let fm = FileManager.default
@@ -1842,7 +1937,8 @@ public enum BackupSyncer {
                     fd: srcFD, from: offset, size: item.sourceSize, chunkSize: chunkSize,
                     state: readState, strideSize: useResumable ? strideSize : 0,
                     relativePath: item.relativePath, readAhead: tuning.useReadAhead,
-                    pool: slabPool, sourceName: item.sourceURL.lastPathComponent
+                    pool: slabPool, sourceName: item.sourceURL.lastPathComponent,
+                    throttledIO: throttledIO
                 )
                 burst.start()
                 var writeError: Error?
@@ -1885,6 +1981,13 @@ public enum BackupSyncer {
                     offset &+= UInt64(got)
                     copiedThisPass &+= UInt64(got)
                     onChunkBytes(UInt64(got))
+
+                    if let limiter, !limiter.consume(UInt64(got), gate: gate, shouldStop: shouldStop) {
+                        interrupted = true
+                        stopWriting = true
+                        burst.requestStop()
+                        continue
+                    }
 
                     if gate?.state ?? .running != .running || shouldStop?() == true {
                         stopWriting = true
