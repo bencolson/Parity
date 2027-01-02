@@ -142,8 +142,28 @@ final class AppModel {
     var backupVerifyProgress: (destinationID: String, volumeName: String, done: Int, total: Int)?
     /// The running checksum pass was started automatically while shooting was idle.
     var isAutoVerifying = false
+    /// True while a throttled background backup pass is running during continuous shooting.
+    var isBackgroundBackupRunning = false
+    /// When the most recent backup sync pass completed (shown alongside background backup status).
+    var lastCompletedBackupAt: Date?
+    /// Tracks continuous shooting vs idle pauses to enforce the 10-minute background backup cap.
+    @ObservationIgnored private var backupSchedule = BackgroundBackupSchedule()
+    /// Active run mode while `isSyncingBackups` is true (`nil` when idle).
+    @ObservationIgnored private var activeBackupRunMode: BackupRunMode?
+    /// Shared bandwidth limiter for an in-flight throttled background pass; lifted immediately if shooting pauses.
+    @ObservationIgnored private var activeBackgroundLimiter: IOBandwidthLimiter?
     /// When a session frame or file last arrived or changed (shooting / export activity).
-    private var lastFrameActivity = Date()
+    private var lastFrameActivity: Date {
+        get { backupSchedule.lastFrameActivity }
+        set { backupSchedule.noteActivity(at: newValue) }
+    }
+    /// Maximum time shooting can continue without a completed backup pass before a throttled copy starts.
+    var backgroundBackupMaxWait: TimeInterval {
+        #if DEBUG
+        if let v = ProcessInfo.processInfo.environment["PARITY_BACKGROUND_BACKUP_MAX_WAIT"].flatMap(Double.init) { return max(1, v) }
+        #endif
+        return BackgroundBackupSchedule.defaultMaxWaitSeconds
+    }
     private var autoVerifyStop: StopFlag?
     private var activeSyncGate: ExecutionGate?
     private let backupPowerGuard = PowerAssertionGuard()
@@ -345,7 +365,9 @@ final class AppModel {
         }
         if hasSessionActivity {
             recordFrameActivity()
-            if isAutoSyncing { activeSyncGate?.cancel() }
+            if let mode = activeBackupRunMode, backupSchedule.shouldCancelOnNewFrame(activeMode: mode) {
+                activeSyncGate?.cancel()
+            }
         }
         pendingChanges += batch
         if activeRescanTask == nil { Task { await runUpdates() } }
@@ -1044,33 +1066,37 @@ final class AppModel {
     }
 
     private func recordFrameActivity(at now: Date = Date()) {
-        lastFrameActivity = now
+        backupSchedule.idleDelay = autoVerifyIdleDelay
+        backupSchedule.maxWaitWithoutBackup = backgroundBackupMaxWait
+        backupSchedule.noteActivity(at: now)
         scheduleIdleBackupTimer(now: now)
     }
 
-    /// Schedules a one-shot timer for `lastFrameActivity + autoVerifyIdleDelay` so short delays
-    /// (such as 15 s or 30 s) start on time instead of waiting for the 20 s background tick.
+    /// Schedules a one-shot timer for the next automatic backup trigger: either `lastFrameActivity + idleDelay`
+    /// (normal speed once shooting pauses) or `activityStreakStart + 10 min` (throttled background copy
+    /// during non-stop shooting), whichever comes first.
     func scheduleIdleBackupTimer(now: Date = Date()) {
         idleBackupTimer?.invalidate()
         idleBackupTimer = nil
         guard settings.autoSyncBackups || settings.hashVerifyBackups else { return }
-        guard let deadline = BackupIdleDelay.nextFireDate(
-            lastActivity: lastFrameActivity,
-            delay: autoVerifyIdleDelay,
-            now: now
-        ) else {
-            startAutoBackupWorkIfIdle()
+        backupSchedule.idleDelay = autoVerifyIdleDelay
+        backupSchedule.maxWaitWithoutBackup = backgroundBackupMaxWait
+        switch backupSchedule.decision(at: now) {
+        case .startIdleNormal, .startBackgroundThrottled:
+            startAutoBackupWorkIfIdle(now: now)
             return
+        case .wait(let deadline):
+            let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.startAutoBackupWorkIfIdle() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            idleBackupTimer = timer
         }
-        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.startAutoBackupWorkIfIdle() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        idleBackupTimer = timer
     }
 
-    /// New or changed CR3s in the session mean shooting is under way: pause any automatic sync or checksum pass
-    /// so it doesn't compete with transfers for disk bandwidth.
+    /// New or changed CR3s in the session mean shooting is under way: pause any normal-speed automatic
+    /// sync or checksum pass so it doesn't compete with transfers for disk bandwidth. Throttled
+    /// background passes are never cancelled by new frames; new frames join the next pass.
     private func noteFrameActivity(from old: ProjectSnapshot?, to new: ProjectSnapshot) {
         guard let old else { return }
         let before = Dictionary(old.files.map { ($0.id, $0.modified) }, uniquingKeysWith: { a, _ in a })
@@ -1078,28 +1104,54 @@ final class AppModel {
         guard changed else { return }
         recordFrameActivity()
         if isAutoVerifying { autoVerifyStop?.stop() }
-        if isAutoSyncing { activeSyncGate?.cancel() }
+        if let mode = activeBackupRunMode, backupSchedule.shouldCancelOnNewFrame(activeMode: mode) {
+            activeSyncGate?.cancel()
+        }
     }
 
-    private func startAutoBackupWorkIfIdle() {
-        guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
-              !cards.contains(where: \.isBusy),
-              Date().timeIntervalSince(lastFrameActivity) >= autoVerifyIdleDelay else { return }
+    private func startAutoBackupWorkIfIdle(now: Date = Date()) {
+        backupSchedule.idleDelay = autoVerifyIdleDelay
+        backupSchedule.maxWaitWithoutBackup = backgroundBackupMaxWait
 
-        // 1. Continue backups on opted-in Sync destinations first.
-        let syncDests = activeSyncDestinations
-        let connectedIDs = Set(backupStatuses.filter(\.isConnected).map(\.destination.id))
-        let readySyncDests = syncDests.filter { connectedIDs.contains($0.id) || pendingBackupPlans[$0.id] == nil }
-        if settings.autoSyncBackups, !readySyncDests.isEmpty {
-            let syncDue = lastAutoSync.map { Date().timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
-            if syncDue {
-                Task { await runBackupSync(auto: true, approvals: [:]) }
-                return
-            }
+        // If a throttled background pass is already running and shooting has now paused for `idleDelay`,
+        // lift the throttle immediately so the in-flight pass finishes at normal speed.
+        if isSyncingBackups, let mode = activeBackupRunMode,
+           backupSchedule.shouldUpgradeToNormalSpeed(activeMode: mode, at: now) {
+            activeBackgroundLimiter?.setEnabled(false)
+            activeBackupRunMode = .autoIdle
+            isBackgroundBackupRunning = false
+            return
         }
 
-        // 2. Verify any remaining unhashed frames across connected destinations.
-        startAutoVerifyIfIdle()
+        guard !isSyncingBackups, !isVerifyingBackups, !isScanningProject,
+              !cards.contains(where: \.isBusy) else { return }
+
+        let decision = backupSchedule.decision(at: now)
+        switch decision {
+        case .wait:
+            return
+        case .startBackgroundThrottled:
+            guard settings.autoSyncBackups else { return }
+            let syncDests = activeSyncDestinations
+            let connectedIDs = Set(backupStatuses.filter(\.isConnected).map(\.destination.id))
+            let readySyncDests = syncDests.filter { connectedIDs.contains($0.id) || pendingBackupPlans[$0.id] == nil }
+            guard !readySyncDests.isEmpty else { return }
+            Task { await runBackupSync(auto: true, backgroundThrottled: true, approvals: [:]) }
+        case .startIdleNormal:
+            // 1. Continue backups on opted-in Sync destinations first.
+            let syncDests = activeSyncDestinations
+            let connectedIDs = Set(backupStatuses.filter(\.isConnected).map(\.destination.id))
+            let readySyncDests = syncDests.filter { connectedIDs.contains($0.id) || pendingBackupPlans[$0.id] == nil }
+            if settings.autoSyncBackups, !readySyncDests.isEmpty {
+                let syncDue = lastAutoSync.map { now.timeIntervalSince($0) >= Self.autoVerifyRetryInterval || lastFrameActivity > $0 } ?? true
+                if syncDue {
+                    Task { await runBackupSync(auto: true, backgroundThrottled: false, approvals: [:]) }
+                    return
+                }
+            }
+            // 2. Verify any remaining unhashed frames across connected destinations.
+            startAutoVerifyIfIdle()
+        }
     }
 
     private func startAutoVerifyIfIdle() {
@@ -1154,7 +1206,10 @@ final class AppModel {
     /// Stops the active backup pass cleanly by cancelling its gate, flushing open staging files
     /// and recording a clean-pause checkpoint (`clean_flush = 1`) for instant zero-reread resume.
     func pauseBackupSync() {
+        let now = Date()
+        backupSchedule.noteUserPaused(at: now)
         activeSyncGate?.cancel()
+        scheduleIdleBackupTimer(now: now)
     }
 
     /// Computes dry-run sync plans for all active Sync destinations without modifying disk.
@@ -1214,16 +1269,21 @@ final class AppModel {
 
     private func runBackupSync(
         auto: Bool,
+        backgroundThrottled: Bool = false,
         approvals: [String: BackupSyncApproval],
         onlyDestinationID: String? = nil
     ) async {
         guard !isSyncingBackups, !isVerifyingBackups, !isRecoveringBackupCaptures else { return }
         // Claim the sync lock synchronously BEFORE any `await` so concurrent callers (double-click,
         // idle timer, auto-verify) can never overlap on the same backup drive.
+        let passStartedAt = Date()
         let gate = ExecutionGate()
+        let runMode: BackupRunMode = !auto ? .manual : (backgroundThrottled ? .autoBackgroundThrottled : .autoIdle)
         activeSyncGate = gate
+        activeBackupRunMode = runMode
         isSyncingBackups = true
         isAutoSyncing = auto
+        isBackgroundBackupRunning = backgroundThrottled
         backupSyncProgressByDestination = [:]
         backupSyncPaused = false
 
@@ -1233,6 +1293,9 @@ final class AppModel {
             backupPowerGuard.end()
             isSyncingBackups = false
             isAutoSyncing = false
+            isBackgroundBackupRunning = false
+            activeBackupRunMode = nil
+            activeBackgroundLimiter = nil
             backupSyncProgressByDestination = [:]
             activeSyncGate = nil
         }
@@ -1250,11 +1313,23 @@ final class AppModel {
         guard !dests.isEmpty else { return }
 
         let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
-        let policy = backupSyncPolicy
+        let policy: BackupSyncPolicy = {
+            var p = backupSyncPolicy
+            p.backgroundThrottled = backgroundThrottled
+            return p
+        }()
+        let sharedLimiter: IOBandwidthLimiter? = backgroundThrottled
+            ? {
+                let firstProfile = project.sessions.first.map { BackupVolumeProfile.probe(at: $0.url) } ?? BackupVolumeProfile()
+                return IOBandwidthLimiter(bytesPerSecond: IOBandwidthLimiter.recommendedBytesPerSecond(for: firstProfile, policy: policy))
+            }()
+            : nil
+        activeBackgroundLimiter = sharedLimiter
         let store = self.store
         let audit = AuditLog(directory: Self.supportDirectory)
         let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
         let simultaneous = settings.syncBackupsSimultaneously
+        let taskPriority: TaskPriority = !auto ? .userInitiated : (backgroundThrottled ? .background : .utility)
 
         let onProgress: @Sendable (BackupSyncProgress) -> Void = { p in
             Task { @MainActor in
@@ -1263,7 +1338,7 @@ final class AppModel {
             }
         }
 
-        let (plans, results, validatedApprovals) = await Task.detached(priority: auto ? .utility : .userInitiated) {
+        let (plans, results, validatedApprovals) = await Task.detached(priority: taskPriority) {
             () -> ([BackupSyncPlan], [BackupSyncResult], [String: BackupSyncApproval]) in
             // Plan all destinations first.
             let planned: [BackupSyncPlan] = dests.compactMap { dest in
@@ -1327,6 +1402,7 @@ final class AppModel {
                     audit: audit,
                     approvalsByDestination: validated,
                     gate: gate,
+                    bandwidthLimiter: sharedLimiter,
                     throttleProgress: true,
                     progress: onProgress
                 )
@@ -1345,6 +1421,7 @@ final class AppModel {
                         audit: audit,
                         approval: validated[p.destination.id],
                         gate: gate,
+                        bandwidthLimiter: sharedLimiter,
                         throttleProgress: true,
                         progress: onProgress
                     )
@@ -1392,10 +1469,7 @@ final class AppModel {
         }
 
         let interrupted = results.contains(where: \.interrupted)
-        if !interrupted {
-            lastAutoSync = Date()
-        }
-
+        let disconnectedNow = results.contains(where: \.disconnected)
         let copied = results.reduce(0) { $0 + $1.copiedCount }
         let moved = results.reduce(0) { $0 + $1.movedCount }
         let archived = results.reduce(0) { $0 + $1.archivedCount }
@@ -1412,6 +1486,19 @@ final class AppModel {
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let confirmationHeld = results.contains(where: \.confirmationBlocked)
         let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
+
+        if !interrupted {
+            let completedAt = Date()
+            lastAutoSync = completedAt
+            let anyCleanPass = hadChanges || results.contains {
+                !$0.confirmationBlocked && $0.preflightIssue == nil && !$0.disconnected && $0.errors.isEmpty
+            }
+            if !disconnectedNow && anyCleanPass {
+                backupSchedule.noteBackupCompleted(passStartedAt: passStartedAt, finishedAt: completedAt)
+                lastCompletedBackupAt = completedAt
+            }
+            scheduleIdleBackupTimer(now: completedAt)
+        }
 
         backupSyncPaused = interrupted
         // An automatic run with nothing to do leaves the last notice up, so its details stay too.

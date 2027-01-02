@@ -18,6 +18,7 @@ extension BackupSyncer {
         approvalsByDestination: [String: BackupSyncApproval] = [:],
         gate: ExecutionGate? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
+        bandwidthLimiter: IOBandwidthLimiter? = nil,
         throttleProgress: Bool = false,
         progress: (@Sendable (BackupSyncProgress) -> Void)? = nil
     ) -> [BackupSyncResult] {
@@ -30,6 +31,7 @@ extension BackupSyncer {
                     allowSubstantialChanges: allowSubstantialChangesFor.contains(p.destination.id),
                     approval: approvalsByDestination[p.destination.id],
                     gate: gate, shouldStop: shouldStop,
+                    bandwidthLimiter: bandwidthLimiter,
                     throttleProgress: throttleProgress, progress: progress
                 )
             }
@@ -101,6 +103,7 @@ extension BackupSyncer {
                     allowSubstantialChanges: allowSubstantialChangesFor.contains(p.destination.id),
                     approval: p.additiveOnly ? nil : approvalsByDestination[p.destination.id],
                     gate: gate, shouldStop: shouldStop,
+                    bandwidthLimiter: bandwidthLimiter,
                     throttleProgress: throttleProgress, progress: progress
                 )
                 if let held = heldAdditiveByID[p.destination.id] {
@@ -112,6 +115,13 @@ extension BackupSyncer {
             }
             return plans.compactMap { resultsByID[$0.destination.id] }
         }
+
+        let throttledIO = runnable.contains { $0.policy.backgroundThrottled }
+        let sharedLimiter: IOBandwidthLimiter? = bandwidthLimiter ?? (
+            throttledIO
+                ? IOBandwidthLimiter(bytesPerSecond: IOBandwidthLimiter.recommendedBytesPerSecond(for: runnable[0].sourceProfile, policy: runnable[0].policy))
+                : nil
+        )
 
         // Compare same-size overwrites before choosing shared files (see `resolveIdenticalOverwrites`).
         var datesCorrectedByID: [String: Int] = [:]
@@ -182,8 +192,9 @@ extension BackupSyncer {
 
             let slabBytes = groupPlans.map { $0.tuning.slabBytes }.min() ?? (4 << 20)
             let maxSharedSize = sharedEntries.compactMap { $0.value.first?.item.sourceSize }.max() ?? 0
-            let activeSlab = maxSharedSize >= (32 << 20) ? slabBytes : min(slabBytes, 4 << 20)
-            let slabPool = AlignedSlabPool(slabBytes: activeSlab, slabCount: 4)
+            let rawSlab = maxSharedSize >= (32 << 20) ? slabBytes : min(slabBytes, 4 << 20)
+            let activeSlab = throttledIO ? min(rawSlab, 1 << 20) : rawSlab
+            let slabPool = AlignedSlabPool(slabBytes: activeSlab, slabCount: throttledIO ? 2 : 4)
             defer { slabPool.close() }
 
             let runStamp = archiveTimestamp(Date())
@@ -327,7 +338,8 @@ extension BackupSyncer {
                     fd: srcFD, from: 0, size: srcSize, chunkSize: slabPool.slabBytes, state: readState,
                     strideSize: 0, relativePath: relPath,
                     readAhead: liveTargets[0].plan.sourceProfile.isLocal,
-                    pool: slabPool, sourceName: relPath
+                    pool: slabPool, sourceName: relPath,
+                    throttledIO: throttledIO, limiter: sharedLimiter
                 )
                 burst.start()
                 var stopWriting = false
@@ -378,6 +390,11 @@ extension BackupSyncer {
                     }
                     readState = chunk.stateAfter
                     offset &+= UInt64(count)
+                    if let sharedLimiter, !sharedLimiter.consume(UInt64(count), gate: gate, shouldStop: shouldStop) {
+                        interrupted = true
+                        stopWriting = true
+                        burst.requestStop()
+                    }
                 }
                 burst.join()
                 let readFailed = burst.readError != nil
@@ -456,6 +473,10 @@ extension BackupSyncer {
                                 sourceMtime: readMtime,
                                 sourceStamp: readStamp,
                                 refuseOverwrite: lane.plan.additiveOnly,
+                                bandwidthLimiter: sharedLimiter,
+                                throttledIO: throttledIO,
+                                gate: gate,
+                                shouldStop: shouldStop,
                                 archiveExisting: { existingURL in
                                     guard lane.plan.policy.archiveReplacedFiles else { return nil }
                                     let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
@@ -532,7 +553,9 @@ extension BackupSyncer {
                                 ))
                             case .failure(let err):
                                 var t = fanoutBox.tallies[id, default: FanoutTally()]
-                                if BackupIOErrors.isDestinationDisconnected(
+                                if err is XXHash64.HashCancelled {
+                                    t.interrupted = true
+                                } else if BackupIOErrors.isDestinationDisconnected(
                                     err,
                                     backupRoot: lane.plan.backupRoot,
                                     expectedDeviceID: lane.plan.volumeProfile.deviceID,
@@ -559,7 +582,11 @@ extension BackupSyncer {
                             }
                         }
                     }
-                    if pipelineCommits { commitThread.submit(commitAll) } else { commitAll() }
+                    if pipelineCommits && !(throttledIO && (sharedLimiter?.isEnabled ?? true)) {
+                        commitThread.submit(commitAll)
+                    } else {
+                        commitAll()
+                    }
                 }
             }
         }
@@ -599,6 +626,7 @@ extension BackupSyncer {
                         approval: p.additiveOnly ? nil : approvalsByDestination[id],
                         gate: gate, shouldStop: shouldStop, writeSpeed: fanoutSpeeds[id],
                         priorCopyFailures: !(tally?.errors.isEmpty ?? true),
+                        bandwidthLimiter: sharedLimiter,
                         throttleProgress: throttleProgress, progress: progress
                     )
                     : BackupSyncResult(destination: p.destination)

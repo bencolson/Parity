@@ -148,6 +148,115 @@ public enum BackupIdleDelay {
     }
 }
 
+/// How a backup sync pass was triggered and how it reacts to ongoing shooting activity.
+public enum BackupRunMode: Sendable, Hashable {
+    /// Started explicitly by the user ("Back Up Now" / Trial Sync). Never cancelled by new frames.
+    case manual
+    /// Automatic normal-speed pass started after shooting paused for `idleDelay`. Pauses if shooting resumes.
+    case autoIdle
+    /// Automatic throttled background pass started after `maxWaitWithoutBackup` (10 minutes) of
+    /// non-stop shooting. Never cancelled by new frames; lifts its throttle if shooting pauses.
+    case autoBackgroundThrottled
+}
+
+/// Pure, clock-injectable scheduler that balances normal idle-pause backups with a 10-minute
+/// upper bound that starts a throttled background pass during non-stop shooting.
+public struct BackgroundBackupSchedule: Sendable, Hashable {
+    /// Maximum time shooting can continue without a completed backup pass before a slow background
+    /// copy starts automatically (10 minutes).
+    public static let defaultMaxWaitSeconds: TimeInterval = 10 * 60
+
+    public var idleDelay: TimeInterval
+    public var maxWaitWithoutBackup: TimeInterval
+    /// When the current continuous streak of unbacked-up shooting started (nil when caught up).
+    public private(set) var activityStreakStart: Date?
+    /// Most recent frame activity timestamp.
+    public private(set) var lastFrameActivity: Date
+    /// When the most recent backup pass completed.
+    public private(set) var lastCompletedBackupAt: Date?
+
+    public enum Decision: Sendable, Equatable {
+        /// Neither idle delay nor the 10-minute cap has elapsed yet; wake up at `until`.
+        case wait(until: Date)
+        /// Shooting has paused for `idleDelay`: run (or upgrade to) a normal-speed backup.
+        case startIdleNormal
+        /// Shooting has continued for at least `maxWaitWithoutBackup` without a completed pass:
+        /// start a throttled background copy that new frames won't cancel.
+        case startBackgroundThrottled
+    }
+
+    public init(
+        idleDelay: TimeInterval = BackupIdleDelay.defaultSeconds,
+        maxWaitWithoutBackup: TimeInterval = defaultMaxWaitSeconds,
+        now: Date = Date()
+    ) {
+        self.idleDelay = idleDelay
+        self.maxWaitWithoutBackup = max(1, maxWaitWithoutBackup)
+        self.lastFrameActivity = now
+    }
+
+    /// Records a new or changed frame in the session.
+    public mutating func noteActivity(at now: Date) {
+        if now > lastFrameActivity {
+            lastFrameActivity = now
+        }
+        if activityStreakStart == nil {
+            activityStreakStart = now
+        }
+    }
+
+    /// Records a completed backup pass. If new frames arrived after `passStartedAt`, keeps the
+    /// streak anchored at `lastFrameActivity` so those new frames join the next pass cleanly.
+    public mutating func noteBackupCompleted(passStartedAt: Date, finishedAt: Date) {
+        lastCompletedBackupAt = finishedAt
+        if lastFrameActivity > passStartedAt {
+            activityStreakStart = lastFrameActivity
+        } else {
+            activityStreakStart = nil
+        }
+    }
+
+    /// Records that the user explicitly paused an automatic backup pass, snoozing the 10-minute
+    /// background trigger from `now` so the very next frame doesn't immediately restart it.
+    public mutating func noteUserPaused(at now: Date) {
+        if now > lastFrameActivity {
+            lastFrameActivity = now
+        }
+        activityStreakStart = now
+    }
+
+    /// Evaluates what automatic backup action (if any) is due at `now`.
+    public func decision(at now: Date) -> Decision {
+        let clampedIdle = BackupIdleDelay.clamped(idleDelay)
+        let idleDeadline = lastFrameActivity.addingTimeInterval(clampedIdle)
+        if now >= idleDeadline {
+            return .startIdleNormal
+        }
+        if let streakStart = activityStreakStart {
+            let bgDeadline = streakStart.addingTimeInterval(max(1, maxWaitWithoutBackup))
+            if now >= bgDeadline {
+                return .startBackgroundThrottled
+            }
+            return .wait(until: min(idleDeadline, bgDeadline))
+        }
+        return .wait(until: idleDeadline)
+    }
+
+    /// Whether arriving frames should cancel an in-flight sync pass.
+    /// Normal idle passes yield to shooting; throttled background passes and manual runs do not.
+    public func shouldCancelOnNewFrame(activeMode: BackupRunMode) -> Bool {
+        activeMode == .autoIdle
+    }
+
+    /// Whether an in-flight throttled background pass should lift its throttle and run at normal speed
+    /// because shooting has now paused for `idleDelay`.
+    public func shouldUpgradeToNormalSpeed(activeMode: BackupRunMode, at now: Date) -> Bool {
+        guard activeMode == .autoBackgroundThrottled else { return false }
+        let idleDeadline = lastFrameActivity.addingTimeInterval(BackupIdleDelay.clamped(idleDelay))
+        return now >= idleDeadline
+    }
+}
+
 /// A matching Capture One session (`.cosessiondb`) discovered automatically on a connected external drive,
 /// or a suggested destination path inferred from an existing backup pattern on that drive.
 public struct BackupSuggestion: Sendable, Hashable, Identifiable {

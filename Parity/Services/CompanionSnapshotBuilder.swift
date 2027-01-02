@@ -402,9 +402,12 @@ enum CompanionSnapshotBuilder {
             } else {
                 fraction = 0
             }
+            let phase = model.isBackgroundBackupRunning
+                ? "Background backup · \(progress.phase)"
+                : progress.phase
             return CompanionSnapshot.SyncProgress(
                 volumeName: progress.volumeName,
-                phase: progress.phase,
+                phase: phase,
                 fraction: min(1, max(0, fraction)),
                 filesDone: progress.filesDone,
                 filesTotal: progress.filesTotal,
