@@ -5,11 +5,15 @@ import ParityCompanionProtocol
 import SwiftUI
 
 struct SquawkSettingsView: View {
+    private static let downloadURL = URL(string: "https://paritycapture.com/squawk")!
+
     @Environment(AppModel.self) private var model
     var onLayoutChange: (() -> Void)? = nil
 
     @State private var selectedRole: CompanionRole = .controller
     @State private var copiedLink = false
+    @State private var showingDownloadQR = false
+    @State private var copiedDownloadLink = false
 
     var body: some View {
         let server = model.companion
@@ -30,6 +34,16 @@ struct SquawkSettingsView: View {
                         let up = server.relayConnectedDeviceIDs.count
                         Text(up == server.pairedDevices.count ? "Connected" : up > 0 ? "\(up) of \(server.pairedDevices.count) connected" : "Connecting…")
                             .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("iPhone & iPad app") {
+                    Button {
+                        showingDownloadQR = true
+                    } label: {
+                        Label("Get Parity Squawk…", systemImage: "qrcode")
+                    }
+                    .popover(isPresented: $showingDownloadQR, arrowEdge: .trailing) {
+                        downloadQRPopover
                     }
                 }
             } header: {
@@ -127,6 +141,59 @@ struct SquawkSettingsView: View {
             Text("Starting…")
                 .foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder
+    private var downloadQRPopover: some View {
+        VStack(spacing: 10) {
+            Text("Get Parity Squawk")
+                .font(.headline)
+
+            if let qrImage = QRCodeRenderer.image(for: Self.downloadURL.absoluteString) {
+                Image(nsImage: qrImage)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 176, height: 176)
+                    .padding(12)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(.separator.opacity(0.4), lineWidth: 0.5)
+                    )
+            }
+
+            Text("Scan with your iPhone or iPad camera to download Parity Squawk.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(Self.downloadURL.absoluteString.replacingOccurrences(of: "https://", with: ""))
+                .font(.caption.monospaced())
+                .foregroundStyle(.tertiary)
+
+            HStack(spacing: 8) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(Self.downloadURL.absoluteString, forType: .string)
+                    copiedDownloadLink = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedDownloadLink = false
+                    }
+                } label: {
+                    Label(copiedDownloadLink ? "Copied" : "Copy Link", systemImage: copiedDownloadLink ? "checkmark" : "doc.on.doc")
+                }
+
+                Button("Open Link") {
+                    NSWorkspace.shared.open(Self.downloadURL)
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(16)
+        .frame(width: 248)
     }
 
     @ViewBuilder
