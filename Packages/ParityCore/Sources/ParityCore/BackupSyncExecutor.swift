@@ -1094,12 +1094,21 @@ public enum BackupSyncer {
 
         var removedManifestPaths: [String] = []
         if !plan.additiveOnly && !plan.archives.isEmpty {
-            if priorCopyFailures || !result.errors.isEmpty || !result.changedDuringCopy.isEmpty {
+            if priorCopyFailures || !result.errors.isEmpty || !result.changedDuringCopy.isEmpty
+                || !plan.spaceSkippedCopies.isEmpty || !plan.incompatiblePaths.isEmpty {
                 result.cleanupPostponed = true
+                let reason: String
+                if !plan.spaceSkippedCopies.isEmpty {
+                    reason = "some files didn't fit on the backup drive"
+                } else if !plan.incompatiblePaths.isEmpty {
+                    reason = "some files were skipped due to incompatible names"
+                } else {
+                    reason = "copies did not finish cleanly"
+                }
                 audit?.append(.init(
                     action: "backup-warning",
                     destination: backupRoot.path,
-                    note: "Cleanup postponed: \(plan.archives.count) \(plan.archives.count == 1 ? "file" : "files") kept until copies finish cleanly"
+                    note: "Cleanup postponed: \(plan.archives.count) \(plan.archives.count == 1 ? "file" : "files") kept because \(reason)"
                 ))
             } else if !isPrimarySessionAvailable(checkMounts: true) {
                 result.cleanupPostponed = true

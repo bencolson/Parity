@@ -116,6 +116,7 @@ struct AdditiveCaptureBackupTests {
 
         let res = BackupSyncer.execute(plan: plan, store: nil, audit: nil)
         #expect(res.preflightIssue == nil)
+        #expect(!res.succeeded, "A partial low-space run that skipped files must not report full success")
         #expect(res.spaceSkippedCount == plan.spaceSkippedCopies.count)
         #expect(fm.fileExists(atPath: backup.appendingPathComponent("Capture/IMG_0003.CR3").path))
         #expect(fm.fileExists(atPath: backup.appendingPathComponent("Capture/IMG_0002.CR3").path))
@@ -160,6 +161,7 @@ struct AdditiveCaptureBackupTests {
         #expect(Set(plan.copies.map(\.relativePath)) == ["Capture/IMG_0101.CR3", "Output/notes.txt"])
 
         let res = BackupSyncer.execute(plan: plan, store: nil, audit: nil)
+        #expect(!res.succeeded, "A run that skipped incompatible filenames must not report full success")
         #expect(res.copiedCount == 2)
         #expect(res.incompatibleSkippedCount == 1)
         #expect(fm.fileExists(atPath: backup.appendingPathComponent("Capture/IMG_0101.CR3").path))
@@ -253,5 +255,82 @@ struct AdditiveCaptureBackupTests {
             "Capture/CaptureOne/Settings160/IMG_0002.CR3.cos",
             "Capture/CaptureOne/Cache/a.cop",
         ])
+    }
+
+    @Test("Low-space or incompatible-name skips postpone Phase 3 removals so replaced backups are never deleted")
+    func skipsForSpaceOrIncompatibleNamesPostponeRemovalsAndNeverReportSuccess() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let old = Date().addingTimeInterval(-600)
+
+        let primary = tmp.appendingPathComponent("Primary/ShootReplace", isDirectory: true)
+        let backup = tmp.appendingPathComponent("Backup/ShootReplace", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Output"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+
+        let v1 = Data(repeating: 0x11, count: 64_000)
+        let pV1 = primary.appendingPathComponent("Output/hero_v1.tif")
+        try v1.write(to: pV1); try setMtime(pV1, old)
+
+        let session = SessionRef(url: primary)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backup, volumeName: "TightDrive", syncMode: .sync)
+        let seedPolicy = BackupSyncPolicy(archiveRemovedFiles: false, settleWindow: 0, spaceHeadroomBytes: 16_384, spaceHeadroomRatio: 0)
+        let seed = BackupSyncer.execute(
+            plan: BackupPlanner.plan(primarySession: session, destination: dest, store: nil, policy: seedPolicy),
+            store: nil, audit: nil
+        )
+        #expect(seed.succeeded && seed.copiedCount == 1)
+
+        // 1. Replace hero_v1.tif with hero_v2.tif (too large to fit) + a small new file that fits.
+        try fm.removeItem(at: pV1)
+        let v2 = Data(repeating: 0x22, count: 300_000)
+        let pV2 = primary.appendingPathComponent("Output/hero_v2.tif")
+        let smallNew = primary.appendingPathComponent("Output/readme.txt")
+        try v2.write(to: pV2); try setMtime(pV2, old)
+        try Data("fits".utf8).write(to: smallNew); try setMtime(smallNew, old.addingTimeInterval(10))
+
+        let lowSpacePlan = BackupPlanner.plan(
+            primarySession: session,
+            destination: dest,
+            store: nil,
+            policy: seedPolicy,
+            availableDestinationBytesOverride: 64_000 // fits readme.txt + headroom, not 300 KB hero_v2.tif
+        )
+        #expect(lowSpacePlan.spaceSkippedCopies.map(\.relativePath) == ["Output/hero_v2.tif"])
+        #expect(lowSpacePlan.archives.map(\.relativePath) == ["Output/hero_v1.tif"])
+
+        let lowSpaceRes = BackupSyncer.execute(plan: lowSpacePlan, store: nil, audit: nil)
+        #expect(!lowSpaceRes.succeeded)
+        #expect(lowSpaceRes.cleanupPostponed)
+        #expect(lowSpaceRes.deletedCount == 0 && lowSpaceRes.archivedCount == 0)
+        #expect(lowSpaceRes.copiedCount == 1)
+        #expect(try Data(contentsOf: backup.appendingPathComponent("Output/hero_v1.tif")) == v1, "Old backup must survive when replacement didn't fit")
+        #expect(fm.fileExists(atPath: backup.appendingPathComponent("Output/readme.txt").path))
+
+        // 2. Replace hero_v1.tif with an illegal exFAT filename alongside a valid new file.
+        try fm.removeItem(at: pV2)
+        let illegal = primary.appendingPathComponent("Output/hero?.tif")
+        let otherValid = primary.appendingPathComponent("Output/notes.txt")
+        try Data("illegal".utf8).write(to: illegal); try setMtime(illegal, old)
+        try Data("valid".utf8).write(to: otherValid); try setMtime(otherValid, old)
+
+        let exfat = BackupVolumeProfile(filesystemType: "exfat", supportsExtendedAttributes: false, isCaseSensitive: false, supportsLargeFiles: true)
+        let exfatPlan = BackupPlanner.plan(
+            primarySession: session,
+            destination: dest,
+            store: nil,
+            policy: seedPolicy,
+            destinationProfileOverride: exfat
+        )
+        #expect(exfatPlan.incompatiblePaths.count == 1)
+        #expect(exfatPlan.archives.map(\.relativePath) == ["Output/hero_v1.tif"])
+
+        let exfatRes = BackupSyncer.execute(plan: exfatPlan, store: nil, audit: nil)
+        #expect(!exfatRes.succeeded)
+        #expect(exfatRes.cleanupPostponed)
+        #expect(exfatRes.deletedCount == 0 && exfatRes.archivedCount == 0)
+        #expect(try Data(contentsOf: backup.appendingPathComponent("Output/hero_v1.tif")) == v1, "Old backup must survive when replacement had an incompatible filename")
+        #expect(fm.fileExists(atPath: backup.appendingPathComponent("Output/notes.txt").path))
     }
 }

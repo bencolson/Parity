@@ -736,6 +736,10 @@ public struct BackupSyncResult: Sendable, Hashable {
     }
 
     public var succeeded: Bool {
-        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked && !interrupted && !disconnected && !driveFailing && errors.isEmpty
+        preflightIssue == nil
+            && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked
+            && !interrupted && !disconnected && !driveFailing
+            && spaceSkippedCount == 0 && incompatibleSkippedCount == 0
+            && errors.isEmpty
     }
 }
