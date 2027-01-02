@@ -205,18 +205,24 @@ struct Scenario {
 // MARK: - Operator refuses unsafe work
 
 @Suite struct OperatorSafetyTests {
-    func setup() throws -> (Scenario, Operator, URL, URL, URL) {
+    func setup() throws -> (Scenario, Operator, URL, URL, BackupDestination) {
         var s = try Scenario()
         let f = s.frame(hours: 0)
         let sessionCopy = try s.putInSession(f, name: "A_0001.CR3")
         let cardCopy = try s.putOnCard(f.data, name: "IMG_0001.CR3")
         let support = s.root.appendingPathComponent("support")
         let store = try IndexStore(directory: support)
-        return (s, Operator(store: store, audit: AuditLog(directory: support)), sessionCopy, cardCopy, support)
+        let sessionRef = SessionRef(url: s.session)
+        let backupRoot = s.root.appendingPathComponent("BackupSetup/\(sessionRef.name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "BackupSetup", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+        return (s, Operator(store: store, audit: AuditLog(directory: support)), sessionCopy, cardCopy, dest)
     }
 
     @Test func keepsCardFileWhenSessionCopyDiffers() throws {
-        let (s, op, sessionCopy, cardCopy, _) = try setup()
+        let (s, op, sessionCopy, cardCopy, dest) = try setup()
         let item = try #require(s.reconcile(s.scan()).items.first)
         #expect(item.verdict == .intact)
         // Same size and metadata, different payload bytes (e.g. bit rot on the session drive).
@@ -224,16 +230,16 @@ struct Scenario {
         bytes[bytes.count - 5000] ^= 0xFF
         try bytes.write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: []) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest]) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
     }
 
     @Test func keepsCardFileWhenSessionCopyBecameAStub() throws {
-        let (s, op, sessionCopy, cardCopy, _) = try setup()
+        let (s, op, sessionCopy, cardCopy, dest) = try setup()
         let item = try #require(s.reconcile(s.scan()).items.first)
         try SyntheticCR3.stub(of: Data(contentsOf: sessionCopy)).write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: []) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest]) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
     }
 

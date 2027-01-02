@@ -2781,9 +2781,9 @@ final class AppModel {
             if kept == 0 {
                 card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name)."
             } else if done.count == 0 {
-                card.lastResult = "Kept \(Fmt.plural(kept, "frame")) on \(card.ref.name) — no connected, verified backup."
+                card.lastResult = "Kept \(Fmt.plural(kept, "frame")) on \(card.ref.name) — check errors for details."
             } else {
-                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name); kept \(Fmt.plural(kept, "frame")) without a verified backup."
+                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name); kept \(Fmt.plural(kept, "frame")) that could not be verified."
             }
             if cards.contains(where: { $0.id == card.id }) {
                 scan(card, preserveErrors: true)
