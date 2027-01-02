@@ -500,7 +500,7 @@ public enum BackupPlanner {
             var keptCopies: [BackupSyncPlan.CopyItem] = []
             keptCopies.reserveCapacity(copies.count)
             for c in copies {
-                guard c.isOverwrite, !c.replacesBackupOnlyCapture,
+                guard c.isOverwrite, !c.isRepair, !c.replacesBackupOnlyCapture,
                       !BackupExclusions.isCaptureOneCachePath(c.relativePath) else {
                     keptCopies.append(c)
                     continue
@@ -692,6 +692,11 @@ public enum BackupPlanner {
         plan.spaceSkippedCopies = spaceSkippedCopies
         plan.deferredForRegularBackup = deferredForRegularBackup
         plan.waitingOnRegularBackups = waitingOnRegularBackups
+        if policy.excludeSessionTrash && dstExists {
+            plan.hasExcludedTrashDirectory = fm.fileExists(
+                atPath: backupRoot.appendingPathComponent("Trash", isDirectory: true).path
+            )
+        }
         return plan
     }
 

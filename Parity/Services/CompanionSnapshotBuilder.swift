@@ -278,27 +278,6 @@ enum CompanionSnapshotBuilder {
             )
         }
 
-        if let plan = heldPlan, !plan.deferredForRegularBackup.isEmpty {
-            let count = plan.deferredForRegularBackup.count
-            let waiting = plan.waitingOnRegularBackups.isEmpty
-                ? "the regular backup"
-                : plan.waitingOnRegularBackups.joined(separator: ", ")
-            return (
-                .behind,
-                "Waiting on \(waiting) (\(Fmt.plural(count, "change")))",
-                CompanionSnapshot.Issue(
-                    title: "Waiting on regular backup",
-                    explanation: "\(Fmt.plural(count, "removal or replacement")) on client drive \(vol) is held until \(waiting) has a verified copy.",
-                    consequence: "New files still copy to \(vol); deletions and overwrites wait until \(waiting) catches up.",
-                    stepsOnMac: [
-                        "Connect \(waiting) to \(macName).",
-                        "Run Back Up Now in Parity so \(waiting) archives and verifies the current session, then sync \(vol) again."
-                    ],
-                    examples: Array(plan.deferredForRegularBackup.prefix(6).map(\.relativePath))
-                )
-            )
-        }
-
         if status.driveFailing {
             return (
                 .problem,
@@ -333,6 +312,27 @@ enum CompanionSnapshotBuilder {
                         "Run Back Up Now (for Sync drives) or re-copy the affected files and verify checksums again."
                     ],
                     examples: Array(status.fileMismatchPaths.prefix(6))
+                )
+            )
+        }
+
+        if let plan = heldPlan, !plan.deferredForRegularBackup.isEmpty {
+            let count = plan.deferredForRegularBackup.count
+            let waiting = plan.waitingOnRegularBackups.isEmpty
+                ? "the regular backup"
+                : plan.waitingOnRegularBackups.joined(separator: ", ")
+            return (
+                .behind,
+                "Waiting on \(waiting) (\(Fmt.plural(count, "change")))",
+                CompanionSnapshot.Issue(
+                    title: "Waiting on regular backup",
+                    explanation: "\(Fmt.plural(count, "removal or replacement")) on client drive \(vol) is held until \(waiting) has a verified copy.",
+                    consequence: "New files still copy to \(vol); deletions and overwrites wait until \(waiting) catches up.",
+                    stepsOnMac: [
+                        "Connect \(waiting) to \(macName).",
+                        "Run Back Up Now in Parity so \(waiting) archives and verifies the current session, then sync \(vol) again."
+                    ],
+                    examples: Array(plan.deferredForRegularBackup.prefix(6).map(\.relativePath))
                 )
             )
         }

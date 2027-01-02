@@ -950,26 +950,56 @@ public enum BackupDiscovery {
 
     /// True when `url` is the top level of a mounted volume rather than a folder on it.
     public static func isVolumeRoot(_ url: URL) -> Bool {
-        (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+        let std = url.standardizedFileURL
+        if (try? std.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true {
+            return true
+        }
+        let parts = std.pathComponents
+        return parts == ["/"] || (parts.count == 3 && parts[0] == "/" && parts[1] == "Volumes")
     }
 
     /// True when `backup` is stored on the same drive as `session`: the same volume, or another APFS
     /// volume in the same container. Such a copy guards against files being changed or deleted by
     /// mistake, but not against that drive failing or being lost. Either path may not exist yet; the
-    /// nearest folder above it that does is used.
+    /// nearest folder above it that does is used, without walking past an unmounted `/Volumes/<name>`
+    /// mount point onto the boot volume.
     public static func isOnSameDrive(_ backup: URL, as session: URL) -> Bool {
-        guard let b = nearestExisting(backup), let s = nearestExisting(session) else { return false }
-        var bs = stat(), ss = stat()
-        guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
-        if bs.st_dev == ss.st_dev { return true }
-        let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
-        guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
-        return bd == sd
+        if let b = nearestExisting(backup), let s = nearestExisting(session) {
+            var bs = stat(), ss = stat()
+            guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
+            if bs.st_dev == ss.st_dev { return true }
+            let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
+            guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
+            return bd == sd
+        }
+        // One or both paths live under an unmounted `/Volumes/<name>` mount point: never conflate an
+        // unplugged external volume with the boot disk's `/Volumes` directory.
+        let bVol = unmountedVolumeMountName(backup)
+        let sVol = unmountedVolumeMountName(session)
+        if let bVol, let sVol {
+            return bVol.caseInsensitiveCompare(sVol) == .orderedSame
+        }
+        return false
+    }
+
+    /// Returns the volume mount name `<name>` if `url` lies under `/Volumes/<name>` and that mount
+    /// point does not currently exist on disk.
+    private static func unmountedVolumeMountName(_ url: URL) -> String? {
+        let parts = url.standardizedFileURL.pathComponents
+        guard parts.count >= 3, parts[0] == "/", parts[1] == "Volumes" else { return nil }
+        let mountPath = "/Volumes/\(parts[2])"
+        return FileManager.default.fileExists(atPath: mountPath) ? nil : parts[2]
     }
 
     private static func nearestExisting(_ url: URL) -> URL? {
         var u = url.standardizedFileURL
+        let parts = u.pathComponents
+        // Never walk above `/Volumes/<name>` onto `/Volumes` (which sits on the boot disk).
+        let stopAtMount = parts.count >= 3 && parts[0] == "/" && parts[1] == "Volumes"
+            ? "/Volumes/\(parts[2])"
+            : nil
         while !FileManager.default.fileExists(atPath: u.path) {
+            if let stopAtMount, u.path == stopAtMount { return nil }
             let parent = u.deletingLastPathComponent()
             if parent.path == u.path { return nil }
             u = parent

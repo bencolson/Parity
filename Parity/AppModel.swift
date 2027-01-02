@@ -933,7 +933,8 @@ final class AppModel {
     }
 
     /// Clears any cached client-drive handover confirmation whose session/drive fingerprint has moved
-    /// or whose destination is no longer configured as a client drive.
+    /// or whose destination is no longer configured as a client drive. Computes fingerprints off the
+    /// main actor so large `CaptureOne/Cache` trees or NAS sessions never stall the UI.
     private func pruneStaleClientHandoverStatuses() {
         guard !clientHandoverStatuses.isEmpty else { return }
         guard let project else {
@@ -942,18 +943,35 @@ final class AppModel {
         }
         let clientIDs = Set(activeBackupDestinations.filter(\.isClientDrive).map(\.id))
         let statusesByID = Dictionary(backupStatuses.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        var toVerify: [(id: String, sessionID: String, status: BackupStatus, expectedFP: String)] = []
         for (id, existing) in clientHandoverStatuses {
             guard clientIDs.contains(id), let status = statusesByID[id] else {
                 clientHandoverStatuses[id] = nil
                 continue
             }
-            let currentFP = ClientDriveHandoverEvaluator.fingerprint(
-                primary: project,
-                sessionID: status.destination.primarySessionID,
-                clientStatus: status
-            )
-            if currentFP != existing.fingerprint {
-                clientHandoverStatuses[id] = nil
+            toVerify.append((id, status.destination.primarySessionID, status, existing.fingerprint))
+        }
+        guard !toVerify.isEmpty else { return }
+        Task.detached(priority: .utility) { [toVerify, project] in
+            var staleIDs: [String] = []
+            for item in toVerify {
+                let currentFP = ClientDriveHandoverEvaluator.fingerprint(
+                    primary: project,
+                    sessionID: item.sessionID,
+                    clientStatus: item.status
+                )
+                if currentFP != item.expectedFP {
+                    staleIDs.append(item.id)
+                }
+            }
+            guard !staleIDs.isEmpty else { return }
+            await MainActor.run {
+                for id in staleIDs {
+                    if let current = self.clientHandoverStatuses[id],
+                       toVerify.first(where: { $0.id == id })?.expectedFP == current.fingerprint {
+                        self.clientHandoverStatuses[id] = nil
+                    }
+                }
             }
         }
     }
@@ -1222,8 +1240,9 @@ final class AppModel {
 
     func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
-        if mode == .verifyOnly && dest.role == .regular {
-            let check = canModifyRegularBackup(dest, actionDescription: "switch to Verify Only")
+        let liveDest = settings.backupDestinations[idx]
+        if mode == .verifyOnly && liveDest.role == .regular {
+            let check = canModifyRegularBackup(liveDest, actionDescription: "switch to Verify Only")
             if !check.allowed, let reason = check.reason {
                 Self.showBackupAlert("Regular Backup Required", reason)
                 return
@@ -1245,8 +1264,13 @@ final class AppModel {
     private var nominatingClientDriveIDs = Set<String>()
 
     func setBackupRole(_ dest: BackupDestination, role: BackupRole) {
+        guard !isSyncingBackups && !isVerifyingBackups else {
+            Self.showBackupAlert("Backup Activity in Progress", "Wait for the current backup or verification pass to finish before changing Client Drive mode.")
+            return
+        }
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
-        guard settings.backupDestinations[idx].role != role else { return }
+        let liveDest = settings.backupDestinations[idx]
+        guard liveDest.role != role else { return }
 
         if role == .regular {
             settings.backupDestinations[idx].role = .regular
@@ -1261,31 +1285,31 @@ final class AppModel {
             return
         }
 
-        let eligibility = clientDriveEligibility(for: dest)
+        let eligibility = clientDriveEligibility(for: liveDest)
         if case .ineligible(let reason) = eligibility {
             Self.showBackupAlert("Can’t Nominate as Client Drive", reason)
             return
         }
-        let depCheck = canModifyRegularBackup(dest, actionDescription: "convert to a client drive")
+        let depCheck = canModifyRegularBackup(liveDest, actionDescription: "convert to a client drive")
         if !depCheck.allowed, let reason = depCheck.reason {
             Self.showBackupAlert("Regular Backup Required", reason)
             return
         }
-        guard nominatingClientDriveIDs.insert(dest.id).inserted else { return }
+        guard nominatingClientDriveIDs.insert(liveDest.id).inserted else { return }
 
-        let primaryRoot = URL(fileURLWithPath: dest.primarySessionID, isDirectory: true)
+        let primaryRoot = URL(fileURLWithPath: liveDest.primarySessionID, isDirectory: true)
         let allDestinations = settings.backupDestinations
         let store = self.store
-        let archivePath = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
+        let archivePath = liveDest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
         let hasArchive = FileManager.default.fileExists(atPath: archivePath)
 
         Task {
-            defer { nominatingClientDriveIDs.remove(dest.id) }
+            defer { nominatingClientDriveIDs.remove(liveDest.id) }
             let cleanupPlan: ArchiveReclaimPlan? = hasArchive
                 ? await Task.detached(priority: .userInitiated) {
                     BackupArchiveReclaimer.planClientArchiveCleanup(
                         primaryRoot: primaryRoot,
-                        destination: dest,
+                        destination: liveDest,
                         allDestinations: allDestinations,
                         store: store
                     )
@@ -1296,7 +1320,7 @@ final class AppModel {
             fmt.countStyle = .file
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Make \(dest.volumeName) a Client Drive?"
+            alert.messageText = "Make \(liveDest.volumeName) a Client Drive?"
 
             var sections: [String] = [
                 """
@@ -1307,23 +1331,26 @@ final class AppModel {
                 """
             ]
 
+            let canClearEmptyArchive = hasArchive && cleanupPlan?.protectedCount == 0
             if let plan = cleanupPlan {
                 if plan.canReclaim {
                     let count = plan.entriesToRemove.count
                     let sizeText = fmt.string(fromByteCount: Int64(clamping: plan.reclaimableBytes))
                     sections.append("Existing _Parity archive: \(count.formatted()) archived \(count == 1 ? "file" : "files") (\(sizeText)) — including old versions, logs, and session database history — can be cleared now.")
+                } else if canClearEmptyArchive {
+                    sections.append("An empty _Parity archive folder is present on \(liveDest.volumeName) and can be removed now.")
                 } else {
-                    sections.append("\(dest.volumeName) already has a _Parity folder, and none of its files are eligible to delete right now.")
+                    sections.append("\(liveDest.volumeName) already has a _Parity folder, and none of its files are eligible to delete right now.")
                 }
                 if plan.protectedCount > 0 {
                     let examples = plan.protectedPaths.prefix(5).joined(separator: "\n• ")
                     let extra = plan.protectedPaths.count > 5 ? "\n• (+\(plan.protectedPaths.count - 5) more)" : ""
-                    sections.append("\(plan.protectedCount.formatted()) archived \(plan.protectedCount == 1 ? "capture has" : "captures have") no verified copy in the session or on a regular backup and will be kept:\n• \(examples)\(extra)\n\n\(dest.volumeName) won’t be shown as clean until those captures are resolved.")
+                    sections.append("\(plan.protectedCount.formatted()) archived \(plan.protectedCount == 1 ? "capture has" : "captures have") no verified copy in the session or on a regular backup and will be kept:\n• \(examples)\(extra)\n\n\(liveDest.volumeName) won’t be shown as clean until those captures are resolved.")
                 }
             }
             alert.informativeText = sections.joined(separator: "\n\n")
 
-            let clearArchiveAvailable = cleanupPlan?.canReclaim == true
+            let clearArchiveAvailable = (cleanupPlan?.canReclaim == true) || canClearEmptyArchive
             if clearArchiveAvailable {
                 let clearBtn = alert.addButton(withTitle: "Make Client Drive & Clear _Parity")
                 clearBtn.hasDestructiveAction = true
@@ -1347,16 +1374,33 @@ final class AppModel {
             }
             guard confirmed else { return }
 
-            guard let liveIdx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+            guard !isSyncingBackups && !isVerifyingBackups else {
+                Self.showBackupAlert("Backup Activity in Progress", "Wait for the current backup or verification pass to finish before changing Client Drive mode.")
+                return
+            }
+            guard let liveIdx = settings.backupDestinations.firstIndex(where: { $0.id == liveDest.id }) else { return }
+            let currentDest = settings.backupDestinations[liveIdx]
+            // Re-validate eligibility and regular-backup dependencies right before committing so two
+            // overlapping dialogs can never convert the session's last regular backup.
+            if case .ineligible(let reason) = clientDriveEligibility(for: currentDest) {
+                Self.showBackupAlert("Can’t Nominate as Client Drive", reason)
+                return
+            }
+            let recheck = canModifyRegularBackup(currentDest, actionDescription: "convert to a client drive")
+            if !recheck.allowed, let reason = recheck.reason {
+                Self.showBackupAlert("Regular Backup Required", reason)
+                return
+            }
+
             settings.backupDestinations[liveIdx].role = .client
             settings.backupDestinations[liveIdx].syncMode = .sync
             backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
-            pendingBackupPlans[dest.id] = nil
-            backupSyncResults[dest.id] = nil
-            clientHandoverStatuses[dest.id] = nil
+            pendingBackupPlans[liveDest.id] = nil
+            backupSyncResults[liveDest.id] = nil
+            clientHandoverStatuses[liveDest.id] = nil
 
             if shouldClearArchive, let plan = cleanupPlan {
-                let regulars = ClientDrivePolicy.qualifyingRegularBackups(for: dest, among: settings.backupDestinations)
+                let regulars = ClientDrivePolicy.qualifyingRegularBackups(for: currentDest, among: settings.backupDestinations)
                 let audit = AuditLog(directory: Self.supportDirectory)
                 let result = await Task.detached(priority: .userInitiated) {
                     BackupArchiveReclaimer.execute(plan: plan, audit: audit, store: store, regularBackups: regulars)
@@ -1366,12 +1410,14 @@ final class AppModel {
                     Self.showBackupAlert("Couldn’t Clear All of _Parity", result.errors.prefix(3).joined(separator: "\n"))
                 } else if result.skippedProtectedCount > 0 || result.skippedChangedCount > 0 {
                     let kept = result.skippedProtectedCount + result.skippedChangedCount
-                    backupSyncNotice = "Cleared \(result.removedCount.formatted()) archived \(result.removedCount == 1 ? "file" : "files") on \(dest.volumeName) · \(kept.formatted()) kept for safety"
+                    backupSyncNotice = "Cleared \(result.removedCount.formatted()) archived \(result.removedCount == 1 ? "file" : "files") on \(currentDest.volumeName) · \(kept.formatted()) kept for safety"
                     backupSyncNoticeIsWarning = true
                     backupSyncNoticeAt = Date()
                 } else {
                     let freed = fmt.string(fromByteCount: Int64(clamping: result.bytesFreed))
-                    backupSyncNotice = "Cleared _Parity archive on \(dest.volumeName) (\(freed) freed)"
+                    backupSyncNotice = result.removedCount > 0
+                        ? "Cleared _Parity archive on \(currentDest.volumeName) (\(freed) freed)"
+                        : "Removed empty _Parity folder on \(currentDest.volumeName)"
                     backupSyncNoticeIsWarning = false
                     backupSyncNoticeAt = Date()
                 }
@@ -1390,8 +1436,14 @@ final class AppModel {
         isCheckingClientHandover = true
         Task {
             defer { isCheckingClientHandover = false }
-            await prepareWrapBackups()
-            guard let status = await evaluateClientHandover(for: dest) else { return }
+            await prepareWrapBackups(forceHashVerify: true, settleWindow: 0)
+            let evaluated: ClientDriveHandoverStatus?
+            if let existing = clientHandoverStatuses[dest.id] {
+                evaluated = existing
+            } else {
+                evaluated = await evaluateClientHandover(for: dest)
+            }
+            guard let status = evaluated else { return }
             clientHandoverStatuses[dest.id] = status
             if presentAlert {
                 NSApp.activate(ignoringOtherApps: true)
@@ -1708,6 +1760,16 @@ final class AppModel {
                 newPlans[p.destination.id] = p
             } else if p.preflightIssue != nil {
                 newPlans[p.destination.id] = p
+            } else if !p.deferredForRegularBackup.isEmpty {
+                // Keep the deferred client-drive changes visible in the menu, Trial Sync, and Squawk
+                // while clearing operations that just ran in this pass.
+                p.copies = []
+                p.moves = []
+                p.archives = []
+                p.staleTempFiles = []
+                p.hasExcludedTrashDirectory = false
+                p.totalBytesToCopy = 0
+                newPlans[p.destination.id] = p
             } else {
                 newPlans[p.destination.id] = nil
             }
@@ -1851,7 +1913,7 @@ final class AppModel {
         }
     }
 
-    func refreshBackups(verifyHash: Bool, stop: StopFlag? = nil) async {
+    func refreshBackups(verifyHash: Bool, stop: StopFlag? = nil, settleWindow: TimeInterval? = nil) async {
         guard let project, !project.sessions.isEmpty else {
             backupSuggestions = []
             backupStatuses = []
@@ -1883,6 +1945,7 @@ final class AppModel {
         let driveWatcher = self.driveWatcher
 
         let includeCaches = settings.includeCaptureOneCaches
+        let effectiveSettleWindow = settleWindow ?? 20
         let (suggestions, statuses) = await Task.detached(priority: .utility) { () -> ([BackupSuggestion], [BackupStatus]) in
             driveWatcher?.watch(BackupDiscovery.externalVolumes().filter { FileWatcher.isReliable(for: $0) }.map(\.path))
             var discoveredMap: [String: BackupSuggestion] = [:]
@@ -1908,6 +1971,7 @@ final class AppModel {
                     Task { @MainActor in self.backupVerifyProgress = (destID, destName, 0, 0) }
                 }
                 let status = BackupVerifier.check(primary: project, destination: dest, store: store, verifyHash: verifyHash,
+                                                  settleWindow: effectiveSettleWindow,
                                                   includeCaptureOneCaches: includeCaches,
                                                   shouldStop: shouldStop) { done, total in
                     if verifyHash {
@@ -2026,17 +2090,29 @@ final class AppModel {
                     return
                 }
             }
+            let existingReplaced: BackupDestination? = suggestion.replacesDestinationID.flatMap { rid in
+                settings.backupDestinations.first { $0.id == rid }
+            }
+            if let existingReplaced, existingReplaced.role == .regular && mode == .verifyOnly {
+                let check = canModifyRegularBackup(existingReplaced, actionDescription: "switch to Verify Only")
+                if !check.allowed, let reason = check.reason {
+                    Self.showBackupAlert("Regular Backup Required", reason)
+                    return
+                }
+            }
             let dest = BackupDestination(
                 primarySessionID: suggestion.primarySession.id,
                 backupURL: suggestion.backupSession.url,
                 volumeName: suggestion.volumeName,
                 volumeUUID: suggestion.volumeUUID,
-                syncMode: mode
+                syncMode: mode,
+                role: (mode == .sync ? (existingReplaced?.role ?? .regular) : .regular)
             )
             if let replaced = suggestion.replacesDestinationID,
                let index = settings.backupDestinations.firstIndex(where: { $0.id == replaced }) {
                 // The drive was erased: what Parity knew about the old copy no longer applies.
                 store?.removeBackupHashes(destinationID: replaced)
+                clientHandoverStatuses[replaced] = nil
                 settings.backupDestinations[index] = dest
                 settings.backupDestinations = settings.backupDestinations.uniquedByID()
             } else if !settings.backupDestinations.contains(where: { $0.id == dest.id }) {
@@ -2457,7 +2533,8 @@ final class AppModel {
             if status.hashReadErrorCount > 0 { parts.append("\(Fmt.plural(status.hashReadErrorCount, "unreadable file"))") }
             let summary = parts.isEmpty ? "Some files on \(dest.volumeName) don’t match the session." : parts.joined(separator: ", ") + "."
             if dest.syncMode == .sync {
-                alert.informativeText = "\(summary) Run a sync to copy missing files and replace any damaged copies (previous versions are kept in _Parity)."
+                let archiveNote = dest.isClientDrive ? "" : " (previous versions are kept in _Parity)"
+                alert.informativeText = "\(summary) Run a sync to copy missing files and replace any damaged copies\(archiveNote)."
                 alert.addButton(withTitle: "Repair & Sync Now")
                 alert.addButton(withTitle: "Open Trial Sync…")
                 alert.addButton(withTitle: "Cancel")
@@ -2667,11 +2744,28 @@ final class AppModel {
                 backupURL: target,
                 volumeName: rv?.volumeName ?? target.lastPathComponent,
                 volumeUUID: rv?.volumeUUIDString,
-                syncMode: dest.syncMode
+                syncMode: dest.syncMode,
+                role: dest.role
             )
+            if dest.role == .regular {
+                let simulated = settings.backupDestinations.map { $0.id == dest.id ? updated : $0 }
+                let strandedClients = simulated.filter {
+                    $0.primarySessionID == dest.primarySessionID && $0.isClientDrive
+                        && ClientDrivePolicy.qualifyingRegularBackups(for: $0, among: simulated).isEmpty
+                }
+                if !strandedClients.isEmpty {
+                    let names = strandedClients.map(\.volumeName).joined(separator: ", ")
+                    Self.showBackupAlert(
+                        "Separate Drive Required",
+                        "Can’t move \(dest.volumeName) there because client drive \(names) needs a regular Sync backup on a separate physical drive."
+                    )
+                    return
+                }
+            }
             store?.removeBackupHashes(destinationID: dest.id)
             pendingBackupPlans[dest.id] = nil
             backupSyncResults[dest.id] = nil
+            clientHandoverStatuses[dest.id] = nil
             if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
                 settings.backupDestinations[idx] = updated
                 settings.backupDestinations = settings.backupDestinations.uniquedByID()
@@ -2705,11 +2799,13 @@ final class AppModel {
                 backupURL: dest.backupURL,
                 volumeName: rv?.volumeName ?? dest.volumeName,
                 volumeUUID: rv?.volumeUUIDString,
-                syncMode: dest.syncMode
+                syncMode: dest.syncMode,
+                role: dest.role
             )
             store?.removeBackupHashes(destinationID: dest.id)
             pendingBackupPlans[dest.id] = nil
             backupSyncResults[dest.id] = nil
+            clientHandoverStatuses[dest.id] = nil
             if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
                 settings.backupDestinations[idx] = updated
             }
@@ -2739,11 +2835,13 @@ final class AppModel {
                 backupURL: target,
                 volumeName: rv?.volumeName ?? dest.volumeName,
                 volumeUUID: rv?.volumeUUIDString ?? dest.volumeUUID,
-                syncMode: dest.syncMode
+                syncMode: dest.syncMode,
+                role: dest.role
             )
             store?.removeBackupHashes(destinationID: dest.id)
             pendingBackupPlans[dest.id] = nil
             backupSyncResults[dest.id] = nil
+            clientHandoverStatuses[dest.id] = nil
             if let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) {
                 settings.backupDestinations[idx] = updated
                 settings.backupDestinations = settings.backupDestinations.uniquedByID()
@@ -2757,7 +2855,8 @@ final class AppModel {
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
-        let check = canModifyRegularBackup(dest, actionDescription: "remove")
+        let liveDest = settings.backupDestinations.first(where: { $0.id == dest.id }) ?? dest
+        let check = canModifyRegularBackup(liveDest, actionDescription: "remove")
         if !check.allowed, let reason = check.reason {
             Self.showBackupAlert("Regular Backup Required", reason)
             return
@@ -2830,7 +2929,7 @@ final class AppModel {
     /// How long Copy Wrap Report waits for a checksum run that was already going before copying anyway.
     static let wrapNotesWaitLimit: TimeInterval = 30
 
-    private func prepareWrapBackups() async {
+    private func prepareWrapBackups(forceHashVerify: Bool = false, settleWindow: TimeInterval? = nil) async {
         guard !activeBackupDestinations.isEmpty else { return }
         // Don't run concurrent verification against drives currently being synced.
         if isSyncingBackups { return }
@@ -2844,7 +2943,8 @@ final class AppModel {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
         }
         guard !isSyncingBackups else { return }
-        await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
+        let shouldVerify = (forceHashVerify || settings.hashVerifyBackups) && !isVerifyingBackups
+        await refreshBackups(verifyHash: shouldVerify, settleWindow: settleWindow)
         for dest in activeBackupDestinations where dest.isClientDrive {
             if let status = await evaluateClientHandover(for: dest) {
                 clientHandoverStatuses[dest.id] = status

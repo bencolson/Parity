@@ -30,11 +30,17 @@ public enum ClientDrivePolicy {
     ) -> [BackupDestination] {
         let primaryURL = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
         return destinations.filter { other in
-            other.id != destination.id
-                && other.primarySessionID == destination.primarySessionID
-                && other.role == .regular
-                && other.syncMode == .sync
-                && !isSameDrive(other.backupURL, primaryURL)
+            guard other.id != destination.id,
+                  other.primarySessionID == destination.primarySessionID,
+                  other.role == .regular,
+                  other.syncMode == .sync,
+                  !BackupDiscovery.isVolumeRoot(other.backupURL) else {
+                return false
+            }
+            if let aUUID = other.volumeUUID, let bUUID = destination.volumeUUID, aUUID == bUUID {
+                return false
+            }
+            return !isSameDrive(other.backupURL, primaryURL)
                 && !isSameDrive(other.backupURL, destination.backupURL)
         }
     }
@@ -45,6 +51,9 @@ public enum ClientDrivePolicy {
         among destinations: [BackupDestination],
         isSameDrive: (URL, URL) -> Bool = BackupDiscovery.isOnSameDrive
     ) -> ClientDriveEligibility {
+        if BackupDiscovery.isVolumeRoot(destination.backupURL) {
+            return .ineligible(reason: "Select a session folder instead of the whole drive before nominating as a Client Drive.")
+        }
         let others = destinations.filter {
             $0.id != destination.id && $0.primarySessionID == destination.primarySessionID
         }
@@ -220,6 +229,11 @@ public enum ClientDriveHandoverEvaluator {
         ).sorted { $0.0 < $1.0 }
         for (rel, _, stamp) in otherFiles {
             let line = "O|\(rel)|\(stamp.size)|\(stamp.mtime)|\(stamp.ctime)\n"
+            h.update(Data(line.utf8))
+        }
+        // Include `.cosessiondb` (and its WAL mtime) so Capture One edits invalidate a cached pass.
+        for (rel, size, effectiveMtime) in sessionDatabases(in: primaryRoot) {
+            let line = "DB|\(rel)|\(size)|\(effectiveMtime)\n"
             h.update(Data(line.utf8))
         }
         if let s = clientStatus {
@@ -418,12 +432,21 @@ public enum ClientDriveHandoverEvaluator {
         let storedHashes = store.backupHashes(destinationID: regular.id)
         for f in primary.files where f.session.id == regular.primarySessionID && f.health == .intact {
             guard let k = f.key?.description, let ps = FileStamp.of(f.url) else { return false }
-            guard let rec = storedHashes[k], rec.matched,
-                  let pc = rec.primaryCtime,
-                  FileStamp.same(rec.primaryMtime, ps.mtime),
-                  FileStamp.same(pc, ps.ctime) else {
-                return false
+            if let rec = storedHashes[k], rec.matched,
+               let pc = rec.primaryCtime,
+               FileStamp.same(rec.primaryMtime, ps.mtime),
+               FileStamp.same(pc, ps.ctime) {
+                continue
             }
+            // Moving a CR3 into Trash bumps its ctime on APFS, and `BackupVerifier.check` excludes
+            // trashed CR3s from regular verification. Accept a trashed CR3 if `regular` already
+            // recorded a verified copy of its exact content hash.
+            if f.bucket == .trash,
+               let hash = (try? XXHash64.hashFile(f.url, noCache: false))?.hex16,
+               store.hasVerifiedHash(destinationID: regular.id, xxh64: hash) {
+                continue
+            }
+            return false
         }
 
         let storedFiles = store.backupFileChecks(destinationID: regular.id)
@@ -440,6 +463,53 @@ public enum ClientDriveHandoverEvaluator {
                 return false
             }
         }
+
+        let regularManifest = store.backupManifest(destinationID: regular.id)
+        let tolerance: TimeInterval = 2.0
+        for (rel, _, effectiveMtime) in sessionDatabases(in: primaryRoot) {
+            guard let rec = regularManifest[rel], rec.mtime + tolerance >= effectiveMtime else {
+                return false
+            }
+        }
         return true
+    }
+
+    /// Enumerates `.cosessiondb` files in `primaryRoot` along with their WAL-adjusted mtime.
+    private static func sessionDatabases(in primaryRoot: URL) -> [(relativePath: String, size: UInt64, effectiveMtime: Double)] {
+        let fm = FileManager.default
+        let root = primaryRoot.standardizedFileURL
+        let rootParts = root.pathComponents
+        guard let e = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
+            options: []
+        ) else { return [] }
+        var out: [(String, UInt64, Double)] = []
+        for case let raw as URL in e {
+            let rv = try? raw.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+            let url = raw.standardizedFileURL
+            let parts = url.pathComponents
+            guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
+            let relParts = Array(parts.dropFirst(rootParts.count))
+            if rv?.isSymbolicLink == true {
+                if rv?.isDirectory == true { e.skipDescendants() }
+                continue
+            }
+            if rv?.isDirectory == true {
+                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: false) {
+                    e.skipDescendants()
+                }
+                continue
+            }
+            guard rv?.isRegularFile == true, url.pathExtension.lowercased() == "cosessiondb" else { continue }
+            let size = UInt64(max(0, rv?.fileSize ?? 0))
+            var mtime = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            if let walAttrs = try? fm.attributesOfItem(atPath: url.path + "-wal"),
+               let walDate = walAttrs[.modificationDate] as? Date {
+                mtime = max(mtime, walDate.timeIntervalSince1970)
+            }
+            out.append((relParts.joined(separator: "/"), size, mtime))
+        }
+        return out.sorted { $0.0 < $1.0 }
     }
 }

@@ -709,7 +709,7 @@ struct MenuPanel: View {
                             if isClient, status.isConnected {
                                 if let handover = model.clientHandoverStatuses[status.destination.id] {
                                     Button {
-                                        model.confirmClientDriveHandover(for: status.destination)
+                                        model.confirmClientDriveHandover(for: liveDest)
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: handover.isReady ? "checkmark.seal.fill" : "exclamationmark.circle.fill")
@@ -723,10 +723,11 @@ struct MenuPanel: View {
                                         .foregroundStyle(handover.isReady ? Color.green : Color.orange)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(model.isCheckingClientHandover || model.isSyncingBackups)
                                     .help("Re-run final wrap handover check for \(status.destination.volumeName)")
                                 } else {
                                     Button {
-                                        model.confirmClientDriveHandover(for: status.destination)
+                                        model.confirmClientDriveHandover(for: liveDest)
                                     } label: {
                                         Text(model.isCheckingClientHandover ? "Checking handover…" : "Confirm handover readiness…")
                                             .font(.caption2)

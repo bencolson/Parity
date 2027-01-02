@@ -349,7 +349,7 @@ private struct BackupRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            if backup.isClientDrive && backup.health != .notConnected {
+            if backup.isClientDrive && (backup.health == .verified || backup.health == .working || backup.health == .behind) {
                 Image(systemName: "gift.fill")
                     .symbolRenderingMode(.palette)
                     .foregroundStyle(

@@ -77,12 +77,28 @@ extension BackupSyncer {
                     isHeld = true
                 }
             }
+            func nonRunResult(for p: BackupSyncPlan) -> BackupSyncResult {
+                var r = BackupSyncResult(destination: p.destination)
+                if !p.spaceSkippedCopies.isEmpty {
+                    r.spaceSkippedCount = p.spaceSkippedCopies.count
+                    r.spaceSkippedBytes = p.spaceSkippedCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+                }
+                if !p.incompatiblePaths.isEmpty {
+                    r.incompatibleSkippedCount = p.incompatiblePaths.count
+                    r.incompatibleSkippedReasons = p.incompatiblePaths
+                }
+                if !p.deferredForRegularBackup.isEmpty {
+                    r.deferredForRegularBackupCount = p.deferredForRegularBackup.count
+                    r.waitingOnRegularBackups = p.waitingOnRegularBackups
+                }
+                return r
+            }
             if isHeld {
                 if let additive = p.additiveOnlyPlan() {
                     runnable.append(additive)
                     heldAdditiveByID[p.destination.id] = HeldFlags(backupOnly: backupOnly, bulkRemoval: bulkRemoval)
                 } else {
-                    var r = BackupSyncResult(destination: p.destination)
+                    var r = nonRunResult(for: p)
                     r.confirmationBlocked = true
                     r.backupOnlyBlocked = backupOnly
                     r.bulkRemovalBlocked = bulkRemoval
@@ -91,7 +107,7 @@ extension BackupSyncer {
             } else if p.hasWork {
                 runnable.append(p)
             } else {
-                resultsByID[p.destination.id] = BackupSyncResult(destination: p.destination)
+                resultsByID[p.destination.id] = nonRunResult(for: p)
             }
         }
         guard runnable.count > 1 else {

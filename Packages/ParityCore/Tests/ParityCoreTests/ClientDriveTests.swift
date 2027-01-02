@@ -694,4 +694,211 @@ struct ClientDriveTests {
         let fpAfter = ClientDriveHandoverEvaluator.fingerprint(primary: snap2, sessionID: session.id, clientStatus: cleanStatus)
         #expect(fpAfter != pass.fingerprint)
     }
+
+    @Test("Unmounted /Volumes/<Drive> is never treated as the same drive as a boot-volume session")
+    func unmountedExternalVolumeIsNotSameDriveAsSession() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sessionURL = tmp.appendingPathComponent("Shoot", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionURL, withIntermediateDirectories: true)
+
+        let unmountedA = URL(fileURLWithPath: "/Volumes/ParityTest_Unmounted_A_\(UUID().uuidString)/Shoot", isDirectory: true)
+        let unmountedA2 = unmountedA.deletingLastPathComponent().appendingPathComponent("Other", isDirectory: true)
+        let unmountedB = URL(fileURLWithPath: "/Volumes/ParityTest_Unmounted_B_\(UUID().uuidString)/Shoot", isDirectory: true)
+
+        #expect(!BackupDiscovery.isOnSameDrive(unmountedA, as: sessionURL))
+        #expect(!BackupDiscovery.isOnSameDrive(unmountedA, as: unmountedB))
+        #expect(BackupDiscovery.isOnSameDrive(unmountedA, as: unmountedA2))
+
+        // Qualifying regular backup still qualifies when its /Volumes/<Drive> is currently unplugged.
+        let session = SessionRef(url: sessionURL)
+        let reg = BackupDestination(primarySessionID: session.id, backupURL: unmountedA, volumeName: "RAID", volumeUUID: "UUID-A", syncMode: .sync, role: .regular)
+        let client = BackupDestination(primarySessionID: session.id, backupURL: unmountedB, volumeName: "ClientSSD", volumeUUID: "UUID-B", syncMode: .sync, role: .client)
+        #expect(ClientDrivePolicy.qualifyingRegularBackups(for: client, among: [reg, client]).map(\.id) == [reg.id])
+
+        // Whole-drive destinations are rejected from client drive nomination.
+        let wholeDrive = BackupDestination(primarySessionID: session.id, backupURL: URL(fileURLWithPath: "/Volumes/ParityTest_Whole_\(UUID().uuidString)", isDirectory: true), volumeName: "Whole", syncMode: .sync)
+        #expect(!ClientDrivePolicy.canNominateAsClient(wholeDrive, among: [reg, wholeDrive]).isEligible)
+    }
+
+    @Test("Wrap handover succeeds after moving a CR3 into Trash and syncing both drives")
+    func wrapHandoverSucceedsAfterMovingCR3ToTrash() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let isSame = separateDiskCheck(under: tmp)
+        let old = Date().addingTimeInterval(-600)
+
+        let primary = tmp.appendingPathComponent("DiskPrimary/Shoot", isDirectory: true)
+        let regDir = tmp.appendingPathComponent("DiskRegular/Shoot", isDirectory: true)
+        let clientDir = tmp.appendingPathComponent("DiskClient/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Trash", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: regDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: clientDir, withIntermediateDirectories: true)
+
+        let cr3A = SyntheticCR3.make(.init(dateTimeOriginal: "2026:03:01 12:00:01", fileNumber: 1, payloadSize: 64 << 10, seed: 21))
+        let cr3B = SyntheticCR3.make(.init(dateTimeOriginal: "2026:03:01 12:00:02", fileNumber: 2, payloadSize: 64 << 10, seed: 22))
+        let aURL = primary.appendingPathComponent("Capture/A.CR3")
+        let bURL = primary.appendingPathComponent("Capture/B.CR3")
+        try cr3A.write(to: aURL); try setMtime(aURL, old)
+        try cr3B.write(to: bURL); try setMtime(bURL, old)
+
+        let session = SessionRef(url: primary)
+        let regular = BackupDestination(primarySessionID: session.id, backupURL: regDir, volumeName: "RAID", syncMode: .sync, role: .regular)
+        let client = BackupDestination(primarySessionID: session.id, backupURL: clientDir, volumeName: "ClientSSD", syncMode: .sync, role: .client)
+        let all = [regular, client]
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: regular, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+
+        // Move B.CR3 to Trash (bumps ctime on APFS) and sync both drives.
+        try fm.moveItem(at: bURL, to: primary.appendingPathComponent("Trash/B.CR3"))
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: regular, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+
+        let snap = ProjectScanner.scan(sessions: [session], store: store)
+        let regStatus = BackupVerifier.check(primary: snap, destination: regular, store: store, verifyHash: true, settleWindow: 0)
+        let clientStatus = BackupVerifier.check(primary: snap, destination: client, store: store, verifyHash: true, settleWindow: 0)
+
+        let handover = ClientDriveHandoverEvaluator.evaluate(
+            primary: snap, primarySession: session, destination: client, allDestinations: all,
+            clientStatus: clientStatus, regularStatuses: [regular.id: regStatus],
+            basePolicy: policy, store: store, isSameDrive: isSame
+        )
+        #expect(handover.isReady, "Handover must not deadlock after moving a CR3 to Trash: \(handover.blockers)")
+    }
+
+    @Test("Client drive self-heals a silently corrupted copy instead of deferring the repair")
+    func clientDriveSelfHealsCorruptedCopy() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let isSame = separateDiskCheck(under: tmp)
+        let old = Date().addingTimeInterval(-600)
+
+        let primary = tmp.appendingPathComponent("DiskPrimary/Shoot", isDirectory: true)
+        let regDir = tmp.appendingPathComponent("DiskRegular/Shoot", isDirectory: true)
+        let clientDir = tmp.appendingPathComponent("DiskClient/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Output", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: regDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: clientDir, withIntermediateDirectories: true)
+
+        let goodData = Data("intact-export-payload".utf8)
+        let badData = Data("CORRUP-export-payload".utf8)
+        let srcURL = primary.appendingPathComponent("Output/hero.txt")
+        try goodData.write(to: srcURL); try setMtime(srcURL, old)
+
+        let session = SessionRef(url: primary)
+        let regular = BackupDestination(primarySessionID: session.id, backupURL: regDir, volumeName: "RAID", syncMode: .sync, role: .regular)
+        let client = BackupDestination(primarySessionID: session.id, backupURL: clientDir, volumeName: "ClientSSD", syncMode: .sync, role: .client)
+        let all = [regular, client]
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: regular, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+
+        // Silently corrupt the client copy while preserving its size and mtime.
+        let clientFile = clientDir.appendingPathComponent("Output/hero.txt")
+        try badData.write(to: clientFile); try setMtime(clientFile, old)
+
+        // Verifier detects mismatch; planner schedules self-healing repair (NOT deferred).
+        let snap = ProjectScanner.scan(sessions: [session], store: store)
+        let badStatus = BackupVerifier.check(primary: snap, destination: client, store: store, verifyHash: true, settleWindow: 0)
+        #expect(badStatus.fileMismatchCount == 1)
+
+        let repairPlan = BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame)
+        #expect(repairPlan.deferredForRegularBackup.isEmpty)
+        #expect(repairPlan.copies.first?.isRepair == true)
+        let repairRes = BackupSyncer.execute(plan: repairPlan, store: store, audit: nil)
+        #expect(repairRes.succeeded && repairRes.repairedCount == 1)
+        #expect(try Data(contentsOf: clientFile) == goodData)
+    }
+
+    @Test("Empty Trash directory containing only .DS_Store on a client drive is removed by sync")
+    func emptyTrashWithDSStoreIsCleanedUpOnClientDrive() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let isSame = separateDiskCheck(under: tmp)
+        let old = Date().addingTimeInterval(-600)
+
+        let primary = tmp.appendingPathComponent("DiskPrimary/Shoot", isDirectory: true)
+        let regDir = tmp.appendingPathComponent("DiskRegular/Shoot", isDirectory: true)
+        let clientDir = tmp.appendingPathComponent("DiskClient/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Capture", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Trash", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: regDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: clientDir.appendingPathComponent("Trash", isDirectory: true), withIntermediateDirectories: true)
+
+        let src = primary.appendingPathComponent("Capture/note.txt")
+        try Data("ok".utf8).write(to: src); try setMtime(src, old)
+        try Data("finder".utf8).write(to: clientDir.appendingPathComponent("Trash/.DS_Store"))
+
+        let session = SessionRef(url: primary)
+        let regular = BackupDestination(primarySessionID: session.id, backupURL: regDir, volumeName: "RAID", syncMode: .sync, role: .regular)
+        let client = BackupDestination(primarySessionID: session.id, backupURL: clientDir, volumeName: "ClientSSD", syncMode: .sync, role: .client)
+        let all = [regular, client]
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: regular, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+        let firstPlan = BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame)
+        #expect(firstPlan.hasExcludedTrashDirectory && firstPlan.hasWork)
+        #expect(BackupSyncer.execute(plan: firstPlan, store: store, audit: nil).succeeded)
+        #expect(!fm.fileExists(atPath: clientDir.appendingPathComponent("Trash").path))
+
+        // Even when everything else is already in sync, a recreated Trash/.DS_Store triggers cleanup.
+        try fm.createDirectory(at: clientDir.appendingPathComponent("Trash", isDirectory: true), withIntermediateDirectories: true)
+        try Data("finder".utf8).write(to: clientDir.appendingPathComponent("Trash/.DS_Store"))
+        let secondPlan = BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame)
+        #expect(secondPlan.hasExcludedTrashDirectory && secondPlan.hasWork)
+        #expect(BackupSyncer.execute(plan: secondPlan, store: store, audit: nil).succeeded)
+        #expect(!fm.fileExists(atPath: clientDir.appendingPathComponent("Trash").path))
+    }
+
+    @Test("Date-corrected identical overwrites on regular backup still record verified hash for offline client removals")
+    func dateCorrectedRegularBackupAllowsOfflineClientRemoval() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let isSame = separateDiskCheck(under: tmp)
+        let t1 = Date().addingTimeInterval(-900)
+        let t2 = Date().addingTimeInterval(-300)
+
+        let primary = tmp.appendingPathComponent("DiskPrimary/Shoot", isDirectory: true)
+        let regDir = tmp.appendingPathComponent("DiskRegular/Shoot", isDirectory: true)
+        let clientDir = tmp.appendingPathComponent("DiskClient/Shoot", isDirectory: true)
+        try fm.createDirectory(at: primary.appendingPathComponent("Output", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: regDir.appendingPathComponent("Output", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: clientDir, withIntermediateDirectories: true)
+
+        // Pre-seed RAID with identical bytes but a different mtime (simulating a Finder copy).
+        let payload = Data("finder-copied-file".utf8)
+        let srcURL = primary.appendingPathComponent("Output/clip.txt")
+        let regFile = regDir.appendingPathComponent("Output/clip.txt")
+        try payload.write(to: srcURL); try setMtime(srcURL, t1)
+        try payload.write(to: regFile); try setMtime(regFile, t2)
+
+        let session = SessionRef(url: primary)
+        let regular = BackupDestination(primarySessionID: session.id, backupURL: regDir, volumeName: "RAID", syncMode: .sync, role: .regular)
+        let client = BackupDestination(primarySessionID: session.id, backupURL: clientDir, volumeName: "ClientSSD", syncMode: .sync, role: .client)
+        let all = [regular, client]
+        let store = try IndexStore(directory: tmp.appendingPathComponent("Store", isDirectory: true))
+        let policy = BackupSyncPolicy(settleWindow: 0)
+
+        let regRes = BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: regular, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil)
+        #expect(regRes.succeeded && regRes.datesCorrectedCount == 1)
+        #expect(BackupSyncer.execute(plan: BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame), store: store, audit: nil).succeeded)
+
+        // Disconnect regular backup and delete the file on primary -> client must be allowed to remove it.
+        try fm.removeItem(at: regDir)
+        try fm.removeItem(at: srcURL)
+        let clientPlan = BackupPlanner.plan(primarySession: session, destination: client, store: store, policy: policy, regularBackups: all, isSameDrive: isSame)
+        #expect(clientPlan.deferredForRegularBackup.isEmpty)
+        #expect(clientPlan.archives.map(\.relativePath) == ["Output/clip.txt"])
+    }
 }

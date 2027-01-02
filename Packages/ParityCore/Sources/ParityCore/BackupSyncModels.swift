@@ -487,6 +487,9 @@ public struct BackupSyncPlan: Sendable, Hashable {
     public var deferredForRegularBackup: [DeferredClientChange] = []
     /// Volume names of regular backup drives that need to catch up before `deferredForRegularBackup` can run.
     public var waitingOnRegularBackups: [String] = []
+    /// True on a client drive when an empty (or Finder-metadata-only) `Trash` directory exists on the
+    /// destination and needs to be removed so the drive is clean for handover.
+    public var hasExcludedTrashDirectory: Bool = false
     /// True when this plan was narrowed to brand-new copies (`!isOverwrite`) only so held changes
     /// (overwrites, moves, archives, deletions) wait for review while new captures still back up.
     public var additiveOnly: Bool = false
@@ -583,10 +586,10 @@ public struct BackupSyncPlan: Sendable, Hashable {
     }
 
     public var isEmpty: Bool {
-        copies.isEmpty && moves.isEmpty && archives.isEmpty && deferredForRegularBackup.isEmpty
+        copies.isEmpty && moves.isEmpty && archives.isEmpty && deferredForRegularBackup.isEmpty && !hasExcludedTrashDirectory
     }
     public var hasWork: Bool {
-        !copies.isEmpty || !moves.isEmpty || !archives.isEmpty || !staleTempFiles.isEmpty
+        !copies.isEmpty || !moves.isEmpty || !archives.isEmpty || !staleTempFiles.isEmpty || hasExcludedTrashDirectory
     }
 
     public var summaryLine: String {
