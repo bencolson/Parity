@@ -611,6 +611,9 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var durabilityUnconfirmed: Bool = false
     /// Removals skipped because the file was back in the master session by the time of removing it.
     public var keptReappearedCount: Int = 0
+    /// Archiving or deletion of old backup copies was postponed (or stopped partway through) because
+    /// earlier copies failed/changed or the master session became unavailable. Cleanup runs on the next clean pass.
+    public var cleanupPostponed: Bool = false
     public var resumedZeroRereadCount: Int = 0
     public var strideRecoveredCount: Int = 0
     /// Backup copies re-copied because they failed a checksum comparison.

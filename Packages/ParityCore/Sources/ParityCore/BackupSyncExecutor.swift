@@ -75,6 +75,7 @@ public enum BackupSyncer {
         gate: ExecutionGate?,
         shouldStop: (@Sendable () -> Bool)?,
         writeSpeed: WriteSpeedRecorder?,
+        priorCopyFailures: Bool = false,
         throttleProgress: Bool,
         progress: (@Sendable (BackupSyncProgress) -> Void)?
     ) -> BackupSyncResult {
@@ -922,39 +923,86 @@ public enum BackupSyncer {
 
         // MARK: Phase 3 — Archive or remove orphaned files
 
-        var removedManifestPaths: [String] = []
-        for item in plan.archives {
-            if stopped() { result.interrupted = true; break }
-            guard fm.fileExists(atPath: item.destinationURL.path) else {
-                removedManifestPaths.append(item.relativePath)
-                continue
+        /// Confirms the master session folder is still mounted on the same volume and readable, so a
+        /// disappearing session drive can never make `fileExists` return false and wipe backups.
+        func isPrimarySessionAvailable(checkMounts: Bool) -> Bool {
+            var st = stat()
+            guard stat(plan.primaryRoot.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+            if plan.sourceProfile.deviceID != 0 && st.st_dev != plan.sourceProfile.deviceID {
+                return false
             }
-            // The plan was made before the copies ran, which can take a while. If the file is back in
-            // the master session (restored from Trash, say), its backup copy isn't an orphan any more:
-            // keep it, and let the next sync plan decide what to do with it.
-            if fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
-                result.keptReappearedCount += 1
-                audit?.append(.init(action: "backup-warning", destination: item.destinationURL.path,
-                                    note: "Kept: back in the session since the sync was planned"))
-                continue
-            }
-            emit(plan.policy.archiveRemovedFiles ? "Archiving removed files" : "Removing files", item.relativePath)
-            do {
-                if plan.policy.archiveRemovedFiles {
-                    _ = try archiveFile(item.destinationURL, item.archiveRelativePath)
-                    result.archivedCount += 1
-                } else {
-                    try fm.removeItem(at: item.destinationURL)
-                    result.deletedCount += 1
-                    audit?.append(.init(action: "backup-delete", source: nil, destination: item.destinationURL.path,
-                                        note: "dest=\(plan.destination.volumeName)"))
+            guard let dir = opendir(plan.primaryRoot.path) else { return false }
+            closedir(dir)
+            if checkMounts {
+                guard BackupVolumeCheck.mountedVolume(for: plan.primaryRoot) != nil else { return false }
+                if let expectedUUID = plan.sourceProfile.volumeUUID {
+                    guard BackupVolumeCheck.volumeUUID(for: plan.primaryRoot) == expectedUUID else { return false }
                 }
-                noteTouchedParent(item.relativePath, item.destinationURL)
-                removedManifestPaths.append(item.relativePath)
-                addProgressFiles(1)
-            } catch {
-                if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append("\(item.relativePath): Couldn't archive the backup copy. \(error.localizedDescription)")
+            }
+            return true
+        }
+
+        var removedManifestPaths: [String] = []
+        if !plan.archives.isEmpty {
+            if priorCopyFailures || !result.errors.isEmpty || !result.changedDuringCopy.isEmpty {
+                result.cleanupPostponed = true
+                audit?.append(.init(
+                    action: "backup-warning",
+                    destination: backupRoot.path,
+                    note: "Cleanup postponed: \(plan.archives.count) \(plan.archives.count == 1 ? "file" : "files") kept until copies finish cleanly"
+                ))
+            } else if !isPrimarySessionAvailable(checkMounts: true) {
+                result.cleanupPostponed = true
+                audit?.append(.init(
+                    action: "backup-warning",
+                    destination: backupRoot.path,
+                    note: "Cleanup postponed: master session folder is unavailable or unreadable"
+                ))
+            } else {
+                for (idx, item) in plan.archives.enumerated() {
+                    if stopped() { result.interrupted = true; break }
+                    if !isPrimarySessionAvailable(checkMounts: idx > 0 && idx % 16 == 0) {
+                        result.cleanupPostponed = true
+                        audit?.append(.init(
+                            action: "backup-warning",
+                            destination: backupRoot.path,
+                            note: "Cleanup stopped: master session folder became unavailable or unreadable"
+                        ))
+                        break
+                    }
+                    guard fm.fileExists(atPath: item.destinationURL.path) else {
+                        removedManifestPaths.append(item.relativePath)
+                        continue
+                    }
+                    // The plan was made before the copies ran, which can take a while. If the file is back in
+                    // the master session (restored from Trash, say), its backup copy isn't an orphan any more:
+                    // keep it, and let the next sync plan decide what to do with it.
+                    if fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
+                        result.keptReappearedCount += 1
+                        audit?.append(.init(action: "backup-warning", destination: item.destinationURL.path,
+                                            note: "Kept: back in the session since the sync was planned"))
+                        continue
+                    }
+                    emit(plan.policy.archiveRemovedFiles ? "Archiving removed files" : "Removing files", item.relativePath)
+                    do {
+                        if plan.policy.archiveRemovedFiles {
+                            _ = try archiveFile(item.destinationURL, item.archiveRelativePath)
+                            result.archivedCount += 1
+                        } else {
+                            try fm.removeItem(at: item.destinationURL)
+                            result.deletedCount += 1
+                            audit?.append(.init(action: "backup-delete", source: nil, destination: item.destinationURL.path,
+                                                note: "dest=\(plan.destination.volumeName)"))
+                        }
+                        noteTouchedParent(item.relativePath, item.destinationURL)
+                        removedManifestPaths.append(item.relativePath)
+                        addProgressFiles(1)
+                    } catch {
+                        if checkDisconnected(error) { result.disconnected = true; break }
+                        result.errors.append("\(item.relativePath): Couldn't archive the backup copy. \(error.localizedDescription)")
+                    }
+                }
             }
         }
         store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: removedManifestPaths)
@@ -962,11 +1010,13 @@ public enum BackupSyncer {
         // MARK: Phase 4 — Flush parent directories, prune empty dirs & finalize directory metadata post-order
 
         if !result.interrupted && !result.disconnected {
-            pruneEmptyDirectories(
-                under: backupRoot,
-                primaryRoot: plan.primaryRoot,
-                includeCaptureOneCaches: plan.policy.includeCaptureOneCaches
-            )
+            if !result.cleanupPostponed {
+                pruneEmptyDirectories(
+                    under: backupRoot,
+                    primaryRoot: plan.primaryRoot,
+                    includeCaptureOneCaches: plan.policy.includeCaptureOneCaches
+                )
+            }
             shared.lock.lock()
             let dirsToSync = shared.touchedParentDirs
             let relDirs = shared.touchedRelativeDirs

@@ -532,6 +532,7 @@ extension BackupSyncer {
                         allowSubstantialChanges: allowSubstantialChangesFor.contains(id),
                         approval: approvalsByDestination[id],
                         gate: gate, shouldStop: shouldStop, writeSpeed: fanoutSpeeds[id],
+                        priorCopyFailures: !(tally?.errors.isEmpty ?? true),
                         throttleProgress: throttleProgress, progress: progress
                     )
                     : BackupSyncResult(destination: p.destination)
