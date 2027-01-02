@@ -68,16 +68,17 @@ public enum BackupSyncer {
         plan inputPlan: BackupSyncPlan,
         store: IndexStore?,
         audit: AuditLog?,
-        allowBulkRemoval: Bool,
-        allowBackupOnlyArchive: Bool,
-        allowSubstantialChanges: Bool,
-        approval: BackupSyncApproval?,
-        gate: ExecutionGate?,
-        shouldStop: (@Sendable () -> Bool)?,
-        writeSpeed: WriteSpeedRecorder?,
+        allowBulkRemoval: Bool = false,
+        allowBackupOnlyArchive: Bool = false,
+        allowSubstantialChanges: Bool = false,
+        approval: BackupSyncApproval? = nil,
+        gate: ExecutionGate? = nil,
+        shouldStop: (@Sendable () -> Bool)? = nil,
+        writeSpeed: WriteSpeedRecorder? = nil,
         priorCopyFailures: Bool = false,
-        throttleProgress: Bool,
-        progress: (@Sendable (BackupSyncProgress) -> Void)?
+        throttleProgress: Bool = false,
+        progress: (@Sendable (BackupSyncProgress) -> Void)? = nil,
+        injectDestinationError: (@Sendable (String) -> Error?)? = nil
     ) -> BackupSyncResult {
         let audit = logAudit(audit, for: inputPlan)
         var result = BackupSyncResult(destination: inputPlan.destination)
@@ -186,9 +187,26 @@ public enum BackupSyncer {
             if !throttleProgress { estimator?.tick() }
         }
 
+        let expectedDestDevID = plan.volumeProfile.deviceID
+        let expectedDestUUID = plan.destination.volumeUUID ?? plan.volumeProfile.volumeUUID
         let checkDisconnected: @Sendable (Error) -> Bool = { error in
-            if BackupIOErrors.isVolumeDisconnect(error) { return true }
-            return BackupVolumeCheck.mountedVolume(for: backupRoot) == nil || !FileManager.default.fileExists(atPath: backupRoot.path)
+            BackupIOErrors.isDestinationDisconnected(
+                error,
+                backupRoot: backupRoot,
+                expectedDeviceID: expectedDestDevID,
+                expectedVolumeUUID: expectedDestUUID
+            )
+        }
+        let ioErrors = ConsecutiveIOErrorTracker()
+        let recordDestinationFailure: @Sendable (Error) -> Bool = { error in
+            ioErrors.recordFailure(error)
+        }
+        func noteDriveFailingIfTripped() {
+            guard ioErrors.tripped, !result.driveFailing else { return }
+            result.driveFailing = true
+            let msg = "\(plan.destination.volumeName) had \(ioErrors.limit) I/O errors in a row — the drive may be failing; backup stopped early."
+            result.errors.append(msg)
+            audit?.append(.init(action: "backup-warning", destination: backupRoot.path, note: msg))
         }
 
         // Thread-safe tracking of touched parent dirs and archive root (shared by small-file pool & pipelined verifier).
@@ -350,6 +368,7 @@ public enum BackupSyncer {
                         if checkDisconnected(error) { result.disconnected = true; return finishEarly() }
                         let rel = (dr.parentComponents + [dr.toComponent]).joined(separator: "/")
                         result.errors.append("\(rel): Couldn't rename backup folder. \(error.localizedDescription)")
+                        if recordDestinationFailure(error) { noteDriveFailingIfTripped(); return finishEarly() }
                     }
                 }
             }
@@ -396,6 +415,7 @@ public enum BackupSyncer {
                     } catch {
                         if checkDisconnected(error) { result.disconnected = true; return finishEarly() }
                         result.errors.append("\(m.fromRelativePath): Couldn't rename the backup copy. \(error.localizedDescription)")
+                        if recordDestinationFailure(error) { noteDriveFailingIfTripped(); return finishEarly() }
                     }
                 }
             }
@@ -431,6 +451,7 @@ public enum BackupSyncer {
                     try ensureInsideRoot(m.toDestinationURL, root: backupRoot)
                     try fm.createDirectory(at: m.toDestinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.moveItem(at: currentSource, to: m.toDestinationURL)
+                    ioErrors.recordSuccess()
                     noteTouchedParent(m.toRelativePath, m.toDestinationURL)
                     noteTouchedParent(m.fromRelativePath, m.fromDestinationURL)
                     result.movedCount += 1
@@ -451,12 +472,13 @@ public enum BackupSyncer {
                     }
                     if checkDisconnected(error) { result.disconnected = true; break }
                     result.errors.append("\(m.fromRelativePath): Couldn't move the backup copy to \(m.toRelativePath). \(error.localizedDescription)")
+                    if recordDestinationFailure(error) { noteDriveFailingIfTripped(); break }
                 }
             }
             if !result.disconnected { syncAwaitingDirectories() }
             store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: manifestRemoves)
             store?.recordBackupManifest(destinationID: plan.destination.id, manifestAdds)
-            if result.interrupted || result.disconnected {
+            if result.interrupted || result.disconnected || result.driveFailing {
                 return finishEarly()
             }
         }
@@ -566,6 +588,7 @@ public enum BackupSyncer {
                     shared.lock.unlock()
                 }
                 noteTouchedParent(item.relativePath, item.destinationURL)
+                ioErrors.recordSuccess()
                 result.copiedCount += 1
                 result.bytesCopied &+= item.sourceSize
                 addProgressBytes(item.bytesRemaining, "Copying session database", item.relativePath)
@@ -580,12 +603,13 @@ public enum BackupSyncer {
             } catch {
                 if checkDisconnected(error) { result.disconnected = true; break }
                 result.errors.append(failure(item, error, plan: plan, audit: audit))
+                if recordDestinationFailure(error) { noteDriveFailingIfTripped(); break }
             }
         }
         flushStoreBatches()
 
         // 2b. Path B — Small-file worker pool (< 2 MiB) with cached I/O & batched F_BARRIERFSYNC.
-        if !result.interrupted && !result.disconnected && !smallCopies.isEmpty {
+        if !result.interrupted && !result.disconnected && !result.driveFailing && !smallCopies.isEmpty {
             emit("Copying small files", nil)
             // Pre-create all needed parent directories once to avoid mkdir contention across workers.
             for dir in Set(smallCopies.map { $0.destinationURL.deletingLastPathComponent() }) {
@@ -630,7 +654,7 @@ public enum BackupSyncer {
                             return
                         }
                         box.lock.lock()
-                        if box.disconnected || box.interrupted || box.nextIndex >= batchSnapshot.count {
+                        if box.disconnected || box.interrupted || ioErrors.tripped || box.nextIndex >= batchSnapshot.count {
                             box.lock.unlock()
                             return
                         }
@@ -639,6 +663,7 @@ public enum BackupSyncer {
                         box.lock.unlock()
 
                         do {
+                            if let injected = injectDestinationError?(item.relativePath) { throw injected }
                             try ensureInsideRoot(item.destinationURL, root: backupRoot)
                             switch try copySmallFileToStaging(
                                 item: item,
@@ -664,7 +689,10 @@ public enum BackupSyncer {
                             let disc = checkDisconnected(error)
                             box.lock.lock()
                             if disc { box.disconnected = true }
-                            else { box.errors.append(failure(item, error, plan: plan, audit: audit)) }
+                            else {
+                                box.errors.append(failure(item, error, plan: plan, audit: audit))
+                                _ = recordDestinationFailure(error)
+                            }
                             box.lock.unlock()
                         }
                     }
@@ -719,6 +747,7 @@ public enum BackupSyncer {
                                 destinationID: plan.destination.id, store: store
                             ) {
                             case .success(let committed):
+                                ioErrors.recordSuccess()
                                 addProgressFiles(1)
                                 cbox.lock.lock()
                                 cbox.completed.append((committed, entry.wasCloned))
@@ -727,7 +756,10 @@ public enum BackupSyncer {
                                 let disc = checkDisconnected(error)
                                 cbox.lock.lock()
                                 if disc { cbox.disconnected = true }
-                                else { cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit)) }
+                                else {
+                                    cbox.errors.append(failure(entry.item, error, plan: plan, audit: audit))
+                                    _ = recordDestinationFailure(error)
+                                }
                                 cbox.lock.unlock()
                             }
                         }
@@ -742,12 +774,13 @@ public enum BackupSyncer {
                 if box.disconnected { result.disconnected = true; break }
                 if box.interrupted { result.interrupted = true; break }
                 if !box.errors.isEmpty { result.errors.append(contentsOf: box.errors) }
+                if ioErrors.tripped { noteDriveFailingIfTripped(); break }
             }
             flushStoreBatches()
         }
 
         // 2c. Path C — Large-file AlignedSlabPool streaming + pipelined 1.5× verification.
-        if !result.interrupted && !result.disconnected && !largeCopies.isEmpty {
+        if !result.interrupted && !result.disconnected && !result.driveFailing && !largeCopies.isEmpty {
             let maxItemSize = largeCopies.map(\.sourceSize).max() ?? 0
             // Keep 4 MiB slabs for medium files (< 32 MiB) for crisp pause granularity; full 8–16 MiB slabs for big media.
             let activeSlabBytes = maxItemSize >= (32 << 20) ? tuning.slabBytes : min(tuning.slabBytes, 4 << 20)
@@ -761,6 +794,7 @@ public enum BackupSyncer {
                 destinationID: plan.destination.id,
                 store: store,
                 onComplete: { _ in
+                    ioErrors.recordSuccess()
                     addProgressFiles(1)
                 }
             )
@@ -776,6 +810,7 @@ public enum BackupSyncer {
                 while attempt < maxAttempts {
                     attempt += 1
                     do {
+                        if let injected = injectDestinationError?(item.relativePath) { throw injected }
                         try ensureInsideRoot(item.destinationURL, root: backupRoot)
                         try fm.createDirectory(at: item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
@@ -893,10 +928,11 @@ public enum BackupSyncer {
                             continue
                         }
                         result.errors.append(failure(item, error, plan: plan, audit: audit))
+                        if recordDestinationFailure(error) { noteDriveFailingIfTripped() }
                         break
                     }
                 }
-                if result.interrupted || result.disconnected { break }
+                if result.interrupted || result.disconnected || result.driveFailing { break }
             }
 
             // Drain all pipelined verification & commit jobs before moving to Phase 3.
@@ -912,12 +948,13 @@ public enum BackupSyncer {
                     result.disconnected = true
                 } else {
                     result.errors.append(failure(item, error, plan: plan, audit: audit))
+                    if recordDestinationFailure(error) { noteDriveFailingIfTripped() }
                 }
             }
             flushStoreBatches()
         }
 
-        if result.interrupted || result.disconnected {
+        if result.interrupted || result.disconnected || result.driveFailing {
             return finishEarly()
         }
 
@@ -996,11 +1033,13 @@ public enum BackupSyncer {
                                                 note: "dest=\(plan.destination.volumeName)"))
                         }
                         noteTouchedParent(item.relativePath, item.destinationURL)
+                        ioErrors.recordSuccess()
                         removedManifestPaths.append(item.relativePath)
                         addProgressFiles(1)
                     } catch {
                         if checkDisconnected(error) { result.disconnected = true; break }
                         result.errors.append("\(item.relativePath): Couldn't archive the backup copy. \(error.localizedDescription)")
+                        if recordDestinationFailure(error) { noteDriveFailingIfTripped(); break }
                     }
                 }
             }

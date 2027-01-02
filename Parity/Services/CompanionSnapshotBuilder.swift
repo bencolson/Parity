@@ -274,6 +274,22 @@ enum CompanionSnapshotBuilder {
             )
         }
 
+        if status.driveFailing {
+            return (
+                .problem,
+                "Repeated I/O errors — drive may be failing",
+                CompanionSnapshot.Issue(
+                    title: "Drive may be failing",
+                    explanation: "\(vol) hit repeated I/O errors while staying mounted, so Parity stopped early instead of hammering the drive.",
+                    consequence: "Backups and verification on \(vol) stopped early.",
+                    stepsOnMac: [
+                        "Check cables, hub, and Disk Utility First Aid for \(vol) on \(macName).",
+                        "Swap to another backup drive if I/O errors keep occurring."
+                    ]
+                )
+            )
+        }
+
         if status.damagedCount > 0 || status.checksumMismatchCount > 0 || status.hashReadErrorCount > 0 {
             var parts: [String] = []
             if status.damagedCount > 0 { parts.append("\(Fmt.plural(status.damagedCount, "damaged CR3"))") }

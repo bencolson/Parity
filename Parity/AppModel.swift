@@ -995,6 +995,7 @@ final class AppModel {
         add(r.errors.count, "errors")
         let outcome: String
         if r.disconnected { outcome = "stopped: drive disconnected" }
+        else if r.driveFailing { outcome = "stopped: repeated I/O errors (drive may be failing)" }
         else if r.interrupted { outcome = "paused, will resume" }
         else if r.confirmationBlocked { outcome = "held for confirmation" }
         else if let issue = r.preflightIssue { outcome = "not started: \(issue.message)" }
@@ -1393,6 +1394,7 @@ final class AppModel {
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let cleanupPostponed = results.contains(where: \.cleanupPostponed)
         let disconnected = results.contains(where: \.disconnected)
+        let failingDrives = results.filter(\.driveFailing).map(\.destination.volumeName)
         let backupOnlyHeld = results.contains(where: \.backupOnlyBlocked)
         let confirmationHeld = results.contains(where: \.confirmationBlocked)
         let hadChanges = (copied + moved + archived + deleted + datesCorrected) > 0
@@ -1406,6 +1408,11 @@ final class AppModel {
             backupSyncNoticeAt = Date()
         } else if disconnected {
             backupSyncNotice = "Backup stopped because a drive was disconnected"
+            backupSyncNoticeIsWarning = true
+            backupSyncNoticeAt = Date()
+        } else if !failingDrives.isEmpty {
+            let names = failingDrives.joined(separator: ", ")
+            backupSyncNotice = "Backup stopped — \(names) had repeated I/O errors and may be failing"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if backupOnlyHeld {
