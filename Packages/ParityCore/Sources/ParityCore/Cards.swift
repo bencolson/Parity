@@ -77,13 +77,47 @@ public struct CardMediaFile: Sendable, Identifiable, Hashable {
     }
 }
 
-public enum CardScanner {
-    static let videoExtensions: Set<String> = ["mp4", "mov", "crm", "mxf", "avi", "m4v", "mts", "braw", "r3d", "ari", "mkv"]
-    static let imageExtensions: Set<String> = [
-        "jpg", "jpeg", "hif", "heif", "heic", "cr2", "crw", "dng", "tif", "tiff", "png",
-        "nef", "nrw", "arw", "srf", "sr2", "raf", "iiq", "orf", "rw2", "pef", "3fr", "fff", "srw", "rwl",
+/// Shared capture-format extension sets used consistently by the card scanner, backup-only capture
+/// detection, and `_Parity` archive reclamation.
+public enum CaptureFormats {
+    public static let videoExtensions: Set<String> = [
+        "mp4", "mov", "crm", "mxf", "avi", "m4v", "mts", "braw", "r3d", "ari", "mkv",
     ]
-    static let audioExtensions: Set<String> = ["wav", "aac", "mp3", "m4a"]
+    /// Camera RAW formats (including Canon CR3/CR2/CRW, Leica RWL, Nikon NEF/NRW, Sony ARW/SRF/SR2, etc.).
+    public static let rawImageExtensions: Set<String> = [
+        "cr3", "cr2", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "iiq", "dng",
+        "orf", "rw2", "pef", "srw", "3fr", "fff", "eip", "rwl",
+    ]
+    /// Non-RAW camera still formats (JPEG, HEIF/HEIC/HIF, TIFF).
+    public static let stillCaptureExtensions: Set<String> = [
+        "jpg", "jpeg", "hif", "heif", "heic", "tif", "tiff",
+    ]
+    /// All non-CR3 image extensions scanned on memory cards (includes PNG alongside RAW and camera stills).
+    public static let cardImageExtensions: Set<String> = rawImageExtensions
+        .subtracting(["cr3"])
+        .union(stillCaptureExtensions)
+        .union(["png"])
+    /// Non-CR3 camera RAW, video, and still capture formats protected in Capture/Selects.
+    public static let nonCR3CaptureExtensions: Set<String> = videoExtensions
+        .union(rawImageExtensions.subtracting(["cr3"]))
+        .union(stillCaptureExtensions)
+    /// Audio formats scanned on memory cards.
+    public static let audioExtensions: Set<String> = ["wav", "aac", "mp3", "m4a"]
+
+    public static func isRawOrVideo(extension ext: String) -> Bool {
+        let lower = ext.lowercased()
+        return rawImageExtensions.contains(lower) || videoExtensions.contains(lower)
+    }
+
+    public static func isNonCR3Capture(extension ext: String) -> Bool {
+        nonCR3CaptureExtensions.contains(ext.lowercased())
+    }
+}
+
+public enum CardScanner {
+    static let videoExtensions: Set<String> = CaptureFormats.videoExtensions
+    static let imageExtensions: Set<String> = CaptureFormats.cardImageExtensions
+    static let audioExtensions: Set<String> = CaptureFormats.audioExtensions
     static let skippedCardFolders: Set<String> = ["MISC", "CANONMSC", "AVF_INFO", ".Spotlight-V100", ".Trashes", ".fseventsd"]
 
     /// Lists CR3 files under DCIM in path order (sequential reads are fastest on SD/CFexpress).

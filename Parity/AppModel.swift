@@ -2124,7 +2124,16 @@ final class AppModel {
             if let plan = reclaimPlan, plan.canReclaim {
                 var detail = "\(baseText)\n\nParity can reclaim \(Fmt.bytes(plan.reclaimableBytes)) by rotating out \(Fmt.plural(plan.entriesToRemove.count, "oldest archived file")) from this session’s _Parity folder."
                 if plan.protectedCount > 0 {
-                    detail += " \(Fmt.plural(plan.protectedCount, "unique camera RAW or video clip")) (\(Fmt.bytes(plan.protectedBytes))) not present in the session will be kept."
+                    detail += " \(Fmt.plural(plan.protectedCount, "unique camera capture")) (\(Fmt.bytes(plan.protectedBytes))) not matched in the session will be kept."
+                }
+                let unprotected = plan.unprotectedEntries
+                if !unprotected.isEmpty {
+                    let preview = unprotected.prefix(5).map { $0.url.lastPathComponent }.joined(separator: ", ")
+                    let more = unprotected.count > 5 ? " and \(unprotected.count - 5) more" : ""
+                    detail += "\n\nUnprotected files to remove (exports, sidecars, edits): \(preview)\(more)."
+                }
+                if !plan.mismatchedCaptures.isEmpty {
+                    detail += "\n\nWarning: \(Fmt.plural(plan.mismatchedCaptures.count, "archived capture")) differed from the session copy and will be kept — the session copy may be damaged."
                 }
                 alert.informativeText = detail
                 let primaryLabel = (retrySyncAfterReclaim && plan.satisfiesTarget)
@@ -2145,11 +2154,14 @@ final class AppModel {
                     let kept = result.skippedChangedCount > 0
                         ? " Kept \(Fmt.plural(result.skippedChangedCount, "file")) that changed in the session since the check."
                         : ""
+                    let mismatchNote = !result.mismatchedCaptures.isEmpty
+                        ? " \(Fmt.plural(result.mismatchedCaptures.count, "archived capture")) differed from the session copy and was kept — check the session copy for damage."
+                        : ""
                     if result.succeeded {
-                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName).\(kept)"
-                        backupSyncNoticeIsWarning = result.skippedChangedCount > 0
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) (\(Fmt.plural(result.removedCount, "archived file"))) from _Parity on \(dest.volumeName).\(kept)\(mismatchNote)"
+                        backupSyncNoticeIsWarning = result.skippedChangedCount > 0 || !result.mismatchedCaptures.isEmpty
                     } else {
-                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error")).\(kept)"
+                        backupSyncNotice = "Reclaimed \(Fmt.bytes(result.bytesFreed)) from _Parity on \(dest.volumeName), with \(Fmt.plural(result.errors.count, "error")).\(kept)\(mismatchNote)"
                         backupSyncNoticeIsWarning = true
                     }
                     backupSyncNoticeAt = Date()
@@ -2167,7 +2179,10 @@ final class AppModel {
             } else {
                 var detail = baseText
                 if let plan = reclaimPlan, plan.protectedCount > 0 {
-                    detail += "\n\nThis session’s _Parity folder only contains \(Fmt.plural(plan.protectedCount, "unique camera RAW or video clip")) (\(Fmt.bytes(plan.protectedBytes))) not present in the session, so nothing was selected for automatic rotation."
+                    detail += "\n\nThis session’s _Parity folder only contains \(Fmt.plural(plan.protectedCount, "unique camera capture")) (\(Fmt.bytes(plan.protectedBytes))) not matched in the session, so nothing was selected for automatic rotation."
+                }
+                if let plan = reclaimPlan, !plan.mismatchedCaptures.isEmpty {
+                    detail += "\n\nWarning: \(Fmt.plural(plan.mismatchedCaptures.count, "archived capture")) differed from the session copy and was kept — the session copy may be damaged."
                 }
                 alert.informativeText = detail
                 alert.addButton(withTitle: "Reveal Drive in Finder")

@@ -10,13 +10,17 @@ public struct ArchiveReclaimPlan: Sendable, Hashable {
         public var size: UInt64
         public var archivedAt: Date
         public var isProtected: Bool
+        /// True when this archived file is a camera capture (matched by full checksum against the session);
+        /// false for unprotected files like exports, PSDs, and sidecars.
+        public var isCapture: Bool
 
-        public init(url: URL, relativePath: String, size: UInt64, archivedAt: Date, isProtected: Bool) {
+        public init(url: URL, relativePath: String, size: UInt64, archivedAt: Date, isProtected: Bool, isCapture: Bool = false) {
             self.url = url
             self.relativePath = relativePath
             self.size = size
             self.archivedAt = archivedAt
             self.isProtected = isProtected
+            self.isCapture = isCapture
         }
     }
 
@@ -34,9 +38,18 @@ public struct ArchiveReclaimPlan: Sendable, Hashable {
     public var protectedCount: Int
     /// Total bytes of protected camera RAWs/videos kept in `_Parity`.
     public var protectedBytes: UInt64
+    /// Archived captures whose full content differed from the matching session copy (kept, since the
+    /// session copy may be the damaged one).
+    public var mismatchedCaptures: [String] = []
 
     public var reclaimableBytes: UInt64 {
         entriesToRemove.reduce(UInt64(0)) { $0 &+ $1.size }
+    }
+
+    /// Planned entries that are not camera captures (exports, PSDs, sidecars) so the confirmation can
+    /// show them explicitly before deleting.
+    public var unprotectedEntries: [Entry] {
+        entriesToRemove.filter { !$0.isCapture }
     }
 
     public var canReclaim: Bool { !entriesToRemove.isEmpty }
@@ -50,6 +63,8 @@ public struct ArchiveReclaimResult: Sendable, Hashable {
     /// Approved files left in place because, by the time of deleting, they no longer passed the
     /// plan's checks: the master copy went (or moved to Trash), or the archived file changed.
     public var skippedChangedCount: Int = 0
+    /// Archived captures kept during execution because their full content differed from the session copy.
+    public var mismatchedCaptures: [String] = []
     public var errors: [String] = []
 
     public var succeeded: Bool { errors.isEmpty }
@@ -115,7 +130,14 @@ public enum BackupArchiveReclaimer {
                 let archivedAt = runTimestamp(from: relParts.first) ?? mtime
                 let ext = url.pathExtension.lowercased()
                 let isCR3 = ext == "cr3"
-                let isNonCR3Media = !isCR3 && BackupPlanner.isNonCR3CameraCapture(relPath)
+                // Inside `_Parity/<timestamp>/<inner...>`, `Output/` holds rendered exports (TIFF/JPG)
+                // rather than camera captures; every other folder protects RAWs, videos, and camera stills.
+                let innerTopFolder = relParts.count >= 2 ? relParts[1].lowercased() : ""
+                let isOutputExport = innerTopFolder == "output"
+                let isNonCR3Media = !isCR3 && (
+                    CaptureFormats.isRawOrVideo(extension: ext)
+                    || (!isOutputExport && CaptureFormats.stillCaptureExtensions.contains(ext))
+                )
                 rawCandidates.append((url, relPath, size, archivedAt, isCR3, isNonCR3Media))
             }
         }
@@ -128,36 +150,101 @@ public enum BackupArchiveReclaimer {
             )
         }
 
-        // 2. Only scan primary Capture/Selects if _Parity actually contains any camera RAWs or videos.
+        // 2. Only scan primary Capture/Selects if _Parity actually contains any camera captures.
         let needsCR3Index = rawCandidates.contains(where: \.isCR3)
         let needsMediaIndex = rawCandidates.contains(where: \.isNonCR3Media)
-        let (sessionCR3Keys, sessionMediaBySize) = (needsCR3Index || needsMediaIndex)
+        let (sessionCR3ByKey, sessionMediaBySize) = (needsCR3Index || needsMediaIndex)
             ? indexPrimaryCaptures(primaryRoot: primaryRoot, needCR3: needsCR3Index, needMedia: needsMediaIndex, store: store)
-            : (Set<String>(), [UInt64: [URL]]())
+            : ([String: [(url: URL, relPath: String, size: UInt64)]](), [UInt64: [(url: URL, relPath: String)]]())
 
-        // Lazy cache of fast head+tail quickHashes for primary non-CR3 RAW/video files, keyed by URL.
+        // Stored full-read checksums for this destination (reused ONLY when `matched == true`, a full
+        // xxh64 was recorded, and the primary file's live size/mtime/ctime haven't changed since).
+        let storedCR3Checks = store?.backupHashes(destinationID: destinationID) ?? [:]
+        let storedFileChecks = store?.backupFileChecks(destinationID: destinationID) ?? [:]
+
         var primaryQuickHashCache: [URL: UInt64?] = [:]
-        func primaryHasMatchingMedia(archivedURL: URL, size: UInt64) -> Bool {
-            guard let candidates = sessionMediaBySize[size], !candidates.isEmpty else { return false }
-            guard let archivedQuick = BackupPlanner.quickHash(archivedURL, size: size) else { return false }
-            for primaryURL in candidates {
+        var primaryFullHashCache: [URL: String?] = [:]
+
+        func fullHashOfPrimary(url: URL, storedRecord: BackupHashRecord?) -> String? {
+            if let cached = primaryFullHashCache[url] { return cached }
+            if let rec = storedRecord,
+               rec.matched,
+               let hex = rec.xxh64,
+               let recCtime = rec.primaryCtime,
+               let liveStamp = FileStamp.of(url),
+               FileStamp.same(liveStamp.mtime, rec.primaryMtime),
+               FileStamp.same(liveStamp.ctime, recCtime) {
+                primaryFullHashCache[url] = hex
+                return hex
+            }
+            let computed = try? XXHash64.hashFile(url, noCache: true).hex16
+            primaryFullHashCache[url] = computed
+            return computed
+        }
+
+        enum MatchOutcome {
+            case matched
+            case noCopy
+            case contentMismatch
+        }
+
+        func matchArchivedCR3(archivedURL: URL, size: UInt64) -> MatchOutcome {
+            guard let ins = try? CR3Inspector.inspect(url: archivedURL, noCache: true),
+                  ins.health == .intact,
+                  let fk = ins.key?.description,
+                  let candidates = sessionCR3ByKey[fk], !candidates.isEmpty else {
+                return .noCopy
+            }
+            guard let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16 else {
+                return .noCopy
+            }
+            let stored = storedCR3Checks[fk]
+            var sawSameSizeCandidate = false
+            for cand in candidates where cand.size == size {
+                sawSameSizeCandidate = true
+                guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: stored) else {
+                    continue
+                }
+                if primaryHash == archivedHash { return .matched }
+            }
+            return sawSameSizeCandidate ? .contentMismatch : .noCopy
+        }
+
+        func matchArchivedMedia(archivedURL: URL, size: UInt64) -> MatchOutcome {
+            guard let candidates = sessionMediaBySize[size], !candidates.isEmpty else { return .noCopy }
+            guard let archivedQuick = BackupPlanner.quickHash(archivedURL, size: size) else { return .noCopy }
+            var quickMatched: [(url: URL, relPath: String)] = []
+            for cand in candidates {
                 let ph: UInt64?
-                if let cached = primaryQuickHashCache[primaryURL] {
+                if let cached = primaryQuickHashCache[cand.url] {
                     ph = cached
                 } else {
-                    let computed = BackupPlanner.quickHash(primaryURL, size: size)
-                    primaryQuickHashCache[primaryURL] = computed
+                    let computed = BackupPlanner.quickHash(cand.url, size: size)
+                    primaryQuickHashCache[cand.url] = computed
                     ph = computed
                 }
-                if ph == archivedQuick { return true }
+                if ph == archivedQuick { quickMatched.append(cand) }
             }
-            return false
+            guard !quickMatched.isEmpty else { return .noCopy }
+            guard let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16 else {
+                return .noCopy
+            }
+            var comparedAny = false
+            for cand in quickMatched {
+                guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: storedFileChecks[cand.relPath]) else {
+                    continue
+                }
+                comparedAny = true
+                if primaryHash == archivedHash { return .matched }
+            }
+            return comparedAny ? .contentMismatch : .noCopy
         }
 
         // 3. Classify each candidate and sort oldest-first.
         var eligible: [ArchiveReclaimPlan.Entry] = []
         var protectedCount = 0
         var protectedBytes: UInt64 = 0
+        var mismatchedCaptures: [String] = []
 
         let sorted = rawCandidates.sorted {
             if $0.archivedAt != $1.archivedAt { return $0.archivedAt < $1.archivedAt }
@@ -165,20 +252,28 @@ public enum BackupArchiveReclaimer {
         }
 
         for c in sorted {
+            let isCapture = c.isCR3 || c.isNonCR3Media
             let isProtected: Bool
             if c.isCR3 {
-                // Only rotate an archived CR3 if we can positively verify an intact copy with the exact
-                // same FrameKey exists in the master session's Capture or Selects folder.
-                if let ins = try? CR3Inspector.inspect(url: c.url),
-                   ins.health == .intact,
-                   let fk = ins.key?.description,
-                   sessionCR3Keys.contains(fk) {
+                switch matchArchivedCR3(archivedURL: c.url, size: c.size) {
+                case .matched:
                     isProtected = false
-                } else {
+                case .contentMismatch:
+                    isProtected = true
+                    mismatchedCaptures.append(c.relPath)
+                case .noCopy:
                     isProtected = true
                 }
             } else if c.isNonCR3Media {
-                isProtected = !primaryHasMatchingMedia(archivedURL: c.url, size: c.size)
+                switch matchArchivedMedia(archivedURL: c.url, size: c.size) {
+                case .matched:
+                    isProtected = false
+                case .contentMismatch:
+                    isProtected = true
+                    mismatchedCaptures.append(c.relPath)
+                case .noCopy:
+                    isProtected = true
+                }
             } else {
                 isProtected = false
             }
@@ -189,7 +284,7 @@ public enum BackupArchiveReclaimer {
             } else {
                 eligible.append(ArchiveReclaimPlan.Entry(
                     url: c.url, relativePath: c.relPath, size: c.size,
-                    archivedAt: c.archivedAt, isProtected: false
+                    archivedAt: c.archivedAt, isProtected: false, isCapture: isCapture
                 ))
             }
         }
@@ -215,7 +310,8 @@ public enum BackupArchiveReclaimer {
             entriesToRemove: selected,
             totalEligibleBytes: totalEligibleBytes,
             protectedCount: protectedCount,
-            protectedBytes: protectedBytes
+            protectedBytes: protectedBytes,
+            mismatchedCaptures: mismatchedCaptures
         )
     }
 
@@ -224,9 +320,9 @@ public enum BackupArchiveReclaimer {
     ///
     /// The plan was checked when it was made, but the session can change while the confirmation is
     /// on screen: a frame deleted or trashed in Capture One no longer counts as having a master copy.
-    /// So every approved file is checked again, the same way the plan checked it, against the disk as
-    /// it is now. Only files that were approved and still pass, at the same size, are deleted: never
-    /// more than was confirmed, and nothing that has become protected since.
+    /// So every approved file is checked again (including full-content checksums read off disk)
+    /// against the disk as it is now. Only files that were approved and still pass, at the same size,
+    /// are deleted: never more than was confirmed, and nothing that has become protected since.
     public static func execute(plan: ArchiveReclaimPlan, audit: AuditLog?, store: IndexStore? = nil) -> ArchiveReclaimResult {
         let fm = FileManager.default
         var result = ArchiveReclaimResult(skippedProtectedCount: plan.protectedCount)
@@ -239,6 +335,14 @@ public enum BackupArchiveReclaimer {
             targetBytesToFree: 0, // every eligible file, not just the oldest few
             store: store
         )
+        result.mismatchedCaptures = current.mismatchedCaptures
+        for mismatch in current.mismatchedCaptures {
+            audit?.append(.init(
+                action: "backup-warning",
+                destination: plan.archiveRoot.appendingPathComponent(mismatch).path,
+                note: "Kept archived capture: content differs from session copy (session copy may be damaged)"
+            ))
+        }
         let stillEligible = Dictionary(
             current.entriesToRemove.map { ($0.url.standardizedFileURL.path, $0.size) },
             uniquingKeysWith: { first, _ in first }
@@ -285,26 +389,26 @@ public enum BackupArchiveReclaimer {
         return fmt.date(from: firstComponent)
     }
 
-    /// Indexes intact CR3 `FrameKey`s and non-CR3 camera RAW/video sizes in `Capture` and `Selects` ONLY.
+    /// Indexes intact CR3 `FrameKey`s and non-CR3 camera capture sizes in `Capture` and `Selects` ONLY.
     /// Deliberately excludes `Trash` so trashed RAWs are not considered safely present in the session.
     private static func indexPrimaryCaptures(
         primaryRoot: URL,
         needCR3: Bool,
         needMedia: Bool,
         store: IndexStore?
-    ) -> (Set<String>, [UInt64: [URL]]) {
+    ) -> ([String: [(url: URL, relPath: String, size: UInt64)]], [UInt64: [(url: URL, relPath: String)]]) {
         let fm = FileManager.default
         let root = primaryRoot.standardizedFileURL
         let rootParts = root.pathComponents
-        var cr3Keys = Set<String>()
-        var mediaBySize: [UInt64: [URL]] = [:]
+        var cr3ByKey: [String: [(url: URL, relPath: String, size: UInt64)]] = [:]
+        var mediaBySize: [UInt64: [(url: URL, relPath: String)]] = [:]
 
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
             options: []
         ) else {
-            return (cr3Keys, mediaBySize)
+            return (cr3ByKey, mediaBySize)
         }
 
         for case let rawURL as URL in e {
@@ -338,13 +442,13 @@ public enum BackupArchiveReclaimer {
                 let ins = store?.cachedInspection(path: url.path, size: size, mtime: mtime)
                     ?? (try? CR3Inspector.inspect(url: url))
                 if let ins, ins.header != .crxpStub, ins.health == .intact, let fk = ins.key?.description {
-                    cr3Keys.insert(fk)
+                    cr3ByKey[fk, default: []].append((url, relPath, size))
                 }
-            } else if needMedia && ext != "cr3" && BackupPlanner.isNonCR3CameraCapture(relPath) {
-                mediaBySize[size, default: []].append(url)
+            } else if needMedia && ext != "cr3" && CaptureFormats.isNonCR3Capture(extension: ext) {
+                mediaBySize[size, default: []].append((url, relPath))
             }
         }
-        return (cr3Keys, mediaBySize)
+        return (cr3ByKey, mediaBySize)
     }
 
     private static func pruneEmptyArchiveDirectories(under archiveRoot: URL) {

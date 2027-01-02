@@ -197,4 +197,91 @@ struct BackupArchiveReclaimerTests {
         #expect(FileManager.default.fileExists(atPath: f.video.path))
         #expect(FileManager.default.fileExists(atPath: export.path))
     }
+
+    @Test("Same size, head and tail but different middle keeps archived CR3 and video and flags mismatch (#135)")
+    func midFileDifferenceProtectsCR3AndVideo() throws {
+        let root = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        let primary = root.appendingPathComponent("Primary")
+        let backup = root.appendingPathComponent("Backup")
+        let capture = primary.appendingPathComponent("Capture")
+        let run = backup.appendingPathComponent("_Parity/2026-10-01_100000/Capture")
+        for d in [capture, run] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+
+        // 256 KiB CR3: mutate bytes right in the middle of the payload (leaving header/FrameKey/head/tail intact).
+        let cr3Orig = SyntheticCR3.make(.init(dateTimeOriginal: "2026:10:01 12:00:01", fileNumber: 3000001, payloadSize: 256 << 10, seed: 21))
+        var cr3Damaged = cr3Orig
+        cr3Damaged[cr3Damaged.count / 2] ^= 0xFF
+        try cr3Damaged.write(to: capture.appendingPathComponent("IMG_0001.CR3"))
+        let archCR3 = run.appendingPathComponent("IMG_0001.CR3")
+        try cr3Orig.write(to: archCR3)
+
+        // 256 KiB MP4: first 64 KiB and last 64 KiB identical (so quickHash matches!), middle byte flipped.
+        let vidOrig = Data(repeating: 0x42, count: 256 << 10)
+        var vidDamaged = vidOrig
+        vidDamaged[128 << 10] ^= 0xFF
+        try vidDamaged.write(to: capture.appendingPathComponent("CLIP.MP4"))
+        let archVid = run.appendingPathComponent("CLIP.MP4")
+        try vidOrig.write(to: archVid)
+
+        // Control: true full-content match CR3 can still be reclaimed.
+        let cr3Good = SyntheticCR3.make(.init(dateTimeOriginal: "2026:10:01 12:00:02", fileNumber: 3000002, payloadSize: 256 << 10, seed: 22))
+        try cr3Good.write(to: capture.appendingPathComponent("IMG_0002.CR3"))
+        let archGood = run.appendingPathComponent("IMG_0002.CR3")
+        try cr3Good.write(to: archGood)
+
+        let plan = BackupArchiveReclaimer.plan(
+            primaryRoot: primary, backupRoot: backup, destinationID: "dest-1",
+            volumeName: "RR_A", targetBytesToFree: 0, store: nil
+        )
+        #expect(plan.protectedCount == 2)
+        #expect(plan.mismatchedCaptures.count == 2)
+        #expect(plan.entriesToRemove.map { $0.url.lastPathComponent } == ["IMG_0002.CR3"])
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.removedCount == 1)
+        #expect(res.mismatchedCaptures.count == 2)
+        #expect(fm.fileExists(atPath: archCR3.path), "Archived CR3 must be kept when session copy differs mid-file")
+        #expect(fm.fileExists(atPath: archVid.path), "Archived video must be kept when session copy differs mid-file")
+        #expect(!fm.fileExists(atPath: archGood.path), "True full match can still be reclaimed")
+    }
+
+    @Test("Archived JPEG, HEIF, TIFF, CRW, and RWL with no session copy are protected (#135)")
+    func protectsExpandedCaptureFormats() throws {
+        let root = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        let primary = root.appendingPathComponent("Primary")
+        let backup = root.appendingPathComponent("Backup")
+        let capture = primary.appendingPathComponent("Capture")
+        let archCapture = backup.appendingPathComponent("_Parity/2026-10-01_100000/Capture")
+        let archOutput = backup.appendingPathComponent("_Parity/2026-10-01_100000/Output")
+        for d in [capture, archCapture, archOutput] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+
+        let protectedNames = ["A.JPG", "B.HEIF", "C.TIF", "D.CRW", "E.RWL"]
+        for name in protectedNames {
+            try Data(repeating: 0x77, count: 16_000).write(to: archCapture.appendingPathComponent(name))
+        }
+        // An export TIFF in Output/ is unprotected and listed in unprotectedEntries.
+        let exportURL = archOutput.appendingPathComponent("EXPORT.tif")
+        try Data(repeating: 0x88, count: 8_000).write(to: exportURL)
+
+        let plan = BackupArchiveReclaimer.plan(
+            primaryRoot: primary, backupRoot: backup, destinationID: "dest-1",
+            volumeName: "RR_A", targetBytesToFree: 0, store: nil
+        )
+        #expect(plan.protectedCount == 5)
+        #expect(plan.entriesToRemove.map { $0.url.lastPathComponent } == ["EXPORT.tif"])
+        #expect(plan.unprotectedEntries.map { $0.url.lastPathComponent } == ["EXPORT.tif"])
+
+        let res = BackupArchiveReclaimer.execute(plan: plan, audit: nil)
+        #expect(res.removedCount == 1)
+        #expect(!fm.fileExists(atPath: exportURL.path))
+        for name in protectedNames {
+            #expect(fm.fileExists(atPath: archCapture.appendingPathComponent(name).path), "\(name) must stay protected")
+        }
+    }
 }
