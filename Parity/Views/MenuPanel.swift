@@ -924,7 +924,7 @@ struct MenuPanel: View {
             case .folderMissing, .volumeUUIDMismatch: return "externaldrive.badge.exclamationmark"
             }
         }
-        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+        if s.driveFailing || s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return "externaldrive.badge.exclamationmark"
         }
         if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
@@ -943,7 +943,7 @@ struct MenuPanel: View {
             case .folderMissing, .volumeUUIDMismatch: return .orange
             }
         }
-        if s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
+        if s.driveFailing || s.hasBackupOnlyCaptures || plan?.requiresBackupOnlyConfirmation == true {
             return .red
         }
         if plan?.preflightIssue != nil || plan?.requiresConfirmation == true {
@@ -957,6 +957,7 @@ struct MenuPanel: View {
         if s.isChecking { return "Checking backup…" }
         guard s.isConnected else { return (s.unavailableReason ?? .driveNotConnected).shortLabel }
         var issues: [String] = []
+        if s.driveFailing { issues.append("repeated I/O errors — drive may be failing") }
         if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) not copied yet") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }

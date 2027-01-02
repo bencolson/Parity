@@ -112,6 +112,8 @@ extension BackupSyncer {
             var shared: Int = 0
             var errors: [String] = []
             var disconnected: Bool = false
+            var driveFailing: Bool = false
+            var consecutiveIOErrors: Int = 0
             var interrupted: Bool = false
             var datesNotPreserved: Bool = false
             var metadataDegraded: Bool = false
@@ -275,7 +277,12 @@ extension BackupSyncer {
                         if lane.fd >= 0 { close(lane.fd); lane.fd = -1 }
                         unlink(tmpURL.path)
                         lane.failedError = error
-                        if BackupIOErrors.isVolumeDisconnect(error) || BackupVolumeCheck.mountedVolume(for: t.plan.backupRoot) == nil {
+                        if BackupIOErrors.isDestinationDisconnected(
+                            error,
+                            backupRoot: t.plan.backupRoot,
+                            expectedDeviceID: t.plan.volumeProfile.deviceID,
+                            expectedVolumeUUID: t.plan.destination.volumeUUID ?? t.plan.volumeProfile.volumeUUID
+                        ) {
                             lane.disconnected = true
                             fanoutBox.lock.lock(); fanoutBox.deadLanes.insert(t.plan.destination.id); fanoutBox.lock.unlock()
                         }
@@ -326,7 +333,12 @@ extension BackupSyncer {
                                 if w < 0 && errno == EINTR { continue }
                                 let err = ParityError.io("Write \(lane.item.relativePath)", w < 0 ? errno : EIO)
                                 lane.failedError = err
-                                if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                if BackupIOErrors.isDestinationDisconnected(
+                                    err,
+                                    backupRoot: lane.plan.backupRoot,
+                                    expectedDeviceID: lane.plan.volumeProfile.deviceID,
+                                    expectedVolumeUUID: lane.plan.destination.volumeUUID ?? lane.plan.volumeProfile.volumeUUID
+                                ) {
                                     lane.disconnected = true
                                 }
                                 break
@@ -378,9 +390,21 @@ extension BackupSyncer {
                             // Leave transient I/O errors out of `handledByFanout` so the per-destination
                             // `run()` pass retries them with exponential backoff and resumable staging.
                             if !BackupIOErrors.isTransient(err) {
-                                fanoutBox.tallies[id, default: FanoutTally()].errors.append(
+                                var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                t.errors.append(
                                     failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                                 fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                if BackupIOErrors.isIOError(err) {
+                                    t.consecutiveIOErrors += 1
+                                    if t.consecutiveIOErrors >= ConsecutiveIOErrorTracker.defaultLimit && !t.driveFailing {
+                                        t.driveFailing = true
+                                        fanoutBox.deadLanes.insert(id)
+                                        let msg = "\(lane.plan.destination.volumeName) had \(ConsecutiveIOErrorTracker.defaultLimit) I/O errors in a row — the drive may be failing; backup stopped early."
+                                        t.errors.append(msg)
+                                        logAudit(audit, for: lane.plan)?.append(.init(action: "backup-warning", destination: lane.plan.backupRoot.path, note: msg))
+                                    }
+                                }
+                                fanoutBox.tallies[id] = t
                             }
                         }
                         fanoutBox.lock.unlock()
@@ -438,6 +462,7 @@ extension BackupSyncer {
                             switch outcome {
                             case .success(let committed):
                                 var t = fanoutBox.tallies[id, default: FanoutTally()]
+                                t.consecutiveIOErrors = 0
                                 t.copied += 1
                                 if lane.item.isRepair { t.repaired += 1 }
                                 t.bytes &+= srcSize
@@ -481,12 +506,27 @@ extension BackupSyncer {
                                 ))
                             case .failure(let err):
                                 var t = fanoutBox.tallies[id, default: FanoutTally()]
-                                if BackupIOErrors.isVolumeDisconnect(err) || BackupVolumeCheck.mountedVolume(for: lane.plan.backupRoot) == nil {
+                                if BackupIOErrors.isDestinationDisconnected(
+                                    err,
+                                    backupRoot: lane.plan.backupRoot,
+                                    expectedDeviceID: lane.plan.volumeProfile.deviceID,
+                                    expectedVolumeUUID: lane.plan.destination.volumeUUID ?? lane.plan.volumeProfile.volumeUUID
+                                ) {
                                     t.disconnected = true
                                     fanoutBox.deadLanes.insert(id)
                                 } else if !BackupIOErrors.isTransient(err) {
                                     t.errors.append(failure(lane.item, err, plan: lane.plan, audit: logAudit(audit, for: lane.plan)))
                                     fanoutBox.handledByFanout[id, default: []].insert(relPath)
+                                    if BackupIOErrors.isIOError(err) {
+                                        t.consecutiveIOErrors += 1
+                                        if t.consecutiveIOErrors >= ConsecutiveIOErrorTracker.defaultLimit && !t.driveFailing {
+                                            t.driveFailing = true
+                                            fanoutBox.deadLanes.insert(id)
+                                            let msg = "\(lane.plan.destination.volumeName) had \(ConsecutiveIOErrorTracker.defaultLimit) I/O errors in a row — the drive may be failing; backup stopped early."
+                                            t.errors.append(msg)
+                                            logAudit(audit, for: lane.plan)?.append(.init(action: "backup-warning", destination: lane.plan.backupRoot.path, note: msg))
+                                        }
+                                    }
                                 }
                                 fanoutBox.tallies[id] = t
                                 fanoutBox.lock.unlock()
@@ -517,7 +557,7 @@ extension BackupSyncer {
             let donePaths = handledSnapshot[id] ?? []
 
             var res: BackupSyncResult
-            if tally?.disconnected == true || tally?.interrupted == true {
+            if tally?.disconnected == true || tally?.interrupted == true || tally?.driveFailing == true {
                 res = BackupSyncResult(destination: p.destination)
             } else {
                 if !donePaths.isEmpty {
@@ -546,6 +586,7 @@ extension BackupSyncer {
                 res.bytesCopied &+= tally.bytes
                 res.fanoutSharedCount += tally.shared
                 if tally.disconnected { res.disconnected = true }
+                if tally.driveFailing { res.driveFailing = true }
                 if tally.interrupted { res.interrupted = true }
                 if tally.datesNotPreserved { res.datesNotPreserved = true }
                 if tally.metadataDegraded { res.metadataDegraded = true }

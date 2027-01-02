@@ -604,6 +604,8 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var bytesCopied: UInt64 = 0
     public var interrupted: Bool = false
     public var disconnected: Bool = false
+    /// Stopped early after several consecutive destination I/O errors on a mounted drive.
+    public var driveFailing: Bool = false
     public var datesNotPreserved: Bool = false
     public var metadataDegraded: Bool = false
     /// The destination filesystem didn't confirm a file or directory flush, so the copies are
@@ -638,6 +640,6 @@ public struct BackupSyncResult: Sendable, Hashable {
     }
 
     public var succeeded: Bool {
-        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked && !interrupted && !disconnected && errors.isEmpty
+        preflightIssue == nil && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked && !interrupted && !disconnected && !driveFailing && errors.isEmpty
     }
 }

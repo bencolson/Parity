@@ -245,13 +245,148 @@ struct BackupSafetyTests {
         #expect(!p3.skipped.contains { $0.relativePath == "Capture/FUTURE.txt" })
     }
 
-    // MARK: 4. Source-side I/O errors are not disconnects
+    // MARK: 4. Source-side and destination I/O errors vs disconnects
 
     @Test func sourceReadErrorsAreNeverClassifiedAsBackupDisconnects() {
-        #expect(BackupIOErrors.isVolumeDisconnect(ParityError.io("Write x", EIO)))
+        // Hard disconnect errnos are always disconnects; EIO alone is not (a mounted drive
+        // with a bad block must be verified via volume responsiveness rather than assumed gone).
+        #expect(BackupIOErrors.isVolumeDisconnect(ParityError.io("Write x", ENXIO)))
+        #expect(BackupIOErrors.isVolumeDisconnect(ParityError.io("Write x", ENODEV)))
+        #expect(!BackupIOErrors.isVolumeDisconnect(ParityError.io("Write x", EIO)))
+        #expect(BackupIOErrors.isIOError(ParityError.io("Write x", EIO)))
+        #expect(!BackupIOErrors.isIOError(ParityError.sourceIO("Read x", EIO)))
         #expect(!BackupIOErrors.isVolumeDisconnect(ParityError.sourceIO("Read x", EIO)))
         #expect(BackupIOErrors.isTransient(ParityError.sourceIO("Read x", ETIMEDOUT)))
         #expect(BackupSyncer.asSourceError(ParityError.io("Read x", EIO)) as? ParityError == .sourceIO("Read x", EIO))
+    }
+
+    @Test func singleDestinationEIOOnMountedDriveCopiesRemainingFiles() throws {
+        let f = try makeFixture("ShootSingleEIO")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let old = Date().addingTimeInterval(-600)
+        for i in 0..<6 {
+            let u = f.primary.appendingPathComponent("Capture/frame_\(i).txt")
+            try Data("frame \(i) payload".utf8).write(to: u)
+            try setMtime(u, old)
+        }
+
+        let plan = BackupPlanner.plan(
+            primarySession: f.session,
+            destination: f.dest,
+            store: f.store,
+            policy: BackupSyncPolicy(settleWindow: 0)
+        )
+        #expect(plan.copies.count == 6)
+
+        // Inject EIO on exactly one file while the backup volume remains mounted and responsive.
+        let r = BackupSyncer.run(
+            plan: plan,
+            store: f.store,
+            audit: nil,
+            injectDestinationError: { rel in
+                rel == "Capture/frame_2.txt" ? ParityError.io("Write frame_2.txt", EIO) : nil
+            }
+        )
+        #expect(!r.disconnected)
+        #expect(!r.driveFailing)
+        #expect(r.copiedCount == 5)
+        #expect(r.errors.count == 1)
+        #expect(r.errors[0].contains("Capture/frame_2.txt"))
+        for i in 0..<6 where i != 2 {
+            #expect(FileManager.default.fileExists(atPath: f.backup.appendingPathComponent("Capture/frame_\(i).txt").path))
+        }
+    }
+
+    @Test func destinationEIOWhenBackupFolderDisappearsStopsAsDisconnected() throws {
+        let f = try makeFixture("ShootDisappearedEIO")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let old = Date().addingTimeInterval(-600)
+        for i in 0..<5 {
+            let u = f.primary.appendingPathComponent("Capture/frame_\(i).txt")
+            try Data("frame \(i) payload".utf8).write(to: u)
+            try setMtime(u, old)
+        }
+
+        let plan = BackupPlanner.plan(
+            primarySession: f.session,
+            destination: f.dest,
+            store: f.store,
+            policy: BackupSyncPolicy(settleWindow: 0)
+        )
+
+        // Simulate the backup drive vanishing right when the first write hits EIO.
+        let r = BackupSyncer.run(
+            plan: plan,
+            store: f.store,
+            audit: nil,
+            injectDestinationError: { rel in
+                try? FileManager.default.removeItem(at: f.backup)
+                return ParityError.io("Write \(rel)", EIO)
+            }
+        )
+        #expect(r.disconnected)
+        #expect(!r.driveFailing)
+        #expect(r.copiedCount == 0)
+    }
+
+    @Test func repeatedConsecutiveEIOsStopEarlyWithFailingDriveWarning() throws {
+        let f = try makeFixture("ShootRepeatedEIO")
+        defer { try? FileManager.default.removeItem(at: f.tmp) }
+        let old = Date().addingTimeInterval(-600)
+        for i in 0..<20 {
+            let u = f.primary.appendingPathComponent("Capture/frame_\(String(format: "%02d", i)).txt")
+            try Data("frame \(i) payload".utf8).write(to: u)
+            try setMtime(u, old)
+        }
+
+        var policy = BackupSyncPolicy(settleWindow: 0)
+        policy.tuning = IoTuningOverrides(smallFileWorkers: 1)
+        let plan = BackupPlanner.plan(
+            primarySession: f.session,
+            destination: f.dest,
+            store: f.store,
+            policy: policy
+        )
+
+        // Every file hits EIO while the drive remains mounted; the run should trip after
+        // ConsecutiveIOErrorTracker.defaultLimit (5) errors rather than hammering all 20 files.
+        let r = BackupSyncer.run(
+            plan: plan,
+            store: f.store,
+            audit: nil,
+            injectDestinationError: { rel in
+                ParityError.io("Write \(rel)", EIO)
+            }
+        )
+        #expect(!r.disconnected)
+        #expect(r.driveFailing)
+        #expect(!r.succeeded)
+        #expect(r.copiedCount == 0)
+        let fileErrors = r.errors.filter { $0.hasPrefix("Capture/") }
+        #expect(fileErrors.count == ConsecutiveIOErrorTracker.defaultLimit)
+        #expect(r.errors.contains { $0.contains("may be failing") })
+    }
+
+    @Test func consecutiveIOErrorTrackerResetsOnSuccess() {
+        let tracker = ConsecutiveIOErrorTracker(limit: 5)
+        let eio = ParityError.io("Write x", EIO)
+        let sourceEio = ParityError.sourceIO("Read x", EIO)
+
+        for _ in 0..<4 {
+            #expect(!tracker.recordFailure(eio))
+        }
+        // Source-side EIO doesn't advance the destination failure streak.
+        #expect(!tracker.recordFailure(sourceEio))
+        #expect(!tracker.tripped)
+
+        // A single successful destination write resets the streak.
+        tracker.recordSuccess()
+        for _ in 0..<4 {
+            #expect(!tracker.recordFailure(eio))
+        }
+        #expect(!tracker.tripped)
+        #expect(tracker.recordFailure(eio))
+        #expect(tracker.tripped)
     }
 
     @Test func unreadablePrimaryFileFailsAloneWhileTheRestBackUp() throws {

@@ -559,6 +559,8 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var hashInterrupted = false
     /// Files that couldn't be read for hashing in this run. Not stored: they stay pending and are retried.
     public var hashReadErrorCount = 0
+    /// Verification stopped early after repeated I/O errors on this mounted backup drive.
+    public var driveFailing = false
     /// Matched frames whose checksums haven't been compared yet.
     public var hashPendingCount: Int { max(matchedCount - hashCheckedCount, 0) }
     public var backupOnlyCount: Int { backupOnlyCaptures.count }
@@ -580,7 +582,7 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
 
     public var isComplete: Bool {
-        isConnected && !isChecking && !isWholeDrive && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && !isChecking && !isWholeDrive && !driveFailing && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -1113,8 +1115,13 @@ public enum BackupVerifier {
         }
 
         var interrupted = false
+        var disconnectedMidVerify = false
+        var driveFailing = false
         var readErrors = 0
         var filesComparedNow = 0
+        var backupDevStat = stat()
+        let backupDeviceID: Int32 = (stat(destination.backupURL.path, &backupDevStat) == 0) ? backupDevStat.st_dev : 0
+        let ioTracker = ConsecutiveIOErrorTracker()
         if verifyHash, !(pendingFrames.isEmpty && pendingFiles.isEmpty) {
             let total = pendingFrames.count + pendingFiles.count
             var done = 0
@@ -1122,6 +1129,7 @@ public enum BackupVerifier {
             // Frames first: they drive the timeline. Results are saved in batches so an interrupted run
             // keeps its progress.
             for (isFrame, list) in [(true, pendingFrames), (false, pendingFiles)] {
+                if disconnectedMidVerify || driveFailing { break }
                 var records: [String: BackupHashRecord] = [:]
                 func flush() {
                     if isFrame {
@@ -1139,15 +1147,33 @@ public enum BackupVerifier {
                     switch compare(p, shouldStop: stop) {
                     case .stopped:
                         interrupted = true
-                    case .unreadable:
+                    case .unreadable(let backupError):
                         // A read error isn't a verdict on the bytes: report it, but leave the file pending
                         // (not counted or stored as checked) so it's retried.
                         readErrors += 1
                         if isFrame { frames[p.key] = .problem }
+                        if let backupError {
+                            if BackupIOErrors.isDestinationDisconnected(
+                                backupError,
+                                backupRoot: destination.backupURL,
+                                expectedDeviceID: backupDeviceID,
+                                expectedVolumeUUID: destination.volumeUUID
+                            ) {
+                                disconnectedMidVerify = true
+                                interrupted = true
+                                break
+                            }
+                            if ioTracker.recordFailure(backupError) {
+                                driveFailing = true
+                                interrupted = true
+                                break
+                            }
+                        }
                     case .changed:
                         // Written to while being read (an edit, or a sync in progress): no verdict, retry later.
                         break
                     case .compared(let matched, let ps, let bs, let xxh64):
+                        ioTracker.recordSuccess()
                         if isFrame {
                             hashChecked += 1
                             if matched { frames[p.key] = .checksumVerified } else { hashMismatches += 1; frames[p.key] = .problem }
@@ -1167,7 +1193,7 @@ public enum BackupVerifier {
 
         var status = BackupStatus(
             destination: destination,
-            isConnected: true,
+            isConnected: !disconnectedMidVerify,
             primaryCR3Count: primaryByKey.count,
             matchedCount: matchedPairs.count,
             missingCount: missing,
@@ -1181,6 +1207,8 @@ public enum BackupVerifier {
             hashInterrupted: interrupted,
             hashReadErrorCount: readErrors
         )
+        status.driveFailing = driveFailing
+        if disconnectedMidVerify { status.unavailableReason = .driveNotConnected }
         status.isWholeDrive = isWholeDrive
         status.isOnSessionDrive = BackupDiscovery.isOnSameDrive(
             destination.backupURL, as: URL(fileURLWithPath: destination.primarySessionID)
@@ -1203,22 +1231,32 @@ public enum BackupVerifier {
 
     enum Comparison {
         case compared(matched: Bool, primary: FileStamp, backup: FileStamp, xxh64: String?)
-        case unreadable
+        case unreadable(backupError: Error?)
         case changed
         case stopped
     }
 
     /// Hashes both copies, then re-reads their stamps so a file written to mid-read isn't judged.
     static func compare(_ p: PendingPair, shouldStop: @escaping () -> Bool) -> Comparison {
-        guard let ps = FileStamp.of(p.primary), let bs = FileStamp.of(p.backup) else { return .unreadable }
-        let h1: UInt64, h2: UInt64
+        guard let ps = FileStamp.of(p.primary) else { return .unreadable(backupError: nil) }
+        guard let bs = FileStamp.of(p.backup) else {
+            return .unreadable(backupError: ParityError.io("Stat \(p.backup.lastPathComponent)", errno))
+        }
+        let h1: UInt64
         do {
             h1 = try XXHash64.hashFile(p.primary, shouldStop: shouldStop)
+        } catch is XXHash64.HashCancelled {
+            return .stopped
+        } catch {
+            return .unreadable(backupError: nil)
+        }
+        let h2: UInt64
+        do {
             h2 = try XXHash64.hashFile(p.backup, shouldStop: shouldStop)
         } catch is XXHash64.HashCancelled {
             return .stopped
         } catch {
-            return .unreadable
+            return .unreadable(backupError: error)
         }
         guard FileStamp.of(p.primary) == ps, FileStamp.of(p.backup) == bs else { return .changed }
         return .compared(matched: h1 == h2, primary: ps, backup: bs, xxh64: h1 == h2 ? h1.hex16 : nil)
@@ -1367,6 +1405,7 @@ public enum WrapNotes {
                     lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact")
                 } else {
                     var details: [String] = []
+                    if b.driveFailing { details.append("repeated I/O errors — drive may be failing") }
                     if b.isWholeDrive { details.append("whole drive — not synced") }
                     if b.missingCount > 0 { details.append("\(b.missingCount.formatted()) missing") }
                     if b.damagedCount > 0 { details.append("\(b.damagedCount.formatted()) damaged") }
@@ -1528,6 +1567,7 @@ public enum WrapNotes {
                     checksums = "Not checked"
                 }
                 var notes: [String] = []
+                if b.driveFailing { notes.append("Repeated I/O errors — drive may be failing") }
                 if b.missingCount > 0 { notes.append("\(b.missingCount.formatted()) missing") }
                 if b.damagedCount > 0 { notes.append("\(b.damagedCount.formatted()) damaged") }
                 if b.backupOnlyCount > 0 { notes.append("\(b.backupOnlyCount.formatted()) backup-only") }

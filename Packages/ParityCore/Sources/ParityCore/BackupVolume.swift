@@ -406,20 +406,103 @@ enum BackupIOErrors {
         return c == ETIMEDOUT || c == EAGAIN || c == ECONNRESET || c == ENETRESET || c == EPIPE || c == EBUSY
     }
 
-    /// True when an error means the *backup* volume went away. Source-side read failures
-    /// (`ParityError.sourceIO`) never count: a bad sector on the primary must fail that one file,
-    /// not halt every backup run at the same place.
-    static func isVolumeDisconnect(_ error: Error) -> Bool {
-        if let pe = error as? ParityError, case .sourceIO = pe { return false }
-        let code: Int32?
-        if let pe = error as? ParityError, case .io(_, let c) = pe {
-            code = c
-        } else {
-            let ns = error as NSError
-            code = (ns.domain == NSPOSIXErrorDomain) ? Int32(ns.code) : nil
+    /// Extracts the POSIX error code from a destination-side error (returns `nil` for `sourceIO`).
+    private static func destinationPOSIXCode(_ error: Error) -> Int32? {
+        if let pe = error as? ParityError {
+            switch pe {
+            case .sourceIO: return nil
+            case .io(_, let c): return c
+            default: return nil
+            }
         }
-        guard let c = code else { return false }
-        return c == ENXIO || c == EIO || c == ENODEV
+        let ns = error as NSError
+        return (ns.domain == NSPOSIXErrorDomain) ? Int32(ns.code) : nil
+    }
+
+    /// True for a destination-side `EIO` error (which may be a localized bad sector on a mounted
+    /// drive, or a failing/disconnected drive — callers must probe volume liveness before deciding).
+    static func isIOError(_ error: Error) -> Bool {
+        destinationPOSIXCode(error) == EIO
+    }
+
+    /// True when an error unambiguously means the *backup* volume went away (`ENXIO`/`ENODEV`).
+    /// `EIO` is intentionally excluded because a single bad sector on a healthy mounted drive also
+    /// returns `EIO`; use `isDestinationDisconnected(_:backupRoot:expectedDeviceID:expectedVolumeUUID:)`
+    /// to probe whether the volume is still mounted and responding.
+    static func isVolumeDisconnect(_ error: Error) -> Bool {
+        guard let c = destinationPOSIXCode(error) else { return false }
+        return c == ENXIO || c == ENODEV
+    }
+
+    /// Checks whether `backupRoot` is still mounted on the expected volume and responds to a live
+    /// `stat(2)` + `opendir(3)`.
+    static func isBackupVolumeResponding(
+        at backupRoot: URL,
+        expectedDeviceID: Int32,
+        expectedVolumeUUID: String?
+    ) -> Bool {
+        var st = stat()
+        guard stat(backupRoot.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        if expectedDeviceID != 0 && st.st_dev != expectedDeviceID { return false }
+        guard let vol = BackupVolumeCheck.mountedVolume(for: backupRoot) else { return false }
+        if let expectedUUID = expectedVolumeUUID {
+            let actualUUID = try? vol.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            if actualUUID != expectedUUID { return false }
+        }
+        guard let dir = opendir(backupRoot.path) else { return false }
+        closedir(dir)
+        return true
+    }
+
+    /// True when `error` means the backup volume is gone: always true for `ENXIO`/`ENODEV`, and true
+    /// for `EIO` (or other destination errors) only if the backup volume is no longer mounted,
+    /// changed identity, or stopped responding. Source-side read errors never count as disconnects.
+    static func isDestinationDisconnected(
+        _ error: Error,
+        backupRoot: URL,
+        expectedDeviceID: Int32,
+        expectedVolumeUUID: String?
+    ) -> Bool {
+        if let pe = error as? ParityError, case .sourceIO = pe { return false }
+        if isVolumeDisconnect(error) { return true }
+        return !isBackupVolumeResponding(
+            at: backupRoot,
+            expectedDeviceID: expectedDeviceID,
+            expectedVolumeUUID: expectedVolumeUUID
+        )
+    }
+}
+
+/// Thread-safe consecutive destination `EIO` counter shared across sync, fan-out, and verification.
+/// One localized bad sector fails a single file; several in a row trip the failing-drive guard.
+final class ConsecutiveIOErrorTracker: @unchecked Sendable {
+    static let defaultLimit = 5
+    private let lock = NSLock()
+    let limit: Int
+    private var consecutive = 0
+    private(set) var tripped = false
+
+    init(limit: Int = ConsecutiveIOErrorTracker.defaultLimit) {
+        self.limit = max(limit, 1)
+    }
+
+    func recordSuccess() {
+        lock.lock()
+        consecutive = 0
+        lock.unlock()
+    }
+
+    /// Records a non-disconnect error. Returns `true` if consecutive destination `EIO` errors have
+    /// reached `limit` (indicating the drive may be failing and the run should stop early).
+    @discardableResult
+    func recordFailure(_ error: Error) -> Bool {
+        guard BackupIOErrors.isIOError(error) else { return false }
+        lock.lock()
+        consecutive += 1
+        let nowTripped = consecutive >= limit
+        if nowTripped { tripped = true }
+        lock.unlock()
+        return nowTripped
     }
 }
 
