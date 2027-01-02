@@ -230,7 +230,7 @@ public enum ProjectScanner {
         /// Adds every tracked camera file at or below `dir` (a folder inside `session`).
         mutating func enumerate(_ dir: URL, in session: SessionRef) {
             guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: ProjectScanner.resourceKeys,
-                                                         options: [.skipsHiddenFiles]) else { return }
+                                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
             for case let url as URL in e {
                 if ProjectScanner.isExcludedFolder(url.lastPathComponent) { e.skipDescendants(); continue }
                 add(url, in: session)

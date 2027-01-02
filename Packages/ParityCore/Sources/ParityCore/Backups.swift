@@ -395,7 +395,7 @@ public enum BackupSessionGuard {
             guard let e = fm.enumerator(
                 at: root,
                 includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
             for case let url as URL in e {
                 if ProjectScanner.isExcludedFolder(url.lastPathComponent) {
