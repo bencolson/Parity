@@ -440,6 +440,9 @@ final class PipelinedVerifier: @unchecked Sendable {
         var sourceMtime: Double?
         /// Exact source stamp (size, mtime, ctime) captured from the descriptor the bytes were read through.
         var sourceStamp: FileStamp? = nil
+        /// When true (additive-only passes while other changes are held), never overwrite a file
+        /// that unexpectedly exists at `destinationURL` by commit time.
+        var refuseOverwrite: Bool = false
         /// Archives the existing file at `destinationURL` before replacing it, returning the archive URL if moved.
         var archiveExisting: @Sendable (URL) throws -> URL?
     }
@@ -650,6 +653,10 @@ final class PipelinedVerifier: @unchecked Sendable {
             //    (including a file created after planning when `isOverwrite` was false).
             var archivedOriginalURL: URL?
             if fm.fileExists(atPath: item.destinationURL.path) {
+                if job.refuseOverwrite {
+                    unlink(tmpURL.path)
+                    throw ParityError.verification("Skipped \(item.relativePath): a file already exists on the backup while overwrites are held for review")
+                }
                 var existingStat = stat()
                 if lstat(item.destinationURL.path, &existingStat) == 0 && (existingStat.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND)) != 0 {
                     _ = chflags(item.destinationURL.path, existingStat.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND))

@@ -240,6 +240,59 @@ public struct BackupSyncPlan: Sendable, Hashable {
         public var replacesBackupOnlyCapture: Bool = false
         /// Remaining bytes to transfer, accounting for any valid on-disk `.parity-part` checkpoint.
         public var bytesRemaining: UInt64
+
+        private static let captureExtensions: Set<String> = [
+            "cr3", "cr2", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng",
+            "raf", "orf", "rw2", "pef", "iiq", "3fr", "fff", "erf", "mef",
+            "mrw", "x3f", "gpr", "eip",
+            "mov", "mp4", "m4v", "mxf", "crm", "r3d", "braw", "avi", "mts", "m2ts",
+        ]
+
+        private static let sidecarExtensions: Set<String> = [
+            "cos", "xmp", "eip",
+        ]
+
+        /// True for camera originals (RAWs and camera video) so captures always back up ahead of
+        /// sidecars, session databases, and caches.
+        public var isCaptureFile: Bool {
+            if isCR3 { return true }
+            let ext = (relativePath as NSString).pathExtension.lowercased()
+            return Self.captureExtensions.contains(ext)
+        }
+
+        /// Copy priority tier (lower copies first):
+        /// 0 = active captures, 1 = trashed captures, 2 = other session files/exports,
+        /// 3 = sidecars & `.cosessiondb`, 4 = Capture One preview caches.
+        public var copyPriorityTier: Int {
+            let parts = relativePath.split(separator: "/").map(String.init)
+            if parts.count >= 2 {
+                for i in 0..<(parts.count - 1) where parts[i] == "CaptureOne" && parts[i + 1] == "Cache" {
+                    return 4
+                }
+            }
+            if isSQLiteSessionDB { return 3 }
+            if isCaptureFile {
+                let inTrash = parts.contains { $0.caseInsensitiveCompare("Trash") == .orderedSame }
+                return inTrash ? 1 : 0
+            }
+            let ext = (relativePath as NSString).pathExtension.lowercased()
+            if ext == "cos" || ext == "xmp" { return 3 }
+            return 2
+        }
+
+        /// Orders captures before sidecars and caches, newest first within each tier.
+        public static func isHigherPriority(_ lhs: CopyItem, _ rhs: CopyItem) -> Bool {
+            if lhs.copyPriorityTier != rhs.copyPriorityTier {
+                return lhs.copyPriorityTier < rhs.copyPriorityTier
+            }
+            if lhs.sourceMtime != rhs.sourceMtime {
+                return lhs.sourceMtime > rhs.sourceMtime
+            }
+            if lhs.isOverwrite != rhs.isOverwrite {
+                return !lhs.isOverwrite
+            }
+            return lhs.relativePath < rhs.relativePath
+        }
     }
 
     public struct MoveItem: Sendable, Hashable {
@@ -293,6 +346,8 @@ public struct BackupSyncPlan: Sendable, Hashable {
         case offlinePlaceholder
         case settling
         case symlink
+        case incompatiblePath
+        case insufficientSpace
     }
 
     public struct SkippedItem: Sendable, Hashable {
@@ -346,9 +401,42 @@ public struct BackupSyncPlan: Sendable, Hashable {
 
     public var requiresBulkRemovalConfirmation: Bool
     public var plannedAt: Date
+    /// Reasons for primary files skipped because the destination filesystem cannot store their path
+    /// or size (illegal exFAT/FAT32 characters, case collisions, >4 GB FAT32 limit) while the rest
+    /// of the session still copies.
+    public var incompatiblePaths: [String] = []
+    /// Files deferred because the destination didn't have enough free space after fitting higher-
+    /// priority / newer captures.
+    public var spaceSkippedCopies: [CopyItem] = []
+    /// True when this plan was narrowed to brand-new copies (`!isOverwrite`) only so held changes
+    /// (overwrites, moves, archives, deletions) wait for review while new captures still back up.
+    public var additiveOnly: Bool = false
     /// Set once same-size overwrites have been compared with their backup copies, so a fan-out run
     /// doesn't compare them again when it hands the remainder to `execute`.
     var identicalOverwritesResolved = false
+
+    /// Brand-new files that do not exist on the backup yet.
+    public var newFileCopies: [CopyItem] {
+        copies.filter { !$0.isOverwrite }
+    }
+
+    /// Returns a narrowed plan containing only brand-new copies (`!isOverwrite`) when the drive
+    /// itself is safe to write to (`preflightIssue == nil`) and at least one brand-new file can be
+    /// copied while held overwrites, moves, archives, and deletions wait for review.
+    public func additiveOnlyPlan() -> BackupSyncPlan? {
+        guard preflightIssue == nil else { return nil }
+        let newCopies = newFileCopies
+        guard !newCopies.isEmpty else { return nil }
+        var narrowed = self
+        narrowed.copies = newCopies
+        narrowed.moves = []
+        narrowed.archives = []
+        narrowed.staleTempFiles = []
+        narrowed.requiresBulkRemovalConfirmation = false
+        narrowed.totalBytesToCopy = newCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+        narrowed.additiveOnly = true
+        return narrowed
+    }
 
     /// Orphaned intact, non-trash camera captures present on the backup with no copy in the master session.
     public var backupOnlyCaptureArchives: [ArchiveItem] {
@@ -626,6 +714,14 @@ public struct BackupSyncResult: Sendable, Hashable {
     public var bulkRemovalBlocked: Bool = false
     public var backupOnlyBlocked: Bool = false
     public var confirmationBlocked: Bool = false
+    /// Files skipped because the destination didn't have enough space for the full plan (newer
+    /// captures that fit still copied).
+    public var spaceSkippedCount: Int = 0
+    public var spaceSkippedBytes: UInt64 = 0
+    /// Files skipped because their name or size wasn't valid on the destination filesystem (every
+    /// other file still copied).
+    public var incompatibleSkippedCount: Int = 0
+    public var incompatibleSkippedReasons: [String] = []
     public var archiveFolderURL: URL?
     public var errors: [String] = []
     /// Files skipped because they changed on the primary while being copied. Not errors (the next

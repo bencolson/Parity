@@ -248,7 +248,7 @@ enum CompanionSnapshotBuilder {
                 CompanionSnapshot.Issue(
                     title: "Safety Hold",
                     explanation: reasonLines.joined(separator: " "),
-                    consequence: "\(vol) isn’t being backed up until this is reviewed on \(macName). Safety Holds can never be approved from a phone.",
+                    consequence: "New captures still back up to \(vol); overwrites, moves, and removals wait for review on \(macName). Safety Holds can never be approved from a phone.",
                     stepsOnMac: steps,
                     examples: examples
                 )

@@ -827,14 +827,17 @@ struct BackupSafetyTests {
         #expect(planA.backupOnlyCaptureArchives.map(\.relativePath) == ["Capture/IMG_0502.CR3"])
         #expect(!planB.requiresBackupOnlyConfirmation)
 
-        // Single-destination execute holds the entire sync for DriveA (neither archives stray nor copies master).
+        // Single-destination execute holds removals/archives for DriveA while still copying the
+        // brand-new master capture so new frames aren't stranded behind a backup-only hold (#129).
         let blocked = BackupSyncer.execute(plan: planA, store: store, audit: nil)
         #expect(blocked.backupOnlyBlocked && !blocked.succeeded)
+        #expect(blocked.archivedCount == 0 && blocked.deletedCount == 0)
         #expect(fm.fileExists(atPath: strayURL.path))
-        #expect(!fm.fileExists(atPath: backupA.appendingPathComponent("Capture/IMG_0501.CR3").path))
+        #expect(fm.fileExists(atPath: backupA.appendingPathComponent("Capture/IMG_0501.CR3").path))
 
-        // Fanout holds DriveA while letting DriveB sync normally.
-        let fanout = BackupSyncer.executeFanout(plans: [planA, planB], store: store, audit: nil)
+        // Fanout keeps DriveA's backup-only capture untouched while letting DriveB sync normally.
+        let freshPlanA = BackupPlanner.plan(primarySession: session, destination: destA, store: store, policy: policy)
+        let fanout = BackupSyncer.executeFanout(plans: [freshPlanA, planB], store: store, audit: nil)
         let resA = try #require(fanout.first { $0.destination.id == destA.id })
         let resB = try #require(fanout.first { $0.destination.id == destB.id })
         #expect(resA.backupOnlyBlocked && !resA.succeeded)

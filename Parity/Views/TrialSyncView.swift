@@ -707,6 +707,8 @@ struct TrialSyncView: View {
         case .offlinePlaceholder: return "Online-only cloud placeholder"
         case .settling: return "Recently modified (waiting to settle)"
         case .symlink: return "Symbolic link (not followed)"
+        case .incompatiblePath: return "Filename or size not supported on backup drive"
+        case .insufficientSpace: return "Didn't fit in available drive space"
         }
     }
 }
