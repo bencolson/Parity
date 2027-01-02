@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Parity Squawk for iPhone &amp; iPad</title>
+<meta name="description" content="Companion app for Parity on macOS: monitor Capture One sessions, cards, backups, wrap reports, and alerts from iPhone or iPad.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="../assets/icon.png" type="image/png">
+<link rel="apple-touch-icon" href="../assets/icon.png">
+<!--
+  To redirect https://paritycapture.com/squawk to TestFlight (and later the App Store),
+  set REDIRECT_URL below and uncomment the meta refresh line:
+  <meta http-equiv="refresh" content="0;url=https://testflight.apple.com/join/YOUR_CODE">
+-->
+<script>
+(function () {
+  var REDIRECT_URL = "";
+  if (REDIRECT_URL) {
+    window.location.replace(REDIRECT_URL);
+  }
+})();
+</script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: #000;
+    color: #f5f5f7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    text-align: center;
+  }
+  main { max-width: 360px; }
+  img { width: 64px; height: 64px; border-radius: 14px; margin-bottom: 16px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 8px; letter-spacing: -0.02em; }
+  p { font-size: 15px; line-height: 1.5; color: #a1a1a6; margin: 0 0 20px; }
+  a.btn {
+    display: inline-block;
+    padding: 10px 18px;
+    border-radius: 999px;
+    background: #fff;
+    color: #000;
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+</style>
+</head>
+<body>
+  <main>
+    <img src="../assets/icon.png" alt="Parity">
+    <h1>Parity Squawk</h1>
+    <p>Companion app for Parity on macOS. The TestFlight beta link will be live here shortly.</p>
+    <a class="btn" href="https://paritycapture.com/">Visit paritycapture.com</a>
+  </main>
+</body>
+</html>
