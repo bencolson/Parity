@@ -338,8 +338,12 @@ enum CompanionSnapshotBuilder {
             return (.working, "Checking…", nil)
         }
 
-        if status.missingCount > 0 {
-            return (.behind, "\(Fmt.plural(status.missingCount, "frame")) not copied", nil)
+        if status.missingCount > 0 || status.fileMissingCount > 0 || status.fileOutOfDateCount > 0 {
+            var parts: [String] = []
+            if status.missingCount > 0 { parts.append("\(Fmt.plural(status.missingCount, "frame")) not copied") }
+            if status.fileMissingCount > 0 { parts.append("\(Fmt.plural(status.fileMissingCount, "other file")) missing") }
+            if status.fileOutOfDateCount > 0 { parts.append("\(Fmt.plural(status.fileOutOfDateCount, "other file")) out of date") }
+            return (.behind, parts.joined(separator: " · "), nil)
         }
 
         if status.checksumPendingCount > 0 {
