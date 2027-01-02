@@ -1230,7 +1230,7 @@ public enum BackupVerifier {
         let root = root.standardizedFileURL
         let rootParts = root.pathComponents
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
-                                                     options: [.skipsPackageDescendants]) else { return [] }
+                                                     options: []) else { return [] }
         let nowSecs = now.timeIntervalSince1970
         var out: [(String, URL, FileStamp)] = []
         for case let raw as URL in e {

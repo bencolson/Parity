@@ -580,7 +580,7 @@ public enum BackupPlanner {
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: scanKeys,
-            options: [.skipsPackageDescendants],
+            options: [],
             errorHandler: { url, error in
                 let std = url.standardizedFileURL
                 if std == root.standardizedFileURL || BackupVolumeCheck.mountedVolume(for: root) == nil {
@@ -862,7 +862,7 @@ public enum BackupPlanner {
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: scanKeys,
-            options: [.skipsPackageDescendants],
+            options: [],
             errorHandler: { url, error in
                 let std = url.standardizedFileURL
                 if std == root.standardizedFileURL || BackupVolumeCheck.mountedVolume(for: root) == nil {

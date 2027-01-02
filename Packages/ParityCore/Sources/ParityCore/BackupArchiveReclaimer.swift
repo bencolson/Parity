@@ -90,7 +90,7 @@ public enum BackupArchiveReclaimer {
         if let e = fm.enumerator(
             at: archiveRoot,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsPackageDescendants]
+            options: []
         ) {
             for case let rawURL as URL in e {
                 let rv = try? rawURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
@@ -302,7 +302,7 @@ public enum BackupArchiveReclaimer {
         guard let e = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsPackageDescendants]
+            options: []
         ) else {
             return (cr3Keys, mediaBySize)
         }
@@ -353,7 +353,7 @@ public enum BackupArchiveReclaimer {
         guard let e = fm.enumerator(
             at: archiveRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsPackageDescendants]
+            options: []
         ) else { return }
 
         var dirs: [(url: URL, depth: Int)] = []

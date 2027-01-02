@@ -2073,7 +2073,7 @@ public enum BackupSyncer {
         guard let e = fm.enumerator(
             at: backupRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsPackageDescendants]
+            options: []
         ) else { return }
 
         var dirs: [(url: URL, relPath: String, depth: Int)] = []
