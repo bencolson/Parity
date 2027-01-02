@@ -557,11 +557,19 @@ struct MenuPanel: View {
                             .symbolRenderingMode(.hierarchical)
                             .frame(width: 16)
                         VStack(alignment: .leading, spacing: 1) {
+                            let isClient = status.liveRole(in: model.settings.backupDestinations) == .client
                             HStack(spacing: 6) {
                                 Text(status.destination.volumeName)
                                     .font(.callout)
                                     .lineLimit(1)
-                                if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
+                                if isClient {
+                                    Text("Client Drive")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                } else if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
                                     Text("Sync")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
@@ -693,6 +701,37 @@ struct MenuPanel: View {
                                     .font(.caption2)
                                     .foregroundStyle(Color.secondary)
                                     .monospacedDigit()
+                            }
+                            if isClient, status.isConnected {
+                                if let handover = model.clientHandoverStatuses[status.destination.id] {
+                                    Button {
+                                        model.confirmClientDriveHandover(for: status.destination)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: handover.isReady ? "checkmark.seal.fill" : "exclamationmark.circle.fill")
+                                                .font(.caption2)
+                                            Text(handover.isReady
+                                                 ? "Ready to hand over · \(Fmt.time.string(from: handover.checkedAt))"
+                                                 : "Not ready to hand over (\(handover.blockers.count))")
+                                                .monospacedDigit()
+                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(handover.isReady ? Color.green : Color.orange)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Re-run final wrap handover check for \(status.destination.volumeName)")
+                                } else {
+                                    Button {
+                                        model.confirmClientDriveHandover(for: status.destination)
+                                    } label: {
+                                        Text(model.isCheckingClientHandover ? "Checking handover…" : "Confirm handover readiness…")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(model.isCheckingClientHandover || model.isSyncingBackups)
+                                    .help("Check checksums, previews, cleanliness, and regular backup before handing over")
+                                }
                             }
                         }
                         Spacer(minLength: 4)

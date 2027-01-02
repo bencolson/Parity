@@ -173,6 +173,9 @@ final class AppModel {
     var wrapReportExported = false
     /// Copy Wrap Report is refreshing backups (and checksums, if that's on) before copying.
     var isPreparingWrapNotes = false
+    /// Latest wrap handover confirmation per client drive ID; cleared whenever the session or drive changes.
+    var clientHandoverStatuses: [String: ClientDriveHandoverStatus] = [:]
+    var isCheckingClientHandover = false
 
     @ObservationIgnored var onOpenSettings: (() -> Void)?
     @ObservationIgnored var onOpenMissingReview: (() -> Void)?
@@ -926,6 +929,33 @@ final class AppModel {
         days = built.days
         requests = built.requests
         gaps = settings.detectDroppedFrames ? GapDetector.detect(project, gracePeriod: grace) : []
+        pruneStaleClientHandoverStatuses()
+    }
+
+    /// Clears any cached client-drive handover confirmation whose session/drive fingerprint has moved
+    /// or whose destination is no longer configured as a client drive.
+    private func pruneStaleClientHandoverStatuses() {
+        guard !clientHandoverStatuses.isEmpty else { return }
+        guard let project else {
+            clientHandoverStatuses = [:]
+            return
+        }
+        let clientIDs = Set(activeBackupDestinations.filter(\.isClientDrive).map(\.id))
+        let statusesByID = Dictionary(backupStatuses.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        for (id, existing) in clientHandoverStatuses {
+            guard clientIDs.contains(id), let status = statusesByID[id] else {
+                clientHandoverStatuses[id] = nil
+                continue
+            }
+            let currentFP = ClientDriveHandoverEvaluator.fingerprint(
+                primary: project,
+                sessionID: status.destination.primarySessionID,
+                clientStatus: status
+            )
+            if currentFP != existing.fingerprint {
+                clientHandoverStatuses[id] = nil
+            }
+        }
     }
 
     private func announceNewStubs(_ snapshot: ProjectSnapshot) {
@@ -1178,15 +1208,210 @@ final class AppModel {
         pendingBackupPlans = [:]
     }
 
+    func clientDriveEligibility(for dest: BackupDestination) -> ClientDriveEligibility {
+        ClientDrivePolicy.canNominateAsClient(dest, among: settings.backupDestinations)
+    }
+
+    func canModifyRegularBackup(_ dest: BackupDestination, actionDescription: String) -> (allowed: Bool, reason: String?) {
+        ClientDrivePolicy.canModifyRegularBackup(
+            dest,
+            actionDescription: actionDescription,
+            among: settings.backupDestinations
+        )
+    }
+
     func setBackupSyncMode(_ dest: BackupDestination, mode: BackupSyncMode) {
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+        if mode == .verifyOnly && dest.role == .regular {
+            let check = canModifyRegularBackup(dest, actionDescription: "switch to Verify Only")
+            if !check.allowed, let reason = check.reason {
+                Self.showBackupAlert("Regular Backup Required", reason)
+                return
+            }
+        }
         settings.backupDestinations[idx].syncMode = mode
+        if mode == .verifyOnly && settings.backupDestinations[idx].role == .client {
+            settings.backupDestinations[idx].role = .regular
+        }
         backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
         pendingBackupPlans[dest.id] = nil
         backupSyncResults[dest.id] = nil
+        clientHandoverStatuses[dest.id] = nil
         if mode == .sync {
             Task { await previewBackupSync() }
         }
+    }
+
+    func setBackupRole(_ dest: BackupDestination, role: BackupRole) {
+        guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+        guard settings.backupDestinations[idx].role != role else { return }
+
+        if role == .client {
+            let eligibility = clientDriveEligibility(for: dest)
+            if case .ineligible(let reason) = eligibility {
+                Self.showBackupAlert("Can’t Nominate as Client Drive", reason)
+                return
+            }
+            let depCheck = canModifyRegularBackup(dest, actionDescription: "convert to a client drive")
+            if !depCheck.allowed, let reason = depCheck.reason {
+                Self.showBackupAlert("Regular Backup Required", reason)
+                return
+            }
+            settings.backupDestinations[idx].role = .client
+            settings.backupDestinations[idx].syncMode = .sync
+        } else {
+            settings.backupDestinations[idx].role = .regular
+        }
+
+        let updated = settings.backupDestinations[idx]
+        backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
+        pendingBackupPlans[dest.id] = nil
+        backupSyncResults[dest.id] = nil
+        clientHandoverStatuses[dest.id] = nil
+
+        if role == .client {
+            let archivePath = updated.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
+            if FileManager.default.fileExists(atPath: archivePath) {
+                promptClientDriveArchiveCleanup(for: updated)
+            }
+        }
+        Task {
+            await refreshBackups(verifyHash: false)
+            await previewBackupSync()
+        }
+    }
+
+    /// When a drive nominated as a client drive already contains a `_Parity` archive folder, asks
+    /// before clearing it, listing what will go, how much space it frees, and any archived captures
+    /// that must stay because they have no verified copy elsewhere.
+    func promptClientDriveArchiveCleanup(for dest: BackupDestination) {
+        let primaryRoot = URL(fileURLWithPath: dest.primarySessionID, isDirectory: true)
+        let allDestinations = settings.backupDestinations
+        let store = self.store
+        Task {
+            let plan = await Task.detached(priority: .userInitiated) {
+                BackupArchiveReclaimer.planClientArchiveCleanup(
+                    primaryRoot: primaryRoot,
+                    destination: dest,
+                    allDestinations: allDestinations,
+                    store: store
+                )
+            }.value
+
+            let fmt = ByteCountFormatter()
+            fmt.countStyle = .file
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Clear _Parity Archive on \(dest.volumeName)?"
+
+            var lines: [String] = []
+            if plan.canReclaim {
+                let count = plan.entriesToRemove.count
+                let sizeText = fmt.string(fromByteCount: Int64(clamping: plan.reclaimableBytes))
+                lines.append("Client drives should not carry a _Parity folder. Clearing it will permanently remove \(count.formatted()) archived \(count == 1 ? "file" : "files") (including old versions, logs, and session database history), freeing \(sizeText).")
+            } else {
+                lines.append("\(dest.volumeName) still has a _Parity folder, and no files in it are eligible to delete right now.")
+            }
+            if plan.protectedCount > 0 {
+                let examples = plan.protectedPaths.prefix(5).joined(separator: "\n• ")
+                let extra = plan.protectedPaths.count > 5 ? "\n• (+\(plan.protectedPaths.count - 5) more)" : ""
+                lines.append("\(plan.protectedCount.formatted()) archived \(plan.protectedCount == 1 ? "capture has" : "captures have") no verified copy in the session or on a regular backup and will be kept:\n• \(examples)\(extra)\n\n\(dest.volumeName) won’t be shown as clean until those captures are resolved.")
+            }
+            alert.informativeText = lines.joined(separator: "\n\n")
+
+            if plan.canReclaim {
+                let clearBtn = alert.addButton(withTitle: "Clear _Parity Archive")
+                clearBtn.hasDestructiveAction = true
+                alert.addButton(withTitle: "Keep for Now")
+            } else {
+                alert.addButton(withTitle: "OK")
+            }
+
+            NSApp.activate(ignoringOtherApps: true)
+            guard plan.canReclaim, alert.runModal() == .alertFirstButtonReturn else { return }
+
+            let regulars = ClientDrivePolicy.qualifyingRegularBackups(for: dest, among: allDestinations)
+            let audit = AuditLog(directory: Self.supportDirectory)
+            let result = await Task.detached(priority: .userInitiated) {
+                BackupArchiveReclaimer.execute(plan: plan, audit: audit, store: store, regularBackups: regulars)
+            }.value
+
+            if !result.errors.isEmpty {
+                Self.showBackupAlert("Couldn’t Clear All of _Parity", result.errors.prefix(3).joined(separator: "\n"))
+            } else if result.skippedProtectedCount > 0 || result.skippedChangedCount > 0 {
+                let kept = result.skippedProtectedCount + result.skippedChangedCount
+                backupSyncNotice = "Cleared \(result.removedCount.formatted()) archived \(result.removedCount == 1 ? "file" : "files") on \(dest.volumeName) · \(kept.formatted()) kept for safety"
+                backupSyncNoticeIsWarning = true
+                backupSyncNoticeAt = Date()
+            } else {
+                let freed = fmt.string(fromByteCount: Int64(clamping: result.bytesFreed))
+                backupSyncNotice = "Cleared _Parity archive on \(dest.volumeName) (\(freed) freed)"
+                backupSyncNoticeIsWarning = false
+                backupSyncNoticeAt = Date()
+            }
+            clientHandoverStatuses[dest.id] = nil
+            await refreshBackups(verifyHash: false)
+            await previewBackupSync()
+        }
+    }
+
+    /// Runs the full wrap handover confirmation for a client drive (verifying checksums including
+    /// previews and caches first), stores the result for the menu and wrap report, and alerts if
+    /// anything still needs attention.
+    func confirmClientDriveHandover(for dest: BackupDestination, presentAlert: Bool = true) {
+        guard !isCheckingClientHandover, !isSyncingBackups else { return }
+        isCheckingClientHandover = true
+        Task {
+            defer { isCheckingClientHandover = false }
+            await prepareWrapBackups()
+            guard let status = await evaluateClientHandover(for: dest) else { return }
+            clientHandoverStatuses[dest.id] = status
+            if presentAlert {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                if status.isReady {
+                    alert.alertStyle = .informational
+                    alert.messageText = "\(dest.volumeName) Is Ready to Hand Over"
+                    alert.informativeText = "All session files, previews, and caches match and passed checksum verification, no _Parity or Trash folder is present, and the regular backup is up to date."
+                } else {
+                    alert.alertStyle = .warning
+                    alert.messageText = "\(dest.volumeName) Is Not Ready to Hand Over"
+                    alert.informativeText = status.blockers.map { "• \($0)" }.joined(separator: "\n")
+                }
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
+    }
+
+    private func evaluateClientHandover(for dest: BackupDestination) async -> ClientDriveHandoverStatus? {
+        guard dest.isClientDrive,
+              let project,
+              let session = project.sessions.first(where: { $0.id == dest.primarySessionID }),
+              let clientStatus = backupStatuses.first(where: { $0.id == dest.id }) else {
+            return nil
+        }
+        let allDestinations = settings.backupDestinations
+        let regularStatuses = Dictionary(
+            backupStatuses.filter { !$0.destination.isClientDrive }.map { ($0.id, $0) },
+            uniquingKeysWith: { _, b in b }
+        )
+        let basePolicy = backupSyncPolicy
+        let store = self.store
+        let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
+        return await Task.detached(priority: .userInitiated) {
+            ClientDriveHandoverEvaluator.evaluate(
+                primary: project,
+                primarySession: session,
+                destination: dest,
+                allDestinations: allDestinations,
+                clientStatus: clientStatus,
+                regularStatuses: regularStatuses,
+                basePolicy: basePolicy,
+                store: store,
+                openCaptureOneSessionURL: openC1
+            )
+        }.value
     }
 
     func hasBackupArchive(for dest: BackupDestination) -> Bool {
@@ -1221,6 +1446,7 @@ final class AppModel {
         }
         let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
         let dests = activeSyncDestinations
+        let allDestinations = settings.backupDestinations
         let policy = backupSyncPolicy
         let store = self.store
         let openC1 = rawCaptureOneSessionURL ?? c1Session?.url
@@ -1233,7 +1459,8 @@ final class AppModel {
                     destination: dest,
                     store: store,
                     policy: policy,
-                    openCaptureOneSessionURL: openC1
+                    openCaptureOneSessionURL: openC1,
+                    regularBackups: allDestinations
                 )
             }
         }.value
@@ -1313,6 +1540,7 @@ final class AppModel {
         guard !dests.isEmpty else { return }
 
         let sessionsByID = Dictionary(uniqueKeysWithValues: project.sessions.map { ($0.id, $0) })
+        let allDestinations = settings.backupDestinations
         let policy: BackupSyncPolicy = {
             var p = backupSyncPolicy
             p.backgroundThrottled = backgroundThrottled
@@ -1348,7 +1576,8 @@ final class AppModel {
                     destination: dest,
                     store: store,
                     policy: policy,
-                    openCaptureOneSessionURL: openC1
+                    openCaptureOneSessionURL: openC1,
+                    regularBackups: allDestinations
                 )
             }
 
@@ -1383,6 +1612,10 @@ final class AppModel {
             for p in planned where !runnable.contains(where: { $0.destination.id == p.destination.id }) {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = p.preflightIssue
+                if !p.deferredForRegularBackup.isEmpty {
+                    r.deferredForRegularBackupCount = p.deferredForRegularBackup.count
+                    r.waitingOnRegularBackups = p.waitingOnRegularBackups
+                }
                 let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
                 if hadUnmetApproval || (p.requiresConfirmation && validated[p.destination.id] == nil) {
                     r.confirmationBlocked = true
@@ -1480,6 +1713,8 @@ final class AppModel {
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
         let spaceSkipped = results.reduce(0) { $0 + $1.spaceSkippedCount }
         let incompatibleSkipped = results.reduce(0) { $0 + $1.incompatibleSkippedCount }
+        let deferredForRegular = results.reduce(0) { $0 + $1.deferredForRegularBackupCount }
+        let waitingRegularNames = Array(Set(results.flatMap(\.waitingOnRegularBackups))).sorted()
         let cleanupPostponed = results.contains(where: \.cleanupPostponed)
         let disconnected = results.contains(where: \.disconnected)
         let failingDrives = results.filter(\.driveFailing).map(\.destination.volumeName)
@@ -1537,7 +1772,7 @@ final class AppModel {
             backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")\(suffix)"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
-        } else if hadChanges || changedDuringCopy > 0 || cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0 {
+        } else if hadChanges || changedDuringCopy > 0 || cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0 || deferredForRegular > 0 {
             var parts: [String] = []
             if copied > repaired { parts.append("\((copied - repaired).formatted()) copied") }
             if repaired > 0 { parts.append("\(repaired.formatted()) damaged \(repaired == 1 ? "copy" : "copies") replaced") }
@@ -1549,9 +1784,13 @@ final class AppModel {
             if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
             if spaceSkipped > 0 { parts.append("\(spaceSkipped.formatted()) couldn't fit (low space)") }
             if incompatibleSkipped > 0 { parts.append("\(incompatibleSkipped.formatted()) skipped (incompatible filename)") }
+            if deferredForRegular > 0 {
+                let waiting = waitingRegularNames.isEmpty ? "regular backup" : waitingRegularNames.joined(separator: ", ")
+                parts.append("\(deferredForRegular.formatted()) waiting on \(waiting)")
+            }
             if cleanupPostponed { parts.append("cleanup postponed") }
             backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
-            backupSyncNoticeIsWarning = cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0
+            backupSyncNoticeIsWarning = cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0 || deferredForRegular > 0
             backupSyncNoticeAt = Date()
         } else if let blockingIssue = results.compactMap(\.preflightIssue).first(where: { $0 != .driveNotConnected }) {
             backupSyncNotice = blockingIssue.message
@@ -2491,10 +2730,16 @@ final class AppModel {
     }
 
     func removeBackupDestination(_ dest: BackupDestination) {
+        let check = canModifyRegularBackup(dest, actionDescription: "remove")
+        if !check.allowed, let reason = check.reason {
+            Self.showBackupAlert("Regular Backup Required", reason)
+            return
+        }
         settings.backupDestinations.removeAll { $0.id == dest.id }
         backupStatuses.removeAll { $0.id == dest.id }
         pendingBackupPlans[dest.id] = nil
         backupSyncResults[dest.id] = nil
+        clientHandoverStatuses[dest.id] = nil
         store?.removeBackupHashes(destinationID: dest.id)
         Task { await refreshBackups(verifyHash: false) }
     }
@@ -2538,6 +2783,7 @@ final class AppModel {
         backupSuggestions = []
         pendingBackupPlans = [:]
         backupSyncResults = [:]
+        clientHandoverStatuses = [:]
         AuditLog(directory: Self.supportDirectory).append(.init(
             action: "reset",
             note: "forgot \(destinations.count) backup destination\(destinations.count == 1 ? "" : "s") and the followed sessions; nothing on disk changed"
@@ -2572,6 +2818,11 @@ final class AppModel {
         }
         guard !isSyncingBackups else { return }
         await refreshBackups(verifyHash: settings.hashVerifyBackups && !isVerifyingBackups)
+        for dest in activeBackupDestinations where dest.isClientDrive {
+            if let status = await evaluateClientHandover(for: dest) {
+                clientHandoverStatuses[dest.id] = status
+            }
+        }
     }
 
     func copyWrapNotes() {
@@ -2589,6 +2840,7 @@ final class AppModel {
                 gaps: settings.detectDroppedFrames ? gaps : [],
                 resolutions: resolutions,
                 backups: backupStatuses,
+                clientHandoverStatuses: clientHandoverStatuses,
                 proxyGracePeriod: settings.proxyGracePeriod
             )
             NSPasteboard.general.clearContents()
@@ -2620,6 +2872,7 @@ final class AppModel {
                 gaps: settings.detectDroppedFrames ? gaps : [],
                 resolutions: resolutions,
                 backups: backupStatuses,
+                clientHandoverStatuses: clientHandoverStatuses,
                 proxyGracePeriod: settings.proxyGracePeriod
             )
             let panel = NSSavePanel()

@@ -176,6 +176,16 @@ public enum BackupSyncer {
                 note: "Skipped \(result.incompatibleSkippedCount) incompatible \(result.incompatibleSkippedCount == 1 ? "file" : "files"): \(inputPlan.incompatiblePaths.prefix(3).joined(separator: "; "))"
             ))
         }
+        if !inputPlan.deferredForRegularBackup.isEmpty {
+            result.deferredForRegularBackupCount = inputPlan.deferredForRegularBackup.count
+            result.waitingOnRegularBackups = inputPlan.waitingOnRegularBackups
+            let waiting = inputPlan.waitingOnRegularBackups.isEmpty ? "regular backup" : inputPlan.waitingOnRegularBackups.joined(separator: ", ")
+            audit?.append(.init(
+                action: "backup-warning",
+                destination: inputPlan.backupRoot.path,
+                note: "Held \(result.deferredForRegularBackupCount) client-drive \(result.deferredForRegularBackupCount == 1 ? "change" : "changes") until \(waiting) catches up"
+            ))
+        }
 
         // Backup copies rewritten with identical bytes but new dates (a Finder copy, a sync tool that
         // doesn't keep dates) only need their dates corrected, not a full copy plus an archived duplicate.
@@ -1252,7 +1262,8 @@ public enum BackupSyncer {
                     // The plan was made before the copies ran, which can take a while. If the file is back in
                     // the master session (restored from Trash, say), its backup copy isn't an orphan any more:
                     // keep it, and let the next sync plan decide what to do with it.
-                    if fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
+                    let isExcludedTrash = plan.policy.excludeSessionTrash && BackupExclusions.isSessionTrashPath(item.relativePath)
+                    if !isExcludedTrash && fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
                         result.keptReappearedCount += 1
                         audit?.append(.init(action: "backup-warning", destination: item.destinationURL.path,
                                             note: "Kept: back in the session since the sync was planned"))
@@ -1290,7 +1301,8 @@ public enum BackupSyncer {
                 pruneEmptyDirectories(
                     under: backupRoot,
                     primaryRoot: plan.primaryRoot,
-                    includeCaptureOneCaches: plan.policy.includeCaptureOneCaches
+                    includeCaptureOneCaches: plan.policy.includeCaptureOneCaches,
+                    excludeSessionTrash: plan.policy.excludeSessionTrash
                 )
             }
             shared.lock.lock()
@@ -2373,9 +2385,15 @@ public enum BackupSyncer {
         }
     }
 
-    /// Removes empty directories under `backupRoot` that no longer exist in `primaryRoot`,
+    /// Removes empty directories under `backupRoot` that no longer exist in `primaryRoot`
+    /// (or are excluded from the backup, such as session `Trash` on a client drive),
     /// never touching `_Parity`, third-party backup folders, or `backupRoot` itself.
-    private static func pruneEmptyDirectories(under backupRoot: URL, primaryRoot: URL, includeCaptureOneCaches: Bool = false) {
+    private static func pruneEmptyDirectories(
+        under backupRoot: URL,
+        primaryRoot: URL,
+        includeCaptureOneCaches: Bool = false,
+        excludeSessionTrash: Bool = false
+    ) {
         let fm = FileManager.default
         let rootParts = backupRoot.pathComponents
         let primaryTopLevelNames = Set(((try? fm.contentsOfDirectory(atPath: primaryRoot.path)) ?? []).map { $0.lowercased() })
@@ -2405,7 +2423,8 @@ public enum BackupSyncer {
         // recursive `removeItem` so a file created concurrently in the directory can never be deleted.
         for d in dirs.sorted(by: { $0.depth > $1.depth }) {
             let primaryCounterpart = primaryRoot.appendingPathComponent(d.relPath)
-            guard !fm.fileExists(atPath: primaryCounterpart.path) else { continue }
+            let excludedOnPrimary = excludeSessionTrash && BackupExclusions.isSessionTrashPath(d.relPath)
+            guard excludedOnPrimary || !fm.fileExists(atPath: primaryCounterpart.path) else { continue }
             _ = rmdir(d.url.path)
         }
     }

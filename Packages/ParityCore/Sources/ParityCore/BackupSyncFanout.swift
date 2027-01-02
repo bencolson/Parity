@@ -629,7 +629,26 @@ extension BackupSyncer {
                         bandwidthLimiter: sharedLimiter,
                         throttleProgress: throttleProgress, progress: progress
                     )
-                    : BackupSyncResult(destination: p.destination)
+                    : {
+                        var emptyRes = BackupSyncResult(destination: p.destination)
+                        if !p.spaceSkippedCopies.isEmpty {
+                            emptyRes.spaceSkippedCount = p.spaceSkippedCopies.count
+                            emptyRes.spaceSkippedBytes = p.spaceSkippedCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+                        }
+                        if !p.incompatiblePaths.isEmpty {
+                            emptyRes.incompatibleSkippedCount = p.incompatiblePaths.count
+                            emptyRes.incompatibleSkippedReasons = p.incompatiblePaths
+                        }
+                        if !p.deferredForRegularBackup.isEmpty {
+                            emptyRes.deferredForRegularBackupCount = p.deferredForRegularBackup.count
+                            emptyRes.waitingOnRegularBackups = p.waitingOnRegularBackups
+                        }
+                        return emptyRes
+                    }()
+            }
+            if res.deferredForRegularBackupCount == 0 && !p.deferredForRegularBackup.isEmpty {
+                res.deferredForRegularBackupCount = p.deferredForRegularBackup.count
+                res.waitingOnRegularBackups = p.waitingOnRegularBackups
             }
             res.datesCorrectedCount += datesCorrectedSnapshot[id] ?? 0
             res.writeSpeed = finish(fanoutSpeeds[id], store: store)

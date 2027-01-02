@@ -38,9 +38,13 @@ public struct ArchiveReclaimPlan: Sendable, Hashable {
     public var protectedCount: Int
     /// Total bytes of protected camera RAWs/videos kept in `_Parity`.
     public var protectedBytes: UInt64
+    /// Relative paths inside `_Parity` of every protected capture kept because it has no verified copy elsewhere.
+    public var protectedPaths: [String] = []
     /// Archived captures whose full content differed from the matching session copy (kept, since the
     /// session copy may be the damaged one).
     public var mismatchedCaptures: [String] = []
+    /// When true (client-drive cleanup), removes `Logs`, `Session Database History`, and `_Parity` itself once empty.
+    public var removeArchiveRootWhenEmpty: Bool = false
 
     public var reclaimableBytes: UInt64 {
         entriesToRemove.reduce(UInt64(0)) { $0 &+ $1.size }
@@ -86,7 +90,9 @@ public enum BackupArchiveReclaimer {
         destinationID: String,
         volumeName: String,
         targetBytesToFree: UInt64,
-        store: IndexStore?
+        store: IndexStore?,
+        includePreservedSubfolders: Bool = false,
+        regularBackups: [BackupDestination] = []
     ) -> ArchiveReclaimPlan {
         let fm = FileManager.default
         let archiveRoot = backupRoot.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).standardizedFileURL
@@ -95,11 +101,13 @@ public enum BackupArchiveReclaimer {
             return ArchiveReclaimPlan(
                 destinationID: destinationID, volumeName: volumeName, primaryRoot: primaryRoot, archiveRoot: archiveRoot,
                 targetBytesToFree: targetBytesToFree, entriesToRemove: [],
-                totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0
+                totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0,
+                removeArchiveRootWhenEmpty: includePreservedSubfolders
             )
         }
 
-        // 1. Enumerate candidate files inside `<backupRoot>/_Parity` excluding Logs & Session Database History.
+        // 1. Enumerate candidate files inside `<backupRoot>/_Parity` (excluding Logs & Session Database
+        //    History for regular rotation; including them when clearing `_Parity` for a client drive).
         let rootParts = archiveRoot.pathComponents
         var rawCandidates: [(url: URL, relPath: String, size: UInt64, archivedAt: Date, isCR3: Bool, isNonCR3Media: Bool)] = []
         if let e = fm.enumerator(
@@ -118,7 +126,7 @@ public enum BackupArchiveReclaimer {
                     continue
                 }
                 if rv?.isDirectory == true {
-                    if let first = relParts.first, preservedSubfolders.contains(first) {
+                    if !includePreservedSubfolders, let first = relParts.first, preservedSubfolders.contains(first) {
                         e.skipDescendants()
                     }
                     continue
@@ -129,12 +137,13 @@ public enum BackupArchiveReclaimer {
                 let mtime = rv?.contentModificationDate ?? .distantPast
                 let archivedAt = runTimestamp(from: relParts.first) ?? mtime
                 let ext = url.pathExtension.lowercased()
-                let isCR3 = ext == "cr3"
+                let isInPreserved = relParts.first.map { preservedSubfolders.contains($0) } ?? false
+                let isCR3 = !isInPreserved && ext == "cr3"
                 // Inside `_Parity/<timestamp>/<inner...>`, `Output/` holds rendered exports (TIFF/JPG)
                 // rather than camera captures; every other folder protects RAWs, videos, and camera stills.
                 let innerTopFolder = relParts.count >= 2 ? relParts[1].lowercased() : ""
                 let isOutputExport = innerTopFolder == "output"
-                let isNonCR3Media = !isCR3 && (
+                let isNonCR3Media = !isInPreserved && !isCR3 && (
                     CaptureFormats.isRawOrVideo(extension: ext)
                     || (!isOutputExport && CaptureFormats.stillCaptureExtensions.contains(ext))
                 )
@@ -146,7 +155,8 @@ public enum BackupArchiveReclaimer {
             return ArchiveReclaimPlan(
                 destinationID: destinationID, volumeName: volumeName, primaryRoot: primaryRoot, archiveRoot: archiveRoot,
                 targetBytesToFree: targetBytesToFree, entriesToRemove: [],
-                totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0
+                totalEligibleBytes: 0, protectedCount: 0, protectedBytes: 0,
+                removeArchiveRootWhenEmpty: includePreservedSubfolders
             )
         }
 
@@ -188,62 +198,77 @@ public enum BackupArchiveReclaimer {
             case contentMismatch
         }
 
+        func regularBackupVerifies(archivedHash: String) -> Bool {
+            guard let store, !regularBackups.isEmpty else { return false }
+            return regularBackups.contains { store.hasVerifiedHash(destinationID: $0.id, xxh64: archivedHash) }
+        }
+
         func matchArchivedCR3(archivedURL: URL, size: UInt64) -> MatchOutcome {
-            guard let ins = try? CR3Inspector.inspect(url: archivedURL, noCache: true),
-                  ins.health == .intact,
-                  let fk = ins.key?.description,
-                  let candidates = sessionCR3ByKey[fk], !candidates.isEmpty else {
+            guard let archivedHash = (try? XXHash64.hashFile(archivedURL, noCache: true))?.hex16 else {
                 return .noCopy
             }
-            guard let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16 else {
-                return .noCopy
-            }
-            let stored = storedCR3Checks[fk]
-            var sawSameSizeCandidate = false
-            for cand in candidates where cand.size == size {
-                sawSameSizeCandidate = true
-                guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: stored) else {
-                    continue
+            if let ins = try? CR3Inspector.inspect(url: archivedURL, noCache: true),
+               ins.health == .intact,
+               let fk = ins.key?.description,
+               let candidates = sessionCR3ByKey[fk], !candidates.isEmpty {
+                let stored = storedCR3Checks[fk]
+                var sawSameSizeCandidate = false
+                for cand in candidates where cand.size == size {
+                    sawSameSizeCandidate = true
+                    guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: stored) else {
+                        continue
+                    }
+                    if primaryHash == archivedHash { return .matched }
                 }
-                if primaryHash == archivedHash { return .matched }
+                if sawSameSizeCandidate { return .contentMismatch }
             }
-            return sawSameSizeCandidate ? .contentMismatch : .noCopy
+            return regularBackupVerifies(archivedHash: archivedHash) ? .matched : .noCopy
         }
 
         func matchArchivedMedia(archivedURL: URL, size: UInt64) -> MatchOutcome {
-            guard let candidates = sessionMediaBySize[size], !candidates.isEmpty else { return .noCopy }
-            guard let archivedQuick = BackupPlanner.quickHash(archivedURL, size: size) else { return .noCopy }
-            var quickMatched: [(url: URL, relPath: String)] = []
-            for cand in candidates {
-                let ph: UInt64?
-                if let cached = primaryQuickHashCache[cand.url] {
-                    ph = cached
-                } else {
-                    let computed = BackupPlanner.quickHash(cand.url, size: size)
-                    primaryQuickHashCache[cand.url] = computed
-                    ph = computed
+            if let candidates = sessionMediaBySize[size], !candidates.isEmpty,
+               let archivedQuick = BackupPlanner.quickHash(archivedURL, size: size) {
+                var quickMatched: [(url: URL, relPath: String)] = []
+                for cand in candidates {
+                    let ph: UInt64?
+                    if let cached = primaryQuickHashCache[cand.url] {
+                        ph = cached
+                    } else {
+                        let computed = BackupPlanner.quickHash(cand.url, size: size)
+                        primaryQuickHashCache[cand.url] = computed
+                        ph = computed
+                    }
+                    if ph == archivedQuick { quickMatched.append(cand) }
                 }
-                if ph == archivedQuick { quickMatched.append(cand) }
-            }
-            guard !quickMatched.isEmpty else { return .noCopy }
-            guard let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16 else {
-                return .noCopy
-            }
-            var comparedAny = false
-            for cand in quickMatched {
-                guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: storedFileChecks[cand.relPath]) else {
-                    continue
+                if !quickMatched.isEmpty {
+                    guard let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16 else {
+                        return .noCopy
+                    }
+                    var comparedAny = false
+                    for cand in quickMatched {
+                        guard let primaryHash = fullHashOfPrimary(url: cand.url, storedRecord: storedFileChecks[cand.relPath]) else {
+                            continue
+                        }
+                        comparedAny = true
+                        if primaryHash == archivedHash { return .matched }
+                    }
+                    if comparedAny { return .contentMismatch }
+                    return regularBackupVerifies(archivedHash: archivedHash) ? .matched : .noCopy
                 }
-                comparedAny = true
-                if primaryHash == archivedHash { return .matched }
             }
-            return comparedAny ? .contentMismatch : .noCopy
+            if !regularBackups.isEmpty,
+               let archivedHash = try? XXHash64.hashFile(archivedURL, noCache: true).hex16,
+               regularBackupVerifies(archivedHash: archivedHash) {
+                return .matched
+            }
+            return .noCopy
         }
 
         // 3. Classify each candidate and sort oldest-first.
         var eligible: [ArchiveReclaimPlan.Entry] = []
         var protectedCount = 0
         var protectedBytes: UInt64 = 0
+        var protectedPaths: [String] = []
         var mismatchedCaptures: [String] = []
 
         let sorted = rawCandidates.sorted {
@@ -281,6 +306,7 @@ public enum BackupArchiveReclaimer {
             if isProtected {
                 protectedCount += 1
                 protectedBytes &+= c.size
+                protectedPaths.append(c.relPath)
             } else {
                 eligible.append(ArchiveReclaimPlan.Entry(
                     url: c.url, relativePath: c.relPath, size: c.size,
@@ -311,7 +337,34 @@ public enum BackupArchiveReclaimer {
             totalEligibleBytes: totalEligibleBytes,
             protectedCount: protectedCount,
             protectedBytes: protectedBytes,
-            mismatchedCaptures: mismatchedCaptures
+            protectedPaths: protectedPaths,
+            mismatchedCaptures: mismatchedCaptures,
+            removeArchiveRootWhenEmpty: includePreservedSubfolders
+        )
+    }
+
+    /// Plans clearing an entire `_Parity` folder (including `Logs` and `Session Database History`)
+    /// when nominating a backup drive as a client drive. Any archived camera capture with no
+    /// verified copy in the master session or on a qualifying regular backup is kept and listed.
+    public static func planClientArchiveCleanup(
+        primaryRoot: URL,
+        destination: BackupDestination,
+        allDestinations: [BackupDestination],
+        store: IndexStore?,
+        isSameDrive: (URL, URL) -> Bool = BackupDiscovery.isOnSameDrive
+    ) -> ArchiveReclaimPlan {
+        let regulars = ClientDrivePolicy.qualifyingRegularBackups(
+            for: destination, among: allDestinations, isSameDrive: isSameDrive
+        )
+        return plan(
+            primaryRoot: primaryRoot,
+            backupRoot: destination.backupURL,
+            destinationID: destination.id,
+            volumeName: destination.volumeName,
+            targetBytesToFree: 0,
+            store: store,
+            includePreservedSubfolders: true,
+            regularBackups: regulars
         )
     }
 
@@ -323,7 +376,12 @@ public enum BackupArchiveReclaimer {
     /// So every approved file is checked again (including full-content checksums read off disk)
     /// against the disk as it is now. Only files that were approved and still pass, at the same size,
     /// are deleted: never more than was confirmed, and nothing that has become protected since.
-    public static func execute(plan: ArchiveReclaimPlan, audit: AuditLog?, store: IndexStore? = nil) -> ArchiveReclaimResult {
+    public static func execute(
+        plan: ArchiveReclaimPlan,
+        audit: AuditLog?,
+        store: IndexStore? = nil,
+        regularBackups: [BackupDestination] = []
+    ) -> ArchiveReclaimResult {
         let fm = FileManager.default
         var result = ArchiveReclaimResult(skippedProtectedCount: plan.protectedCount)
 
@@ -333,7 +391,9 @@ public enum BackupArchiveReclaimer {
             destinationID: plan.destinationID,
             volumeName: plan.volumeName,
             targetBytesToFree: 0, // every eligible file, not just the oldest few
-            store: store
+            store: store,
+            includePreservedSubfolders: plan.removeArchiveRootWhenEmpty,
+            regularBackups: regularBackups
         )
         result.mismatchedCaptures = current.mismatchedCaptures
         for mismatch in current.mismatchedCaptures {
@@ -374,7 +434,10 @@ public enum BackupArchiveReclaimer {
             }
         }
 
-        pruneEmptyArchiveDirectories(under: plan.archiveRoot)
+        pruneEmptyArchiveDirectories(under: plan.archiveRoot, includePreserved: plan.removeArchiveRootWhenEmpty)
+        if plan.removeArchiveRootWhenEmpty {
+            _ = rmdir(plan.archiveRoot.path)
+        }
         return result
     }
 
@@ -451,7 +514,7 @@ public enum BackupArchiveReclaimer {
         return (cr3ByKey, mediaBySize)
     }
 
-    private static func pruneEmptyArchiveDirectories(under archiveRoot: URL) {
+    private static func pruneEmptyArchiveDirectories(under archiveRoot: URL, includePreserved: Bool = false) {
         let fm = FileManager.default
         let rootParts = archiveRoot.pathComponents
         guard let e = fm.enumerator(
@@ -468,7 +531,7 @@ public enum BackupArchiveReclaimer {
             let parts = url.pathComponents
             guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
             let relParts = Array(parts.dropFirst(rootParts.count))
-            if let first = relParts.first, preservedSubfolders.contains(first) {
+            if !includePreserved, let first = relParts.first, preservedSubfolders.contains(first) {
                 e.skipDescendants()
                 continue
             }

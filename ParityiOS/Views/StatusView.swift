@@ -356,16 +356,21 @@ private struct BackupRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(backup.volumeName).font(.inter(16, .medium)).foregroundStyle(Theme.text)
-                    Text(backup.mode == .sync ? "Sync" : "Verify Only")
+                    Text(backup.isClientDrive ? "Client Drive" : (backup.mode == .sync ? "Sync" : "Verify Only"))
                         .font(.inter(11, .medium))
-                        .foregroundStyle(Theme.textDim)
+                        .foregroundStyle(backup.isClientDrive ? Theme.info : Theme.textDim)
                         .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Theme.surface2, in: Capsule())
+                        .background(backup.isClientDrive ? Theme.info.opacity(0.16) : Theme.surface2, in: Capsule())
                 }
                 Text(backup.detail)
                     .font(.inter(13))
                     .foregroundStyle(backup.health == .held || backup.health == .problem ? Theme.color(backup.health.tone) : Theme.textDim)
                     .fixedSize(horizontal: false, vertical: true)
+                if let ready = backup.clientHandoverReady {
+                    Text(ready ? "Ready to hand over" : "Not ready to hand over")
+                        .font(.inter(12, .medium))
+                        .foregroundStyle(ready ? Theme.ok : Theme.warning)
+                }
                 if backup.isOnSessionDrive {
                     Text("Same drive as the session").font(.inter(12, .medium)).foregroundStyle(Theme.warning)
                 }

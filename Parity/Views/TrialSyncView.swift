@@ -24,6 +24,7 @@ struct TrialSyncView: View {
             case overwrite
             case move(caseOnly: Bool)
             case archive(delete: Bool, backupOnly: Bool)
+            case deferredForRegularBackup(BackupSyncPlan.DeferredClientChange.Kind)
             case skipped(BackupSyncPlan.SkipReason)
         }
 
@@ -40,10 +41,11 @@ struct TrialSyncView: View {
         var sortOrder: Int {
             switch kind {
             case .archive(_, let backupOnly): return backupOnly ? 0 : 1
-            case .overwrite: return 2
-            case .move: return 3
-            case .copy: return 4
-            case .skipped: return 5
+            case .deferredForRegularBackup: return 2
+            case .overwrite: return 3
+            case .move: return 4
+            case .copy: return 5
+            case .skipped: return 6
             }
         }
     }
@@ -168,10 +170,18 @@ struct TrialSyncView: View {
     private func summaryHeader(_ plan: BackupSyncPlan) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "externaldrive.fill")
+                Image(systemName: plan.destination.isClientDrive ? "shippingbox.fill" : "externaldrive.fill")
                     .foregroundStyle(plan.preflightIssue != nil || plan.requiresBackupOnlyConfirmation ? Color.red : plan.requiresConfirmation ? Color.orange : Color.accentColor)
                 Text(plan.destination.volumeName)
                     .font(.headline)
+                if plan.destination.isClientDrive {
+                    Text("Client Drive")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
                 Text(plan.volumeProfile.filesystemType.uppercased())
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -230,6 +240,19 @@ struct TrialSyncView: View {
             // Preflight error banner
             if let issue = plan.preflightIssue {
                 calloutBanner(symbol: "xmark.octagon.fill", tint: .red, text: issue.message)
+            }
+
+            // Client-drive changes waiting on regular backup
+            if !plan.deferredForRegularBackup.isEmpty {
+                let waiting = plan.waitingOnRegularBackups.isEmpty
+                    ? "the regular backup"
+                    : plan.waitingOnRegularBackups.joined(separator: ", ")
+                let count = plan.deferredForRegularBackup.count
+                calloutBanner(
+                    symbol: "clock.badge.exclamationmark",
+                    tint: .orange,
+                    text: "Waiting on \(waiting) to catch up before removing or replacing \(count.formatted()) \(count == 1 ? "file" : "files") on this client drive. New files will still copy."
+                )
             }
 
             // Hold reasons (backup-only, bulk removal, substantial changes)
@@ -391,7 +414,7 @@ struct TrialSyncView: View {
     private func countFor(_ filter: Filter, in plan: BackupSyncPlan) -> Int {
         switch filter {
         case .all:
-            return plan.copies.count + plan.moves.count + plan.archives.count + plan.skipped.count
+            return plan.copies.count + plan.moves.count + plan.archives.count + plan.skipped.count + plan.deferredForRegularBackup.count
         case .copies:
             return plan.copies.filter { !$0.isOverwrite }.count
         case .overwrites:
@@ -401,7 +424,7 @@ struct TrialSyncView: View {
         case .archives:
             return plan.archives.count
         case .skipped:
-            return plan.skipped.count
+            return plan.skipped.count + plan.deferredForRegularBackup.count
         }
     }
 
@@ -482,6 +505,8 @@ struct TrialSyncView: View {
                     return ("Backup-Only CR3", "exclamationmark.triangle.fill", .red)
                 }
                 return (delete ? "Delete" : "Archive", delete ? "trash.fill" : "archivebox.fill", .orange)
+            case .deferredForRegularBackup(let kind):
+                return (kind == .removal ? "Waiting (Delete)" : "Waiting (Replace)", "clock.fill", .orange)
             case .skipped:
                 return ("Skipped", "minus.circle.fill", .secondary)
             }
@@ -677,6 +702,23 @@ struct TrialSyncView: View {
                 bytesRemaining: nil,
                 sourceURL: item.sourceURL,
                 destinationURL: item.fromDestinationURL
+            ))
+        }
+
+        for item in plan.deferredForRegularBackup {
+            let waiting = plan.waitingOnRegularBackups.isEmpty
+                ? "regular backup"
+                : plan.waitingOnRegularBackups.joined(separator: ", ")
+            rows.append(OperationRow(
+                id: "deferred|\(item.relativePath)|\(item.kind.rawValue)",
+                kind: .deferredForRegularBackup(item.kind),
+                filter: .skipped,
+                displayPath: item.relativePath,
+                detail: "Waiting for \(waiting) to record a verified copy before \(item.kind == .removal ? "removing" : "replacing")",
+                size: item.size,
+                bytesRemaining: nil,
+                sourceURL: nil,
+                destinationURL: plan.backupRoot.appendingPathComponent(item.relativePath)
             ))
         }
 

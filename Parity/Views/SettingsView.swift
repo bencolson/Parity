@@ -81,58 +81,97 @@ struct BackupSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(settings.backupDestinations) { dest in
-                    HStack(spacing: 8) {
-                        Image(systemName: "externaldrive")
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(dest.volumeName)
-                            Text(dest.backupURL.path)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if model.backupStatuses.first(where: { $0.id == dest.id })?.isWholeDrive == true {
-                                Text("This is the whole drive. Remove it and add the drive again to use a folder for this session.")
+                    let eligibility = model.clientDriveEligibility(for: dest)
+                    let removeCheck = model.canModifyRegularBackup(dest, actionDescription: "remove")
+                    let convertCheck = model.canModifyRegularBackup(dest, actionDescription: "convert to a client drive")
+                    let toggleDisabled = !dest.isClientDrive && (!eligibility.isEligible || !convertCheck.allowed)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: dest.isClientDrive ? "shippingbox" : "externaldrive")
+                                .foregroundStyle(dest.isClientDrive ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text(dest.volumeName)
+                                    if dest.isClientDrive {
+                                        Text("Client Drive")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                Text(dest.backupURL.path)
                                     .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            if model.backupStatuses.first(where: { $0.id == dest.id })?.isOnSessionDrive == true {
-                                Text("On the same drive as the session. It won’t protect against that drive failing or being lost.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Picker("", selection: Binding(
-                            get: { dest.syncMode },
-                            set: { model.setBackupSyncMode(dest, mode: $0) }
-                        )) {
-                            Text("Verify Only").tag(BackupSyncMode.verifyOnly)
-                            Text("Sync").tag(BackupSyncMode.sync)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .frame(width: 108)
-                        if model.hasBackupArchive(for: dest) {
-                            Button {
-                                model.revealBackupArchive(for: dest)
-                            } label: {
-                                Image(systemName: "archivebox")
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if model.backupStatuses.first(where: { $0.id == dest.id })?.isWholeDrive == true {
+                                    Text("This is the whole drive. Remove it and add the drive again to use a folder for this session.")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if model.backupStatuses.first(where: { $0.id == dest.id })?.isOnSessionDrive == true {
+                                    Text("On the same drive as the session. It won’t protect against that drive failing or being lost.")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Picker("", selection: Binding(
+                                get: { dest.syncMode },
+                                set: { model.setBackupSyncMode(dest, mode: $0) }
+                            )) {
+                                Text("Verify Only").tag(BackupSyncMode.verifyOnly)
+                                Text("Sync").tag(BackupSyncMode.sync)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 108)
+                            .disabled(dest.isClientDrive)
+                            if model.hasBackupArchive(for: dest) {
+                                Button {
+                                    model.revealBackupArchive(for: dest)
+                                } label: {
+                                    Image(systemName: "archivebox")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Reveal _Parity Archive in Finder")
+                            }
+                            Button {
+                                model.removeBackupDestination(dest)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                                    .foregroundStyle(removeCheck.allowed ? Color.secondary : Color.secondary.opacity(0.35))
                             }
                             .buttonStyle(.borderless)
-                            .help("Reveal _Parity Archive in Finder")
+                            .disabled(!removeCheck.allowed)
+                            .help(removeCheck.reason ?? "Remove Backup")
                         }
-                        Button {
-                            model.removeBackupDestination(dest)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                                .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Toggle("Client Drive", isOn: Binding(
+                                get: { dest.isClientDrive },
+                                set: { model.setBackupRole(dest, role: $0 ? .client : .regular) }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                            .disabled(toggleDisabled)
+                            if dest.isClientDrive {
+                                Text("Clean deliverable copy — no _Parity archive, previews included, Trash excluded.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if let reason = eligibility.reason ?? convertCheck.reason {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
-                        .buttonStyle(.borderless)
-                        .help("Remove Backup")
+                        .padding(.leading, 22)
                     }
                 }
                 if let session = model.activeSession {

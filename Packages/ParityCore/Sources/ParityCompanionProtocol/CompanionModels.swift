@@ -145,12 +145,17 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
         public var lastVerifiedAt: Date?
         /// Stored on the same drive as the session, so it won't survive that drive failing.
         public var isOnSessionDrive: Bool
+        /// True when nominated as a clean client deliverable drive (no `_Parity` archive, previews included).
+        public var isClientDrive: Bool = false
+        /// Set when a wrap handover confirmation has been run for this client drive (`true` = ready).
+        public var clientHandoverReady: Bool? = nil
         /// Why this backup has stopped or needs attention, and how to sort it out on the Mac.
         public var issue: Issue?
 
         public init(
             id: String, volumeName: String, mode: BackupMode, health: BackupHealth, detail: String,
-            freeBytes: Int64? = nil, capacityBytes: Int64? = nil, lastVerifiedAt: Date? = nil, isOnSessionDrive: Bool = false,
+            freeBytes: Int64? = nil, capacityBytes: Int64? = nil, lastVerifiedAt: Date? = nil,
+            isOnSessionDrive: Bool = false, isClientDrive: Bool = false, clientHandoverReady: Bool? = nil,
             issue: Issue? = nil
         ) {
             self.id = id
@@ -162,7 +167,30 @@ public struct CompanionSnapshot: Codable, Sendable, Hashable {
             self.capacityBytes = capacityBytes
             self.lastVerifiedAt = lastVerifiedAt
             self.isOnSessionDrive = isOnSessionDrive
+            self.isClientDrive = isClientDrive
+            self.clientHandoverReady = clientHandoverReady
             self.issue = issue
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, volumeName, mode, health, detail, freeBytes, capacityBytes, lastVerifiedAt
+            case isOnSessionDrive, isClientDrive, clientHandoverReady, issue
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            volumeName = try c.decode(String.self, forKey: .volumeName)
+            mode = try c.decode(BackupMode.self, forKey: .mode)
+            health = try c.decode(BackupHealth.self, forKey: .health)
+            detail = try c.decode(String.self, forKey: .detail)
+            freeBytes = try c.decodeIfPresent(Int64.self, forKey: .freeBytes)
+            capacityBytes = try c.decodeIfPresent(Int64.self, forKey: .capacityBytes)
+            lastVerifiedAt = try c.decodeIfPresent(Date.self, forKey: .lastVerifiedAt)
+            isOnSessionDrive = try c.decodeIfPresent(Bool.self, forKey: .isOnSessionDrive) ?? false
+            isClientDrive = try c.decodeIfPresent(Bool.self, forKey: .isClientDrive) ?? false
+            clientHandoverReady = try c.decodeIfPresent(Bool.self, forKey: .clientHandoverReady)
+            issue = try c.decodeIfPresent(Issue.self, forKey: .issue)
         }
 
         /// Fraction of the drive in use, when its size is known.
