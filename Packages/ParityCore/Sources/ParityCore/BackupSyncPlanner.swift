@@ -31,13 +31,16 @@ public enum BackupPlanner {
         primarySession: SessionRef,
         destination: BackupDestination,
         store: IndexStore?,
-        policy: BackupSyncPolicy = BackupSyncPolicy(),
+        policy inputPolicy: BackupSyncPolicy = BackupSyncPolicy(),
         openCaptureOneSessionURL: URL? = nil,
         allowCreateDestinationRoot: Bool = false,
         destinationProfileOverride: BackupVolumeProfile? = nil,
         availableDestinationBytesOverride: UInt64? = nil,
+        regularBackups: [BackupDestination] = [],
+        isSameDrive: ((URL, URL) -> Bool)? = nil,
         now: Date = Date()
     ) -> BackupSyncPlan {
+        let policy = inputPolicy.effectivePolicy(for: destination)
         let fm = FileManager.default
         let primaryRoot = primarySession.url.standardizedFileURL.resolvingSymlinksInPath()
         let rawBackupRoot = destination.backupURL.standardizedFileURL
@@ -483,6 +486,106 @@ public enum BackupPlanner {
         moves.sort { $0.toRelativePath < $1.toRelativePath }
         archives.sort { $0.relativePath < $1.relativePath }
 
+        // Client-drive safety guard: before removing or replacing any file on a client drive
+        // (other than regenerable Capture One caches or backup-only captures handled by Safety Hold),
+        // confirm a qualifying regular Sync backup already has a recorded, checksum-verified copy
+        // of the version about to be removed or replaced. Uncovered changes wait; new files still copy.
+        var deferredForRegularBackup: [BackupSyncPlan.DeferredClientChange] = []
+        var waitingOnRegularBackups: [String] = []
+        if destination.isClientDrive {
+            let sameDriveCheck = isSameDrive ?? BackupDiscovery.isOnSameDrive
+            let qualifyingRegulars = ClientDrivePolicy.qualifyingRegularBackups(
+                for: destination, among: regularBackups, isSameDrive: sameDriveCheck
+            )
+            var keptCopies: [BackupSyncPlan.CopyItem] = []
+            keptCopies.reserveCapacity(copies.count)
+            for c in copies {
+                guard c.isOverwrite, !c.isRepair, !c.replacesBackupOnlyCapture,
+                      !BackupExclusions.isCaptureOneCachePath(c.relativePath) else {
+                    keptCopies.append(c)
+                    continue
+                }
+                let existingDst = dstEntries[canonicalKey(c.relativePath)]
+                let covered: Bool
+                if c.isSQLiteSessionDB {
+                    covered = ClientDrivePolicy.regularBackupHasSessionDB(
+                        relativePath: c.relativePath,
+                        clientDBMtime: existingDst?.mtime ?? 0,
+                        tolerance: effectiveTolerance,
+                        regularBackups: qualifyingRegulars,
+                        store: store
+                    )
+                } else {
+                    covered = ClientDrivePolicy.regularBackupHasVerifiedCopy(
+                        ofClientFileAt: c.destinationURL,
+                        relativePath: c.relativePath,
+                        size: existingDst?.size ?? 0,
+                        frameKey: c.frameKey,
+                        clientDestinationID: destination.id,
+                        regularBackups: qualifyingRegulars,
+                        store: store
+                    )
+                }
+                if covered {
+                    keptCopies.append(c)
+                } else {
+                    deferredForRegularBackup.append(.init(
+                        relativePath: c.relativePath, kind: .replacement, size: existingDst?.size ?? c.sourceSize
+                    ))
+                }
+            }
+            copies = keptCopies
+
+            var keptArchives: [BackupSyncPlan.ArchiveItem] = []
+            keptArchives.reserveCapacity(archives.count)
+            for a in archives {
+                guard !a.isBackupOnlyCapture,
+                      !BackupExclusions.isCaptureOneCachePath(a.relativePath) else {
+                    keptArchives.append(a)
+                    continue
+                }
+                let existingDst = dstEntries[canonicalKey(a.relativePath)]
+                let covered: Bool
+                if a.relativePath.lowercased().hasSuffix(".cosessiondb") {
+                    covered = ClientDrivePolicy.regularBackupHasSessionDB(
+                        relativePath: a.relativePath,
+                        clientDBMtime: existingDst?.mtime ?? 0,
+                        tolerance: effectiveTolerance,
+                        regularBackups: qualifyingRegulars,
+                        store: store
+                    )
+                } else {
+                    covered = ClientDrivePolicy.regularBackupHasVerifiedCopy(
+                        ofClientFileAt: a.destinationURL,
+                        relativePath: a.relativePath,
+                        size: a.size,
+                        frameKey: a.frameKey,
+                        clientDestinationID: destination.id,
+                        regularBackups: qualifyingRegulars,
+                        store: store
+                    )
+                }
+                if covered {
+                    keptArchives.append(a)
+                } else {
+                    deferredForRegularBackup.append(.init(
+                        relativePath: a.relativePath, kind: .removal, size: a.size
+                    ))
+                }
+            }
+            archives = keptArchives
+
+            if !deferredForRegularBackup.isEmpty {
+                let names = qualifyingRegulars.map(\.volumeName)
+                waitingOnRegularBackups = names.isEmpty
+                    ? regularBackups.filter { $0.primarySessionID == destination.primarySessionID && $0.role == .regular && $0.id != destination.id }.map(\.volumeName)
+                    : names
+                let waitingLabel = waitingOnRegularBackups.isEmpty ? "the regular backup" : waitingOnRegularBackups.joined(separator: ", ")
+                let count = deferredForRegularBackup.count
+                preflightWarnings.append("Waiting for \(waitingLabel) to catch up before removing or replacing \(count.formatted()) \(count == 1 ? "file" : "files") on \(destination.volumeName). New files will still copy.")
+            }
+        }
+
         // Keep only stale temp files that do NOT belong to an active resumable copy.
         let staleToClean = staleTemps.filter { !activePartialPaths.contains($0.standardizedFileURL.path) }
 
@@ -587,6 +690,13 @@ public enum BackupPlanner {
         )
         plan.incompatiblePaths = sortedIncompatible
         plan.spaceSkippedCopies = spaceSkippedCopies
+        plan.deferredForRegularBackup = deferredForRegularBackup
+        plan.waitingOnRegularBackups = waitingOnRegularBackups
+        if policy.excludeSessionTrash && dstExists {
+            plan.hasExcludedTrashDirectory = fm.fileExists(
+                atPath: backupRoot.appendingPathComponent("Trash", isDirectory: true).path
+            )
+        }
         return plan
     }
 
@@ -661,7 +771,16 @@ public enum BackupPlanner {
                 continue
             }
             if rv?.isDirectory == true {
-                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: policy.includeCaptureOneCaches) {
+                if policy.excludeSessionTrash && BackupExclusions.isSessionTrash(relativeComponents: relParts) {
+                    // Collect intact CR3 keys from Trash so frames intentionally moved to Trash are
+                    // removed cleanly from the client drive instead of being flagged as backup-only.
+                    collectIntactCR3Keys(in: url, store: store, into: &skippedPrimaryFrameKeys)
+                    e.skipDescendants()
+                } else if BackupExclusions.shouldSkipDirectory(
+                    relativeComponents: relParts,
+                    includeCaptureOneCaches: policy.includeCaptureOneCaches,
+                    excludeSessionTrash: policy.excludeSessionTrash
+                ) {
                     e.skipDescendants()
                 }
                 continue
@@ -817,6 +936,39 @@ public enum BackupPlanner {
         unreadablePrefixes.append(contentsOf: localUnreadableRelPaths.map(canonicalKey))
         warnings.append(contentsOf: localWarnings)
         return fatalReadError
+    }
+
+    /// Inspects intact CR3s inside a skipped `Trash` directory so their FrameKeys remain known to
+    /// backup-only detection on client drives (a trashed frame is intentionally excluded, not backup-only).
+    private static func collectIntactCR3Keys(in dir: URL, store: IndexStore?, into keys: inout Set<String>) {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
+            options: []
+        ) else { return }
+        for case let rawURL as URL in e {
+            let rv = try? rawURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+            if rv?.isSymbolicLink == true {
+                if rv?.isDirectory == true { e.skipDescendants() }
+                continue
+            }
+            guard rv?.isRegularFile == true else { continue }
+            guard rawURL.pathExtension.lowercased() == "cr3" else { continue }
+            let url = rawURL.standardizedFileURL
+            let size = UInt64(max(0, rv?.fileSize ?? 0))
+            let mtime = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            if let cached = store?.cachedInspection(path: url.path, size: size, mtime: mtime),
+               cached.header != .crxpStub, cached.health == .intact, let fk = cached.key?.description {
+                keys.insert(fk)
+            } else if let ins = try? CR3Inspector.inspect(url: url),
+                      ins.health == .intact, let fk = ins.key?.description {
+                keys.insert(fk)
+                if ins.header != .crxpStub {
+                    store?.storeInspections([(url.path, size, mtime, ins)])
+                }
+            }
+        }
     }
 
     private struct PendingCR3: Sendable {

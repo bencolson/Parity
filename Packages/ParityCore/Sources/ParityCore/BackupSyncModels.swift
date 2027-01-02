@@ -30,12 +30,47 @@ public enum BackupExclusions {
         "_Archive", "_ChronoSync", "ChronoSync", "_Backup",
     ]
 
+    /// True if `relativeComponents` refers to Capture One's top-level session `Trash` folder or a path inside it.
+    public static func isSessionTrash(relativeComponents: [String]) -> Bool {
+        guard let first = relativeComponents.first else { return false }
+        return first.caseInsensitiveCompare("Trash") == .orderedSame
+    }
+
+    /// True if `relativePath` is the session `Trash` folder or inside it.
+    public static func isSessionTrashPath(_ relativePath: String) -> Bool {
+        isSessionTrash(relativeComponents: relativePath.split(separator: "/").map(String.init))
+    }
+
+    /// True if `relativeComponents` is a `CaptureOne/Cache` folder or a file inside it.
+    public static func isCaptureOneCache(relativeComponents: [String]) -> Bool {
+        guard relativeComponents.count >= 2 else { return false }
+        for i in 1..<relativeComponents.count {
+            if relativeComponents[i] == "Cache" && relativeComponents[i - 1] == "CaptureOne" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True if `relativePath` lies under any `CaptureOne/Cache` folder.
+    public static func isCaptureOneCachePath(_ relativePath: String) -> Bool {
+        isCaptureOneCache(relativeComponents: relativePath.split(separator: "/").map(String.init))
+    }
+
     /// True if a directory at `relativeComponents` inside a session should be skipped entirely.
     /// By default skips `CaptureOne/Cache` (`.cop`/`.cot`/`.cof` previews) while preserving
-    /// `CaptureOne/Settings*` (adjustments/ratings). Pass `includeCaptureOneCaches: true` to include caches.
-    public static func shouldSkipDirectory(relativeComponents: [String], includeCaptureOneCaches: Bool = false) -> Bool {
+    /// `CaptureOne/Settings*` (adjustments/ratings). Pass `includeCaptureOneCaches: true` to include caches,
+    /// and `excludeSessionTrash: true` (used for client drives) to leave out the session's `Trash` folder.
+    public static func shouldSkipDirectory(
+        relativeComponents: [String],
+        includeCaptureOneCaches: Bool = false,
+        excludeSessionTrash: Bool = false
+    ) -> Bool {
         guard let last = relativeComponents.last else { return false }
         if alwaysExcludedDirectories.contains(last) { return true }
+        if excludeSessionTrash && isSessionTrash(relativeComponents: relativeComponents) {
+            return true
+        }
         if !includeCaptureOneCaches, last == "Cache", relativeComponents.count >= 2,
            relativeComponents[relativeComponents.count - 2] == "CaptureOne" {
             return true
@@ -136,6 +171,8 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     /// Include Capture One preview caches (`CaptureOne/Cache` — `.cop`, `.cot`, `.cof`) in backups.
     /// Off by default because preview caches regenerate automatically and bloat backup transfers.
     public var includeCaptureOneCaches: Bool = false
+    /// Leave out the session's `Trash` folder (enabled automatically for client drives).
+    public var excludeSessionTrash: Bool = false
     /// Copy settings chosen by the user in place of the automatic ones.
     public var tuning = IoTuningOverrides()
     /// Run as a slow, low-priority background pass (~20% disk I/O & single worker) so backups can
@@ -143,6 +180,20 @@ public struct BackupSyncPolicy: Sendable, Hashable {
     public var backgroundThrottled: Bool = false
     /// Optional explicit byte-rate ceiling for throttled background passes (nil picks a profile-based ~20% cap).
     public var backgroundBandwidthBytesPerSecond: UInt64? = nil
+
+    /// Returns the effective sync policy for `destination`. Regular backups use this policy as-is;
+    /// client drives override archive, log, preview cache, and Trash settings to produce a clean
+    /// deliverable master image while preserving safety holds, settle window, throttling, and tuning.
+    public func effectivePolicy(for destination: BackupDestination) -> BackupSyncPolicy {
+        guard destination.isClientDrive else { return self }
+        var p = self
+        p.archiveRemovedFiles = false
+        p.archiveReplacedFiles = false
+        p.writesLogsToBackup = false
+        p.includeCaptureOneCaches = true
+        p.excludeSessionTrash = true
+        return p
+    }
 
     public init(
         archiveRemovedFiles: Bool = true,
@@ -404,6 +455,24 @@ public struct BackupSyncPlan: Sendable, Hashable {
         }
     }
 
+    /// A destructive change (removal or replacement) on a client drive held back until a qualifying
+    /// regular backup has a recorded, checksum-verified copy of the version about to be removed or replaced.
+    public struct DeferredClientChange: Sendable, Hashable {
+        public enum Kind: String, Sendable, Hashable {
+            case removal
+            case replacement
+        }
+        public var relativePath: String
+        public var kind: Kind
+        public var size: UInt64
+
+        public init(relativePath: String, kind: Kind, size: UInt64) {
+            self.relativePath = relativePath
+            self.kind = kind
+            self.size = size
+        }
+    }
+
     public var requiresBulkRemovalConfirmation: Bool
     public var plannedAt: Date
     /// Reasons for primary files skipped because the destination filesystem cannot store their path
@@ -413,6 +482,14 @@ public struct BackupSyncPlan: Sendable, Hashable {
     /// Files deferred because the destination didn't have enough free space after fitting higher-
     /// priority / newer captures.
     public var spaceSkippedCopies: [CopyItem] = []
+    /// Client-drive removals or replacements held back because no qualifying regular backup has
+    /// recorded a checksum-verified copy of the existing version yet. New files still copy.
+    public var deferredForRegularBackup: [DeferredClientChange] = []
+    /// Volume names of regular backup drives that need to catch up before `deferredForRegularBackup` can run.
+    public var waitingOnRegularBackups: [String] = []
+    /// True on a client drive when an empty (or Finder-metadata-only) `Trash` directory exists on the
+    /// destination and needs to be removed so the drive is clean for handover.
+    public var hasExcludedTrashDirectory: Bool = false
     /// True when this plan was narrowed to brand-new copies (`!isOverwrite`) only so held changes
     /// (overwrites, moves, archives, deletions) wait for review while new captures still back up.
     public var additiveOnly: Bool = false
@@ -508,8 +585,12 @@ public struct BackupSyncPlan: Sendable, Hashable {
         archives.reduce(UInt64(0)) { $0 &+ $1.size }
     }
 
-    public var isEmpty: Bool { copies.isEmpty && moves.isEmpty && archives.isEmpty }
-    public var hasWork: Bool { !isEmpty || !staleTempFiles.isEmpty }
+    public var isEmpty: Bool {
+        copies.isEmpty && moves.isEmpty && archives.isEmpty && deferredForRegularBackup.isEmpty && !hasExcludedTrashDirectory
+    }
+    public var hasWork: Bool {
+        !copies.isEmpty || !moves.isEmpty || !archives.isEmpty || !staleTempFiles.isEmpty || hasExcludedTrashDirectory
+    }
 
     public var summaryLine: String {
         var parts: [String] = []
@@ -525,6 +606,10 @@ public struct BackupSyncPlan: Sendable, Hashable {
         if !archives.isEmpty {
             let verb = policy.archiveRemovedFiles ? "archive" : "delete"
             parts.append("\(archives.count.formatted()) to \(verb)")
+        }
+        if !deferredForRegularBackup.isEmpty {
+            let waiting = waitingOnRegularBackups.isEmpty ? "regular backup" : waitingOnRegularBackups.joined(separator: ", ")
+            parts.append("\(deferredForRegularBackup.count.formatted()) waiting on \(waiting)")
         }
         return parts.isEmpty ? "Up to date" : parts.joined(separator: " · ")
     }
@@ -727,6 +812,9 @@ public struct BackupSyncResult: Sendable, Hashable {
     /// other file still copied).
     public var incompatibleSkippedCount: Int = 0
     public var incompatibleSkippedReasons: [String] = []
+    /// Removals or replacements on a client drive held back until a regular backup has a verified copy.
+    public var deferredForRegularBackupCount: Int = 0
+    public var waitingOnRegularBackups: [String] = []
     public var archiveFolderURL: URL?
     public var errors: [String] = []
     /// Files skipped because they changed on the primary while being copied. Not errors (the next
@@ -745,6 +833,7 @@ public struct BackupSyncResult: Sendable, Hashable {
             && !bulkRemovalBlocked && !backupOnlyBlocked && !confirmationBlocked
             && !interrupted && !disconnected && !driveFailing
             && spaceSkippedCount == 0 && incompatibleSkippedCount == 0
+            && deferredForRegularBackupCount == 0
             && errors.isEmpty
     }
 }

@@ -8,6 +8,15 @@ public enum BackupSyncMode: String, Codable, Sendable, Hashable {
     case sync
 }
 
+/// Whether a backup destination acts as an archiving safety backup or a clean client deliverable drive.
+public enum BackupRole: String, Codable, Sendable, Hashable {
+    /// Standard backup drive: keeps archive history in `_Parity`, obeys app-wide settings.
+    case regular
+    /// Clean master image ready to hand over to a client: no `_Parity` archive or logs on the drive,
+    /// Capture One previews and caches included, and session `Trash` excluded.
+    case client
+}
+
 /// A user-configured external backup copy of a Capture One session.
 public struct BackupDestination: Codable, Sendable, Hashable, Identifiable {
     public var id: String { "\(primarySessionID)|\(backupURL.path)" }
@@ -19,18 +28,24 @@ public struct BackupDestination: Codable, Sendable, Hashable, Identifiable {
     public var volumeUUID: String?
     /// Whether Parity only verifies this backup or actively continues syncing changes to it.
     public var syncMode: BackupSyncMode
+    /// Regular archiving backup or clean deliverable client drive (decodes as `.regular` for existing setups).
+    public var role: BackupRole
+
+    public var isClientDrive: Bool { role == .client }
 
     public init(primarySessionID: String, backupURL: URL, volumeName: String,
-                volumeUUID: String? = nil, syncMode: BackupSyncMode = .verifyOnly) {
+                volumeUUID: String? = nil, syncMode: BackupSyncMode = .verifyOnly,
+                role: BackupRole = .regular) {
         self.primarySessionID = primarySessionID
         self.backupURL = backupURL.standardizedFileURL
         self.volumeName = volumeName
         self.volumeUUID = volumeUUID
         self.syncMode = syncMode
+        self.role = role
     }
 
     private enum CodingKeys: String, CodingKey {
-        case primarySessionID, backupURL, volumeName, volumeUUID, syncMode
+        case primarySessionID, backupURL, volumeName, volumeUUID, syncMode, role
     }
 
     public init(from decoder: Decoder) throws {
@@ -40,6 +55,7 @@ public struct BackupDestination: Codable, Sendable, Hashable, Identifiable {
         volumeName = try c.decode(String.self, forKey: .volumeName)
         volumeUUID = try c.decodeIfPresent(String.self, forKey: .volumeUUID)
         syncMode = try c.decodeIfPresent(BackupSyncMode.self, forKey: .syncMode) ?? .verifyOnly
+        role = try c.decodeIfPresent(BackupRole.self, forKey: .role) ?? .regular
     }
 }
 
@@ -56,6 +72,11 @@ extension BackupStatus {
     /// Resolves the live sync mode from current configured destinations rather than the status snapshot.
     public func liveSyncMode(in destinations: [BackupDestination]) -> BackupSyncMode {
         destinations.first(where: { $0.id == destination.id })?.syncMode ?? destination.syncMode
+    }
+
+    /// Resolves the live role from current configured destinations rather than the status snapshot.
+    public func liveRole(in destinations: [BackupDestination]) -> BackupRole {
+        destinations.first(where: { $0.id == destination.id })?.role ?? destination.role
     }
 }
 
@@ -647,6 +668,10 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var isChecking = false
     /// True when a `_Parity` archive folder exists inside this backup (probed off-MainActor).
     public var hasArchive = false
+    /// True when a top-level `Trash` folder exists inside this backup (used for client-drive cleanliness).
+    public var hasSessionTrash = false
+    /// True when unfinished Parity temporary/partial/staged files exist inside this backup.
+    public var hasTempFiles = false
     /// Free-space probe of the backup volume taken when `isConnected` is true.
     public var spaceStatus: VolumeSpaceStatus?
     public var isLowSpace: Bool { (spaceStatus?.severity ?? .ok) >= .low }
@@ -925,26 +950,56 @@ public enum BackupDiscovery {
 
     /// True when `url` is the top level of a mounted volume rather than a folder on it.
     public static func isVolumeRoot(_ url: URL) -> Bool {
-        (try? url.standardizedFileURL.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+        let std = url.standardizedFileURL
+        if (try? std.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume) == true {
+            return true
+        }
+        let parts = std.pathComponents
+        return parts == ["/"] || (parts.count == 3 && parts[0] == "/" && parts[1] == "Volumes")
     }
 
     /// True when `backup` is stored on the same drive as `session`: the same volume, or another APFS
     /// volume in the same container. Such a copy guards against files being changed or deleted by
     /// mistake, but not against that drive failing or being lost. Either path may not exist yet; the
-    /// nearest folder above it that does is used.
+    /// nearest folder above it that does is used, without walking past an unmounted `/Volumes/<name>`
+    /// mount point onto the boot volume.
     public static func isOnSameDrive(_ backup: URL, as session: URL) -> Bool {
-        guard let b = nearestExisting(backup), let s = nearestExisting(session) else { return false }
-        var bs = stat(), ss = stat()
-        guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
-        if bs.st_dev == ss.st_dev { return true }
-        let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
-        guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
-        return bd == sd
+        if let b = nearestExisting(backup), let s = nearestExisting(session) {
+            var bs = stat(), ss = stat()
+            guard stat(b.path, &bs) == 0, stat(s.path, &ss) == 0 else { return false }
+            if bs.st_dev == ss.st_dev { return true }
+            let bp = BackupVolumeProfile.probe(at: b), sp = BackupVolumeProfile.probe(at: s)
+            guard bp.isLocal, sp.isLocal, let bd = bp.wholeDiskID, let sd = sp.wholeDiskID else { return false }
+            return bd == sd
+        }
+        // One or both paths live under an unmounted `/Volumes/<name>` mount point: never conflate an
+        // unplugged external volume with the boot disk's `/Volumes` directory.
+        let bVol = unmountedVolumeMountName(backup)
+        let sVol = unmountedVolumeMountName(session)
+        if let bVol, let sVol {
+            return bVol.caseInsensitiveCompare(sVol) == .orderedSame
+        }
+        return false
+    }
+
+    /// Returns the volume mount name `<name>` if `url` lies under `/Volumes/<name>` and that mount
+    /// point does not currently exist on disk.
+    private static func unmountedVolumeMountName(_ url: URL) -> String? {
+        let parts = url.standardizedFileURL.pathComponents
+        guard parts.count >= 3, parts[0] == "/", parts[1] == "Volumes" else { return nil }
+        let mountPath = "/Volumes/\(parts[2])"
+        return FileManager.default.fileExists(atPath: mountPath) ? nil : parts[2]
     }
 
     private static func nearestExisting(_ url: URL) -> URL? {
         var u = url.standardizedFileURL
+        let parts = u.pathComponents
+        // Never walk above `/Volumes/<name>` onto `/Volumes` (which sits on the boot disk).
+        let stopAtMount = parts.count >= 3 && parts[0] == "/" && parts[1] == "Volumes"
+            ? "/Volumes/\(parts[2])"
+            : nil
         while !FileManager.default.fileExists(atPath: u.path) {
+            if let stopAtMount, u.path == stopAtMount { return nil }
             let parent = u.deletingLastPathComponent()
             if parent.path == u.path { return nil }
             u = parent
@@ -1222,9 +1277,15 @@ public enum BackupVerifier {
         var fileMissing: [String] = []
         var fileOutOfDate: [String] = []
         var pendingFiles: [PendingPair] = []
+        let effectiveIncludeCaches = destination.isClientDrive ? true : includeCaptureOneCaches
+        let effectiveExcludeTrash = destination.isClientDrive
         let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
         if !isWholeDrive {
-            for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
+            for (rel, primaryURL, ps) in otherSessionFiles(
+                in: primaryRoot, now: now, settleWindow: settleWindow,
+                includeCaptureOneCaches: effectiveIncludeCaches,
+                excludeSessionTrash: effectiveExcludeTrash
+            ) {
                 let backupURL = destination.backupURL.appendingPathComponent(rel)
                 guard let bs = FileStamp.of(backupURL) else {
                     fileMissing.append(rel)
@@ -1346,6 +1407,10 @@ public enum BackupVerifier {
         status.hasArchive = FileManager.default.fileExists(
             atPath: destination.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
         )
+        status.hasSessionTrash = FileManager.default.fileExists(
+            atPath: destination.backupURL.appendingPathComponent("Trash", isDirectory: true).path
+        )
+        status.hasTempFiles = destination.isClientDrive && !isWholeDrive && Self.containsTempFiles(under: destination.backupURL)
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
         status.fileMissingPaths = fileMissing.sorted()
@@ -1395,7 +1460,13 @@ public enum BackupVerifier {
 
     /// Regular files under `root` that a sync copies, other than CR3s and the session database,
     /// outside the active settle window around `now`.
-    static func otherSessionFiles(in root: URL, now: Date, settleWindow: TimeInterval, includeCaptureOneCaches: Bool = false) -> [(String, URL, FileStamp)] {
+    static func otherSessionFiles(
+        in root: URL,
+        now: Date,
+        settleWindow: TimeInterval,
+        includeCaptureOneCaches: Bool = false,
+        excludeSessionTrash: Bool = false
+    ) -> [(String, URL, FileStamp)] {
         let root = root.standardizedFileURL
         let rootParts = root.pathComponents
         guard let e = FileManager.default.enumerator(
@@ -1416,7 +1487,11 @@ public enum BackupVerifier {
                 continue
             }
             if rv?.isDirectory == true {
-                if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: includeCaptureOneCaches) { e.skipDescendants() }
+                if BackupExclusions.shouldSkipDirectory(
+                    relativeComponents: relParts,
+                    includeCaptureOneCaches: includeCaptureOneCaches,
+                    excludeSessionTrash: excludeSessionTrash
+                ) { e.skipDescendants() }
                 continue
             }
             guard rv?.isRegularFile == true else { continue }
@@ -1431,6 +1506,29 @@ public enum BackupVerifier {
             out.append((relParts.joined(separator: "/"), url, stamp))
         }
         return out
+    }
+
+    /// True if any unfinished Parity temporary, partial, or staged-move file exists anywhere under `root`.
+    static func containsTempFiles(under root: URL) -> Bool {
+        let root = root.standardizedFileURL
+        guard let e = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else { return false }
+        for case let raw as URL in e {
+            let rv = try? raw.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            if rv?.isSymbolicLink == true {
+                if rv?.isDirectory == true { e.skipDescendants() }
+                continue
+            }
+            guard rv?.isRegularFile == true else { continue }
+            let name = raw.lastPathComponent
+            if BackupExclusions.isParityTempFile(name: name) || BackupExclusions.isParityStagedMove(name: name) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Weakest state of each frame across the given (connected) backups.
@@ -1455,6 +1553,7 @@ public enum WrapNotes {
         gaps: [FrameGap],
         resolutions: [String: Set<ResolutionAction>],
         backups: [BackupStatus],
+        clientHandoverStatuses: [String: ClientDriveHandoverStatus] = [:],
         proxyGracePeriod: TimeInterval = 90
     ) -> String {
         var lines: [String] = []
@@ -1533,16 +1632,17 @@ public enum WrapNotes {
         if !backups.isEmpty {
             lines.append("Backups (CR3):")
             for b in backups {
+                let roleTag = b.destination.isClientDrive ? " [Client Drive]" : ""
                 defer {
                     if b.isConnected && b.isOnSessionDrive { lines[lines.count - 1] += " — same drive as the session" }
                 }
                 if !b.isConnected {
                     let label = (b.unavailableReason ?? .driveNotConnected).shortLabel.lowercased()
-                    lines.append("  • \(b.destination.volumeName): \(label)")
+                    lines.append("  • \(b.destination.volumeName)\(roleTag): \(label)")
                 } else if b.isHashVerified && !b.hasBackupOnlyCaptures {
-                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (xxHash64 verified)")
+                    lines.append("  • \(b.destination.volumeName)\(roleTag): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact (xxHash64 verified)")
                 } else if b.isComplete && !b.hasBackupOnlyCaptures {
-                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact")
+                    lines.append("  • \(b.destination.volumeName)\(roleTag): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact")
                 } else {
                     var details: [String] = []
                     if b.driveFailing { details.append("repeated I/O errors — drive may be failing") }
@@ -1556,7 +1656,25 @@ public enum WrapNotes {
                     if b.hashReadErrorCount > 0 { details.append("\(b.hashReadErrorCount.formatted()) unreadable") }
                     if b.backupOnlyCount > 0 { details.append("\(b.backupOnlyCount.formatted()) backup-only") }
                     let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
-                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) copied\(suffix)")
+                    lines.append("  • \(b.destination.volumeName)\(roleTag): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) copied\(suffix)")
+                }
+            }
+            let clientBackups = backups.filter { $0.destination.isClientDrive }
+            if !clientBackups.isEmpty {
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime]
+                lines.append("Client Drive Handover:")
+                for b in clientBackups {
+                    if let handover = clientHandoverStatuses[b.destination.id] {
+                        let when = iso.string(from: handover.checkedAt)
+                        if handover.isReady {
+                            lines.append("  • \(b.destination.volumeName): Ready to hand over (confirmed \(when))")
+                        } else {
+                            lines.append("  • \(b.destination.volumeName): Not ready (checked \(when)) — \(handover.blockers.joined(separator: "; "))")
+                        }
+                    } else {
+                        lines.append("  • \(b.destination.volumeName): Not confirmed yet")
+                    }
                 }
             }
         }
@@ -1585,6 +1703,7 @@ public enum WrapNotes {
         gaps: [FrameGap],
         resolutions: [String: Set<ResolutionAction>],
         backups: [BackupStatus],
+        clientHandoverStatuses: [String: ClientDriveHandoverStatus] = [:],
         proxyGracePeriod: TimeInterval = 90,
         generatedAt: Date = Date()
     ) -> String {
@@ -1690,7 +1809,9 @@ public enum WrapNotes {
             lines.append("| Drive | Mode | CR3 Coverage | Checksums | Free Space | Status |")
             lines.append("|---|---|---|---|---|---|")
             for b in backups {
-                let mode = b.destination.syncMode == .sync ? "Sync" : "Verify Only"
+                let mode = b.destination.isClientDrive
+                    ? "Client Drive"
+                    : (b.destination.syncMode == .sync ? "Sync" : "Verify Only")
                 let free = b.isConnected ? (b.spaceStatus?.formattedAvailable ?? "—") : "—"
                 if !b.isConnected {
                     let label = (b.unavailableReason ?? .driveNotConnected).shortLabel
@@ -1726,6 +1847,28 @@ public enum WrapNotes {
                 lines.append("| \(b.destination.volumeName) | \(mode) | \(coverage) | \(checksums) | \(free) | \(statusText) |")
             }
             lines.append("")
+
+            let clientBackups = backups.filter { $0.destination.isClientDrive }
+            if !clientBackups.isEmpty {
+                lines.append("### Client Drive Handover")
+                lines.append("")
+                for b in clientBackups {
+                    if let handover = clientHandoverStatuses[b.destination.id] {
+                        let when = iso.string(from: handover.checkedAt)
+                        if handover.isReady {
+                            lines.append("- **\(b.destination.volumeName):** Ready to hand over (confirmed \(when)).")
+                        } else {
+                            lines.append("- **\(b.destination.volumeName):** Not ready to hand over (checked \(when)):")
+                            for blocker in handover.blockers {
+                                lines.append("  - \(blocker)")
+                            }
+                        }
+                    } else {
+                        lines.append("- **\(b.destination.volumeName):** Handover not yet confirmed.")
+                    }
+                }
+                lines.append("")
+            }
         }
 
         return lines.joined(separator: "\n")

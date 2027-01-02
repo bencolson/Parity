@@ -150,6 +150,18 @@ public enum BackupSyncer {
             result.confirmationBlocked = true
             result.backupOnlyBlocked = heldBackupOnly
             result.bulkRemovalBlocked = heldBulkRemoval
+            if !inputPlan.spaceSkippedCopies.isEmpty {
+                result.spaceSkippedCount = inputPlan.spaceSkippedCopies.count
+                result.spaceSkippedBytes = inputPlan.spaceSkippedCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+            }
+            if !inputPlan.incompatiblePaths.isEmpty {
+                result.incompatibleSkippedCount = inputPlan.incompatiblePaths.count
+                result.incompatibleSkippedReasons = inputPlan.incompatiblePaths
+            }
+            if !inputPlan.deferredForRegularBackup.isEmpty {
+                result.deferredForRegularBackupCount = inputPlan.deferredForRegularBackup.count
+                result.waitingOnRegularBackups = inputPlan.waitingOnRegularBackups
+            }
             result.finishedAt = Date()
             return result
         }
@@ -174,6 +186,16 @@ public enum BackupSyncer {
                 action: "backup-warning",
                 destination: inputPlan.backupRoot.path,
                 note: "Skipped \(result.incompatibleSkippedCount) incompatible \(result.incompatibleSkippedCount == 1 ? "file" : "files"): \(inputPlan.incompatiblePaths.prefix(3).joined(separator: "; "))"
+            ))
+        }
+        if !inputPlan.deferredForRegularBackup.isEmpty {
+            result.deferredForRegularBackupCount = inputPlan.deferredForRegularBackup.count
+            result.waitingOnRegularBackups = inputPlan.waitingOnRegularBackups
+            let waiting = inputPlan.waitingOnRegularBackups.isEmpty ? "regular backup" : inputPlan.waitingOnRegularBackups.joined(separator: ", ")
+            audit?.append(.init(
+                action: "backup-warning",
+                destination: inputPlan.backupRoot.path,
+                note: "Held \(result.deferredForRegularBackupCount) client-drive \(result.deferredForRegularBackupCount == 1 ? "change" : "changes") until \(waiting) catches up"
             ))
         }
 
@@ -575,6 +597,18 @@ public enum BackupSyncer {
 
             var manifestAdds: [BackupManifestRecord] = []
             var manifestRemoves: [String] = []
+            let existingHashes = store?.backupHashes(destinationID: plan.destination.id) ?? [:]
+            var movedHashUpdates: [String: BackupHashRecord] = [:]
+            func recordMovedHashIfVerified(_ m: BackupSyncPlan.MoveItem) {
+                guard let fk = m.frameKey,
+                      let prev = existingHashes[fk], prev.matched,
+                      let ps = FileStamp.of(m.sourceURL), ps.size == m.size,
+                      let bs = FileStamp.of(m.toDestinationURL), bs.size == m.size,
+                      FileStamp.same(ps.mtime, prev.primaryMtime) else { return }
+                movedHashUpdates[fk] = BackupHashRecord(
+                    primary: ps, backup: bs, at: prev.at, matched: true, xxh64: prev.xxh64
+                )
+            }
             for (i, m) in plan.moves.enumerated() {
                 if stopped() {
                     // Roll back any uncompleted staged files to their original paths.
@@ -592,6 +626,7 @@ public enum BackupSyncer {
                         xxh64: existingManifest[m.fromRelativePath]?.xxh64,
                         primaryInode: m.sourceInode, frameKey: m.frameKey
                     ))
+                    recordMovedHashIfVerified(m)
                     audit?.append(.init(action: "backup-move", source: m.fromDestinationURL.path,
                                         destination: m.toDestinationURL.path, frameKey: m.frameKey,
                                         note: "dest=\(plan.destination.volumeName)"))
@@ -615,6 +650,7 @@ public enum BackupSyncer {
                         xxh64: existingManifest[m.fromRelativePath]?.xxh64,
                         primaryInode: m.sourceInode, frameKey: m.frameKey
                     ))
+                    recordMovedHashIfVerified(m)
                     audit?.append(.init(action: "backup-move", source: m.fromDestinationURL.path,
                                         destination: m.toDestinationURL.path, frameKey: m.frameKey,
                                         note: "dest=\(plan.destination.volumeName)"))
@@ -631,6 +667,9 @@ public enum BackupSyncer {
             if !result.disconnected { syncAwaitingDirectories() }
             store?.removeBackupManifestEntries(destinationID: plan.destination.id, relativePaths: manifestRemoves)
             store?.recordBackupManifest(destinationID: plan.destination.id, manifestAdds)
+            if !movedHashUpdates.isEmpty {
+                store?.recordBackupHashes(destinationID: plan.destination.id, movedHashUpdates)
+            }
             if result.interrupted || result.disconnected || result.driveFailing {
                 return finishEarly()
             }
@@ -1252,7 +1291,8 @@ public enum BackupSyncer {
                     // The plan was made before the copies ran, which can take a while. If the file is back in
                     // the master session (restored from Trash, say), its backup copy isn't an orphan any more:
                     // keep it, and let the next sync plan decide what to do with it.
-                    if fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
+                    let isExcludedTrash = plan.policy.excludeSessionTrash && BackupExclusions.isSessionTrashPath(item.relativePath)
+                    if !isExcludedTrash && fm.fileExists(atPath: plan.primaryRoot.appendingPathComponent(item.relativePath).path) {
                         result.keptReappearedCount += 1
                         audit?.append(.init(action: "backup-warning", destination: item.destinationURL.path,
                                             note: "Kept: back in the session since the sync was planned"))
@@ -1290,7 +1330,8 @@ public enum BackupSyncer {
                 pruneEmptyDirectories(
                     under: backupRoot,
                     primaryRoot: plan.primaryRoot,
-                    includeCaptureOneCaches: plan.policy.includeCaptureOneCaches
+                    includeCaptureOneCaches: plan.policy.includeCaptureOneCaches,
+                    excludeSessionTrash: plan.policy.excludeSessionTrash
                 )
             }
             shared.lock.lock()
@@ -1383,13 +1424,13 @@ public enum BackupSyncer {
             guard let before = FileStamp.of(c.sourceURL), before.size == c.sourceSize,
                   abs(before.mtime - c.sourceMtime) < 0.001,
                   let destinationBefore = FileStamp.of(c.destinationURL) else { continue }
-            guard let same = contentsEqual(c.sourceURL, c.destinationURL, shouldStop: shouldStop) else {
+            guard let cmp = contentsEqualWithHash(c.sourceURL, c.destinationURL, shouldStop: shouldStop) else {
                 if shouldStop() { break }
                 continue
             }
             // Either copy written to while it was compared (another tool still at work) gets the normal
             // verified copy instead: its bytes may no longer be the ones compared.
-            guard same, FileStamp.of(c.sourceURL) == before, FileStamp.of(c.destinationURL) == destinationBefore else { continue }
+            guard cmp.equal, FileStamp.of(c.sourceURL) == before, FileStamp.of(c.destinationURL) == destinationBefore else { continue }
 
             var dates: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSince1970: c.sourceMtime)]
             if let created = (try? fm.attributesOfItem(atPath: c.sourceURL.path))?[.creationDate] { dates[.creationDate] = created }
@@ -1403,11 +1444,11 @@ public enum BackupSyncer {
             store?.removeBackupPartial(destinationID: plan.destination.id, relativePath: c.relativePath)
             manifest.append(BackupManifestRecord(
                 relativePath: c.relativePath, size: c.sourceSize, mtime: c.sourceMtime,
-                xxh64: nil, primaryInode: c.sourceInode, frameKey: c.frameKey))
-            let record = BackupHashRecord(primary: before, backup: after, at: Date(), matched: true)
+                xxh64: cmp.xxh64, primaryInode: c.sourceInode, frameKey: c.frameKey))
+            let record = BackupHashRecord(primary: before, backup: after, at: Date(), matched: true, xxh64: cmp.xxh64)
             if c.isCR3, let fk = c.frameKey { frameRecords[fk] = record } else { fileRecords[c.relativePath] = record }
             audit?.append(.init(action: "backup-date-fix", source: c.sourceURL.path, destination: c.destinationURL.path,
-                                frameKey: c.frameKey, note: "contents identical, only the dates differed", bytes: nil))
+                                frameKey: c.frameKey, xxh64: cmp.xxh64, note: "contents identical, only the dates differed", bytes: nil))
         }
         guard !resolved.isEmpty else { return (plan, 0) }
         store?.recordBackupManifest(destinationID: plan.destination.id, manifest)
@@ -1421,6 +1462,17 @@ public enum BackupSyncer {
     /// Byte-for-byte comparison of two files of equal size, stopping at the first difference.
     /// Nil if either can't be read or `shouldStop` returned true.
     static func contentsEqual(_ a: URL, _ b: URL, chunkSize: Int = 4 << 20, shouldStop: () -> Bool) -> Bool? {
+        contentsEqualWithHash(a, b, chunkSize: chunkSize, shouldStop: shouldStop)?.equal
+    }
+
+    /// Byte-for-byte comparison that also computes `XXHash64` in the same streaming pass so
+    /// date-corrected backups still record a verified content hash with zero extra I/O.
+    static func contentsEqualWithHash(
+        _ a: URL,
+        _ b: URL,
+        chunkSize: Int = 4 << 20,
+        shouldStop: () -> Bool
+    ) -> (equal: Bool, xxh64: String?)? {
         let fa = open(a.path, O_RDONLY), fb = open(b.path, O_RDONLY)
         defer { if fa >= 0 { close(fa) }; if fb >= 0 { close(fb) } }
         guard fa >= 0, fb >= 0 else { return nil }
@@ -1428,13 +1480,15 @@ public enum BackupSyncer {
         let ba = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16384)
         let bb = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16384)
         defer { ba.deallocate(); bb.deallocate() }
+        var hasher = XXHash64()
         var offset: off_t = 0
         while true {
             if shouldStop() { return nil }
             let ra = readFully(fa, ba, chunkSize, offset), rb = readFully(fb, bb, chunkSize, offset)
             guard ra >= 0, rb >= 0 else { return nil }
-            if ra != rb || memcmp(ba, bb, ra) != 0 { return false }
-            if ra == 0 { return true }
+            if ra != rb || memcmp(ba, bb, ra) != 0 { return (false, nil) }
+            if ra == 0 { return (true, hasher.digest().hex16) }
+            hasher.update(UnsafeRawBufferPointer(start: ba, count: ra))
             offset += off_t(ra)
         }
     }
@@ -2373,9 +2427,15 @@ public enum BackupSyncer {
         }
     }
 
-    /// Removes empty directories under `backupRoot` that no longer exist in `primaryRoot`,
+    /// Removes empty directories under `backupRoot` that no longer exist in `primaryRoot`
+    /// (or are excluded from the backup, such as session `Trash` on a client drive),
     /// never touching `_Parity`, third-party backup folders, or `backupRoot` itself.
-    private static func pruneEmptyDirectories(under backupRoot: URL, primaryRoot: URL, includeCaptureOneCaches: Bool = false) {
+    private static func pruneEmptyDirectories(
+        under backupRoot: URL,
+        primaryRoot: URL,
+        includeCaptureOneCaches: Bool = false,
+        excludeSessionTrash: Bool = false
+    ) {
         let fm = FileManager.default
         let rootParts = backupRoot.pathComponents
         let primaryTopLevelNames = Set(((try? fm.contentsOfDirectory(atPath: primaryRoot.path)) ?? []).map { $0.lowercased() })
@@ -2405,7 +2465,20 @@ public enum BackupSyncer {
         // recursive `removeItem` so a file created concurrently in the directory can never be deleted.
         for d in dirs.sorted(by: { $0.depth > $1.depth }) {
             let primaryCounterpart = primaryRoot.appendingPathComponent(d.relPath)
-            guard !fm.fileExists(atPath: primaryCounterpart.path) else { continue }
+            let excludedOnPrimary = excludeSessionTrash && BackupExclusions.isSessionTrashPath(d.relPath)
+            guard excludedOnPrimary || !fm.fileExists(atPath: primaryCounterpart.path) else { continue }
+            if excludedOnPrimary, let entries = try? fm.contentsOfDirectory(at: d.url, includingPropertiesForKeys: [.isRegularFileKey], options: []) {
+                // Remove Finder metadata junk (`.DS_Store`, `._*`) inside an excluded client-drive
+                // `Trash` folder so `rmdir` can finish removing the directory cleanly.
+                let onlyMetadata = entries.allSatisfy { url in
+                    let isReg = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                    let name = url.lastPathComponent
+                    return isReg && (name == ".DS_Store" || name.hasPrefix("._"))
+                }
+                if onlyMetadata {
+                    for junk in entries { unlink(junk.path) }
+                }
+            }
             _ = rmdir(d.url.path)
         }
     }

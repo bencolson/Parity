@@ -376,6 +376,17 @@ public final class Operator: Sendable {
         guard !sessionDests.isEmpty else {
             throw ParityError.preflight("\(item.file.cameraName) has no backup drive configured; file kept on card")
         }
+        // Trashed frames are intentionally left off client drives, so clearing a trashed frame
+        // strictly requires a verified copy on a regular backup drive.
+        let eligibleDests: [BackupDestination]
+        if match.bucket == .trash {
+            eligibleDests = sessionDests.filter { !$0.isClientDrive }
+            guard !eligibleDests.isEmpty else {
+                throw ParityError.preflight("\(item.file.cameraName) is in Trash and requires a verified copy on a regular backup (client drives exclude Trash); file kept on card")
+            }
+        } else {
+            eligibleDests = sessionDests
+        }
 
         let fm = FileManager.default
         let keyStr = key.description
@@ -390,7 +401,7 @@ public final class Operator: Sendable {
         var sawMismatch = false
         var sameDriveVerifiedVolumes: [String] = []
 
-        for dest in sessionDests {
+        for dest in eligibleDests {
             let record = store.backupHashes(destinationID: dest.id)[keyStr]
 
             // Confirm the backup drive is mounted right now with the expected identity.

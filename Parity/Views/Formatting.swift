@@ -76,6 +76,41 @@ enum Fmt {
     }
 }
 
+/// Shared `gift` SF Symbol for client drives: muted outline when inactive, pink multicolor gradient when active.
+struct ClientDriveGiftIcon: View {
+    var active: Bool
+    var disabled: Bool = false
+
+    private static let ribbonGradient = LinearGradient(
+        colors: [
+            Color(red: 1.0, green: 0.62, blue: 0.84),
+            Color(red: 1.0, green: 0.28, blue: 0.62),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    private static let boxGradient = LinearGradient(
+        colors: [
+            Color(red: 0.98, green: 0.24, blue: 0.58),
+            Color(red: 0.78, green: 0.14, blue: 0.52),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    var body: some View {
+        if active {
+            Image(systemName: "gift.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(Self.ribbonGradient, Self.boxGradient)
+        } else {
+            Image(systemName: "gift")
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.secondary)
+        }
+    }
+}
+
 extension BackupFrameState {
     var color: Color {
         switch self {

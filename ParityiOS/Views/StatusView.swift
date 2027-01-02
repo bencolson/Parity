@@ -349,23 +349,45 @@ private struct BackupRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: backup.health == .notConnected ? "externaldrive.badge.xmark" : "externaldrive.fill")
-                .foregroundStyle(Theme.color(backup.health.tone))
-                .frame(width: 20)
-                .padding(.top, 2)
+            if backup.isClientDrive && (backup.health == .verified || backup.health == .working || backup.health == .behind) {
+                Image(systemName: "gift.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color(red: 1.0, green: 0.62, blue: 0.84), Color(red: 1.0, green: 0.28, blue: 0.62)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        LinearGradient(
+                            colors: [Color(red: 0.98, green: 0.24, blue: 0.58), Color(red: 0.78, green: 0.14, blue: 0.52)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 20)
+                    .padding(.top, 2)
+            } else {
+                Image(systemName: backup.health == .notConnected ? "externaldrive.badge.xmark" : "externaldrive.fill")
+                    .foregroundStyle(Theme.color(backup.health.tone))
+                    .frame(width: 20)
+                    .padding(.top, 2)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(backup.volumeName).font(.inter(16, .medium)).foregroundStyle(Theme.text)
-                    Text(backup.mode == .sync ? "Sync" : "Verify Only")
+                    Text(backup.isClientDrive ? "Client Drive" : (backup.mode == .sync ? "Sync" : "Verify Only"))
                         .font(.inter(11, .medium))
-                        .foregroundStyle(Theme.textDim)
+                        .foregroundStyle(backup.isClientDrive ? Color.pink : Theme.textDim)
                         .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Theme.surface2, in: Capsule())
+                        .background(backup.isClientDrive ? Color.pink.opacity(0.16) : Theme.surface2, in: Capsule())
                 }
                 Text(backup.detail)
                     .font(.inter(13))
                     .foregroundStyle(backup.health == .held || backup.health == .problem ? Theme.color(backup.health.tone) : Theme.textDim)
                     .fixedSize(horizontal: false, vertical: true)
+                if let ready = backup.clientHandoverReady {
+                    Text(ready ? "Ready to hand over" : "Not ready to hand over")
+                        .font(.inter(12, .medium))
+                        .foregroundStyle(ready ? Theme.ok : Theme.warning)
+                }
                 if backup.isOnSessionDrive {
                     Text("Same drive as the session").font(.inter(12, .medium)).foregroundStyle(Theme.warning)
                 }

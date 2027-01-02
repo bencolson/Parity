@@ -550,6 +550,11 @@ struct MenuPanel: View {
                     if index > 0 { Divider().padding(.leading, 32) }
                     let plan = model.pendingBackupPlans[status.destination.id]
                     let working = model.isDestinationWorking(status.destination.id)
+                    let liveDest = model.settings.backupDestinations.first(where: { $0.id == status.destination.id }) ?? status.destination
+                    let isClient = liveDest.isClientDrive
+                    let eligibility = model.clientDriveEligibility(for: liveDest)
+                    let convertCheck = model.canModifyRegularBackup(liveDest, actionDescription: "convert to a client drive")
+                    let clientToggleDisabled = !isClient && (status.isWholeDrive || !eligibility.isEligible || !convertCheck.allowed)
                     HStack(alignment: .center, spacing: 8) {
                         Image(systemName: backupSymbol(status, plan: plan, isWorking: working))
                             .font(.callout)
@@ -561,7 +566,14 @@ struct MenuPanel: View {
                                 Text(status.destination.volumeName)
                                     .font(.callout)
                                     .lineLimit(1)
-                                if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
+                                if isClient {
+                                    Text("Client Drive")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Color.pink)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.pink.opacity(0.14), in: Capsule())
+                                } else if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
                                     Text("Sync")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
@@ -694,8 +706,55 @@ struct MenuPanel: View {
                                     .foregroundStyle(Color.secondary)
                                     .monospacedDigit()
                             }
+                            if isClient, status.isConnected {
+                                if let handover = model.clientHandoverStatuses[status.destination.id] {
+                                    Button {
+                                        model.confirmClientDriveHandover(for: liveDest)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: handover.isReady ? "checkmark.seal.fill" : "exclamationmark.circle.fill")
+                                                .font(.caption2)
+                                            Text(handover.isReady
+                                                 ? "Ready to hand over · \(Fmt.time.string(from: handover.checkedAt))"
+                                                 : "Not ready to hand over (\(handover.blockers.count))")
+                                                .monospacedDigit()
+                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(handover.isReady ? Color.green : Color.orange)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(model.isCheckingClientHandover || model.isSyncingBackups)
+                                    .help("Re-run final wrap handover check for \(status.destination.volumeName)")
+                                } else {
+                                    Button {
+                                        model.confirmClientDriveHandover(for: liveDest)
+                                    } label: {
+                                        Text(model.isCheckingClientHandover ? "Checking handover…" : "Confirm handover readiness…")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(model.isCheckingClientHandover || model.isSyncingBackups)
+                                    .help("Check checksums, previews, cleanliness, and regular backup before handing over")
+                                }
+                            }
                         }
                         Spacer(minLength: 4)
+                        Button {
+                            model.setBackupRole(liveDest, role: isClient ? .regular : .client)
+                        } label: {
+                            ClientDriveGiftIcon(active: isClient, disabled: clientToggleDisabled)
+                                .font(.callout)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clientToggleDisabled)
+                        .help(
+                            isClient
+                                ? "Client Drive active — click to switch back to a regular backup"
+                                : (status.isWholeDrive
+                                   ? "Select a session folder instead of the whole drive before nominating as a Client Drive."
+                                   : (eligibility.reason ?? convertCheck.reason ?? "Nominate as Client Drive (clean copy, no _Parity archive, previews included)"))
+                        )
                         if status.isConnected {
                             if model.hasBackupArchive(for: status.destination) {
                                 Button {

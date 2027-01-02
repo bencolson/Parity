@@ -162,6 +162,7 @@ public final class IndexStore: @unchecked Sendable {
     private var resolutionCache: [String: Set<ResolutionAction>] = [:]
     private var backupHashCache: [String: [String: BackupHashRecord]] = [:]
     private var backupFileCheckCache: [String: [String: BackupHashRecord]] = [:]
+    private var backupVerifiedVersionCache: [String: Set<String>] = [:]
     private var clockDismissalCache: [String: [String: Double]] = [:]
     private var cardCheckExemptionCache = Set<String>()
     private var backupManifestCache: [String: [String: BackupManifestRecord]] = [:]
@@ -197,6 +198,7 @@ public final class IndexStore: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS clock_dismissals(session_id TEXT, body TEXT, offset REAL, at REAL, PRIMARY KEY(session_id, body));
             CREATE TABLE IF NOT EXISTS card_check_exemptions(session_id TEXT PRIMARY KEY, at REAL);
             CREATE TABLE IF NOT EXISTS backup_file_checks(dest_id TEXT, rel_path TEXT, primary_mtime REAL, backup_mtime REAL, primary_ctime REAL, backup_ctime REAL, at REAL, matched INTEGER, xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
+            CREATE TABLE IF NOT EXISTS backup_verified_versions(dest_id TEXT, xxh64 TEXT, at REAL, PRIMARY KEY(dest_id, xxh64));
             CREATE TABLE IF NOT EXISTS backup_manifest(dest_id TEXT, rel_path TEXT, size INTEGER, mtime REAL, xxh64 TEXT, primary_inode INTEGER, frame_key TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_partials(dest_id TEXT, rel_path TEXT, source_size INTEGER, source_mtime REAL, bytes_written INTEGER, prefix_xxh64 TEXT, clean_flush INTEGER DEFAULT 0, hash_state BLOB, tail_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path));
             CREATE TABLE IF NOT EXISTS backup_strides(dest_id TEXT, rel_path TEXT, stride_index INTEGER, stride_offset INTEGER, stride_len INTEGER, stride_xxh64 TEXT, PRIMARY KEY(dest_id, rel_path, stride_index));
@@ -209,6 +211,7 @@ public final class IndexStore: @unchecked Sendable {
         loadResolutions()
         loadBackupHashes()
         loadBackupFileChecks()
+        loadBackupVerifiedVersions()
         loadClockDismissals()
         loadCardCheckExemptions()
         loadBackupManifest()
@@ -563,11 +566,20 @@ public final class IndexStore: @unchecked Sendable {
             for (k, r) in records {
                 if !run("INSERT OR REPLACE INTO backup_hashes(dest_id, frame_key, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime, xxh64) VALUES(?,?,?,?,?,?,?,?,?)",
                         [.text(destinationID), .text(k)] + Self.hashRecordValues(r)) { return false }
+                if r.matched, let hex = r.xxh64 {
+                    if !run("INSERT OR REPLACE INTO backup_verified_versions(dest_id, xxh64, at) VALUES(?,?,?)",
+                            [.text(destinationID), .text(hex), .real(r.at.timeIntervalSince1970)]) { return false }
+                }
             }
             return true
         }
         if ok {
-            for (k, r) in records { backupHashCache[destinationID, default: [:]][k] = r }
+            for (k, r) in records {
+                backupHashCache[destinationID, default: [:]][k] = r
+                if r.matched, let hex = r.xxh64 {
+                    backupVerifiedVersionCache[destinationID, default: []].insert(hex)
+                }
+            }
         }
     }
 
@@ -585,12 +597,44 @@ public final class IndexStore: @unchecked Sendable {
             for (k, r) in records {
                 if !run("INSERT OR REPLACE INTO backup_file_checks(dest_id, rel_path, primary_mtime, backup_mtime, at, matched, primary_ctime, backup_ctime, xxh64) VALUES(?,?,?,?,?,?,?,?,?)",
                         [.text(destinationID), .text(k)] + Self.hashRecordValues(r)) { return false }
+                if r.matched, let hex = r.xxh64 {
+                    if !run("INSERT OR REPLACE INTO backup_verified_versions(dest_id, xxh64, at) VALUES(?,?,?)",
+                            [.text(destinationID), .text(hex), .real(r.at.timeIntervalSince1970)]) { return false }
+                }
             }
             return true
         }
         if ok {
-            for (k, r) in records { backupFileCheckCache[destinationID, default: [:]][k] = r }
+            for (k, r) in records {
+                backupFileCheckCache[destinationID, default: [:]][k] = r
+                if r.matched, let hex = r.xxh64 {
+                    backupVerifiedVersionCache[destinationID, default: []].insert(hex)
+                }
+            }
         }
+    }
+
+    private func loadBackupVerifiedVersions() {
+        query("SELECT dest_id, xxh64 FROM backup_verified_versions") { s in
+            guard let d = sqlite3_column_text(s, 0), let h = sqlite3_column_text(s, 1) else { return }
+            backupVerifiedVersionCache[String(cString: d), default: []].insert(String(cString: h))
+        }
+    }
+
+    /// True when `destinationID` has recorded a checksum-verified (`matched == true`) copy whose
+    /// exact content hash matches `xxh64` — either live in `backup_hashes`/`backup_file_checks`
+    /// or previously verified and retained in its `_Parity` archive. Works even when the drive is
+    /// currently disconnected.
+    public func hasVerifiedHash(destinationID: String, xxh64: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if backupVerifiedVersionCache[destinationID]?.contains(xxh64) == true { return true }
+        if backupHashCache[destinationID]?.values.contains(where: { $0.matched && $0.xxh64 == xxh64 }) == true {
+            return true
+        }
+        if backupFileCheckCache[destinationID]?.values.contains(where: { $0.matched && $0.xxh64 == xxh64 }) == true {
+            return true
+        }
+        return false
     }
 
     public func removeBackupHashes(destinationID: String) {
@@ -598,6 +642,7 @@ public final class IndexStore: @unchecked Sendable {
         let ok = inTransaction {
             run("DELETE FROM backup_hashes WHERE dest_id=?", [.text(destinationID)])
                 && run("DELETE FROM backup_file_checks WHERE dest_id=?", [.text(destinationID)])
+                && run("DELETE FROM backup_verified_versions WHERE dest_id=?", [.text(destinationID)])
                 && run("DELETE FROM backup_manifest WHERE dest_id=?", [.text(destinationID)])
                 && run("DELETE FROM backup_partials WHERE dest_id=?", [.text(destinationID)])
                 && run("DELETE FROM backup_strides WHERE dest_id=?", [.text(destinationID)])
@@ -605,6 +650,7 @@ public final class IndexStore: @unchecked Sendable {
         if ok {
             backupHashCache[destinationID] = nil
             backupFileCheckCache[destinationID] = nil
+            backupVerifiedVersionCache[destinationID] = nil
             backupManifestCache[destinationID] = nil
             backupPartialCache[destinationID] = nil
             backupStrideCache[destinationID] = nil
