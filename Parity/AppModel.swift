@@ -326,6 +326,11 @@ final class AppModel {
             let watching = !(watcher?.paths.isEmpty ?? true)
             if roots != lastScannedRoots || pollingRequired || safetyDue || !watching {
                 await rescanProject()
+            } else if let project, backupsAreStale(for: project), !isRefreshingBackups,
+                      !isSyncingBackups, !isVerifyingBackups {
+                isRefreshingBackups = true
+                await refreshBackups(verifyHash: false)
+                isRefreshingBackups = false
             }
         }
     }
@@ -2060,6 +2065,8 @@ final class AppModel {
             alert.messageText = "\(dest.volumeName) Needs Attention"
             var parts: [String] = []
             if status.missingCount > 0 { parts.append("\(Fmt.plural(status.missingCount, "CR3")) not copied yet") }
+            if status.fileMissingCount > 0 { parts.append("\(Fmt.plural(status.fileMissingCount, "other file")) missing") }
+            if status.fileOutOfDateCount > 0 { parts.append("\(Fmt.plural(status.fileOutOfDateCount, "other file")) out of date") }
             if status.damagedCount > 0 { parts.append("\(Fmt.plural(status.damagedCount, "damaged file"))") }
             if status.hashMismatchCount > 0 { parts.append("\(Fmt.plural(status.hashMismatchCount, "CR3 checksum mismatch", "CR3 checksum mismatches"))") }
             if status.fileMismatchCount > 0 { parts.append("\(Fmt.plural(status.fileMismatchCount, "other file differs", "other files differ"))") }

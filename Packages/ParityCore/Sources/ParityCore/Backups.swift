@@ -570,9 +570,15 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var fileCheckedCount = 0
     /// Relative paths of other session files whose backup copy differs from the session.
     public var fileMismatchPaths: [String] = []
+    /// Relative paths of other session files missing from the backup.
+    public var fileMissingPaths: [String] = []
+    /// Relative paths of other session files whose backup copy differs in size or modification date.
+    public var fileOutOfDatePaths: [String] = []
     /// Other session files with an in-sync backup copy that hasn't been checksum-compared yet.
     public var filePendingCount = 0
     public var fileMismatchCount: Int { fileMismatchPaths.count }
+    public var fileMissingCount: Int { fileMissingPaths.count }
+    public var fileOutOfDateCount: Int { fileOutOfDatePaths.count }
 
     /// Frames and other files still waiting for a checksum comparison.
     public var checksumPendingCount: Int { hashPendingCount + filePendingCount }
@@ -582,7 +588,10 @@ public struct BackupStatus: Sendable, Hashable, Identifiable {
     public var checksumCheckedCount: Int { hashCheckedCount + fileCheckedCount }
 
     public var isComplete: Bool {
-        isConnected && !isChecking && !isWholeDrive && !driveFailing && missingCount == 0 && damagedCount == 0 && checksumMismatchCount == 0 && hashReadErrorCount == 0
+        isConnected && !isChecking && !isWholeDrive && !driveFailing
+            && missingCount == 0 && damagedCount == 0
+            && fileMissingCount == 0 && fileOutOfDateCount == 0
+            && checksumMismatchCount == 0 && hashReadErrorCount == 0
     }
 
     public var isHashVerified: Bool {
@@ -1095,22 +1104,33 @@ public enum BackupVerifier {
             }
         }
 
-        // Every other file the sync copies (video, sidecars, exports), compared path for path once the
-        // backup copy is in sync (same size and modification date). Out-of-sync files are the sync's job.
+        // Every other file the sync copies (video, non-CR3 RAWs, sidecars, exports): check presence,
+        // size and modification date first so missing or out-of-date copies are always reported
+        // (including in Verify Only mode), and queue in-sync copies for checksum verification.
         let storedFiles = store?.backupFileChecks(destinationID: destination.id) ?? [:]
         var fileChecked = 0
         var fileMismatches: [String] = []
+        var fileMissing: [String] = []
+        var fileOutOfDate: [String] = []
         var pendingFiles: [PendingPair] = []
         let primaryRoot = URL(fileURLWithPath: destination.primarySessionID, isDirectory: true)
-        for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
-            let backupURL = destination.backupURL.appendingPathComponent(rel)
-            guard let bs = FileStamp.of(backupURL), bs.size == ps.size,
-                  abs(bs.mtime - ps.mtime) <= mtimeTolerance else { continue }
-            if let r = storedFiles[rel], r.isCurrent(primary: ps, backup: bs) {
-                fileChecked += 1
-                if r.matched { lastVerified = max(lastVerified ?? r.at, r.at) } else { fileMismatches.append(rel) }
-            } else {
-                pendingFiles.append(PendingPair(key: rel, primary: primaryURL, backup: backupURL))
+        if !isWholeDrive {
+            for (rel, primaryURL, ps) in otherSessionFiles(in: primaryRoot, now: now, settleWindow: settleWindow, includeCaptureOneCaches: includeCaptureOneCaches) {
+                let backupURL = destination.backupURL.appendingPathComponent(rel)
+                guard let bs = FileStamp.of(backupURL) else {
+                    fileMissing.append(rel)
+                    continue
+                }
+                guard bs.size == ps.size, abs(bs.mtime - ps.mtime) <= mtimeTolerance else {
+                    fileOutOfDate.append(rel)
+                    continue
+                }
+                if let r = storedFiles[rel], r.isCurrent(primary: ps, backup: bs) {
+                    fileChecked += 1
+                    if r.matched { lastVerified = max(lastVerified ?? r.at, r.at) } else { fileMismatches.append(rel) }
+                } else {
+                    pendingFiles.append(PendingPair(key: rel, primary: primaryURL, backup: backupURL))
+                }
             }
         }
 
@@ -1219,6 +1239,8 @@ public enum BackupVerifier {
         )
         status.fileCheckedCount = fileChecked
         status.fileMismatchPaths = fileMismatches.sorted()
+        status.fileMissingPaths = fileMissing.sorted()
+        status.fileOutOfDatePaths = fileOutOfDate.sorted()
         status.filePendingCount = pendingFiles.count - filesComparedNow
         return status
     }
@@ -1267,19 +1289,28 @@ public enum BackupVerifier {
     static func otherSessionFiles(in root: URL, now: Date, settleWindow: TimeInterval, includeCaptureOneCaches: Bool = false) -> [(String, URL, FileStamp)] {
         let root = root.standardizedFileURL
         let rootParts = root.pathComponents
-        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
-                                                     options: []) else { return [] }
+        guard let e = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
+            options: []
+        ) else { return [] }
         let nowSecs = now.timeIntervalSince1970
         var out: [(String, URL, FileStamp)] = []
         for case let raw as URL in e {
+            let rv = try? raw.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
             let url = raw.standardizedFileURL
             let parts = url.pathComponents
             guard parts.starts(with: rootParts), parts.count > rootParts.count else { continue }
             let relParts = Array(parts.dropFirst(rootParts.count))
-            if (try? raw.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            if rv?.isSymbolicLink == true {
+                if rv?.isDirectory == true { e.skipDescendants() }
+                continue
+            }
+            if rv?.isDirectory == true {
                 if BackupExclusions.shouldSkipDirectory(relativeComponents: relParts, includeCaptureOneCaches: includeCaptureOneCaches) { e.skipDescendants() }
                 continue
             }
+            guard rv?.isRegularFile == true else { continue }
             let name = relParts.last ?? ""
             let ext = (name as NSString).pathExtension.lowercased()
             if ext == "cr3" || ext == "cosessiondb" || BackupExclusions.shouldSkipFile(name: name) { continue }
@@ -1408,13 +1439,15 @@ public enum WrapNotes {
                     if b.driveFailing { details.append("repeated I/O errors — drive may be failing") }
                     if b.isWholeDrive { details.append("whole drive — not synced") }
                     if b.missingCount > 0 { details.append("\(b.missingCount.formatted()) missing") }
+                    if b.fileMissingCount > 0 { details.append("\(b.fileMissingCount.formatted()) other \(b.fileMissingCount == 1 ? "file" : "files") missing") }
+                    if b.fileOutOfDateCount > 0 { details.append("\(b.fileOutOfDateCount.formatted()) other \(b.fileOutOfDateCount == 1 ? "file" : "files") out of date") }
                     if b.damagedCount > 0 { details.append("\(b.damagedCount.formatted()) damaged") }
                     if b.hashMismatchCount > 0 { details.append("\(b.hashMismatchCount.formatted()) CR3 checksum mismatch") }
                     if b.fileMismatchCount > 0 { details.append("\(b.fileMismatchCount.formatted()) other \(b.fileMismatchCount == 1 ? "file" : "files") checksum mismatch") }
                     if b.hashReadErrorCount > 0 { details.append("\(b.hashReadErrorCount.formatted()) unreadable") }
                     if b.backupOnlyCount > 0 { details.append("\(b.backupOnlyCount.formatted()) backup-only") }
                     let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
-                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) intact\(suffix)")
+                    lines.append("  • \(b.destination.volumeName): \(b.matchedCount.formatted())/\(b.primaryCR3Count.formatted()) copied\(suffix)")
                 }
             }
         }
@@ -1559,6 +1592,8 @@ public enum WrapNotes {
                 let checksums: String
                 if b.checksumMismatchCount > 0 {
                     checksums = "\(b.checksumMismatchCount.formatted()) mismatch"
+                } else if b.hashReadErrorCount > 0 {
+                    checksums = "\(b.hashReadErrorCount.formatted()) unreadable"
                 } else if b.isHashVerified {
                     checksums = "xxHash64 verified (\(b.checksumCheckedCount.formatted()))"
                 } else if b.checksumCheckedCount > 0 {
@@ -1568,12 +1603,17 @@ public enum WrapNotes {
                 }
                 var notes: [String] = []
                 if b.driveFailing { notes.append("Repeated I/O errors — drive may be failing") }
+                if b.isWholeDrive { notes.append("Whole drive — not synced") }
                 if b.missingCount > 0 { notes.append("\(b.missingCount.formatted()) missing") }
+                if b.fileMissingCount > 0 { notes.append("\(b.fileMissingCount.formatted()) other \(b.fileMissingCount == 1 ? "file" : "files") missing") }
+                if b.fileOutOfDateCount > 0 { notes.append("\(b.fileOutOfDateCount.formatted()) other \(b.fileOutOfDateCount == 1 ? "file" : "files") out of date") }
                 if b.damagedCount > 0 { notes.append("\(b.damagedCount.formatted()) damaged") }
+                if b.checksumMismatchCount > 0 { notes.append("\(b.checksumMismatchCount.formatted()) checksum \(b.checksumMismatchCount == 1 ? "mismatch" : "mismatches")") }
+                if b.hashReadErrorCount > 0 { notes.append("\(b.hashReadErrorCount.formatted()) unreadable") }
                 if b.backupOnlyCount > 0 { notes.append("\(b.backupOnlyCount.formatted()) backup-only") }
                 if b.isOnSessionDrive { notes.append("Same drive as session") }
                 if let spaceWarn = b.spaceStatus?.warningText { notes.append(spaceWarn) }
-                let statusText = notes.isEmpty ? "Intact" : notes.joined(separator: "; ")
+                let statusText = notes.isEmpty && b.isComplete ? "Intact" : (notes.isEmpty ? "Incomplete" : notes.joined(separator: "; "))
                 lines.append("| \(b.destination.volumeName) | \(mode) | \(coverage) | \(checksums) | \(free) | \(statusText) |")
             }
             lines.append("")

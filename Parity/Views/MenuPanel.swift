@@ -960,6 +960,8 @@ struct MenuPanel: View {
         if s.driveFailing { issues.append("repeated I/O errors — drive may be failing") }
         if s.backupOnlyCount > 0 { issues.append("\(s.backupOnlyCount.formatted()) backup-only") }
         if s.missingCount > 0 { issues.append("\(s.missingCount.formatted()) not copied yet") }
+        if s.fileMissingCount > 0 { issues.append("\(s.fileMissingCount.formatted()) other \(s.fileMissingCount == 1 ? "file" : "files") missing") }
+        if s.fileOutOfDateCount > 0 { issues.append("\(s.fileOutOfDateCount.formatted()) other \(s.fileOutOfDateCount == 1 ? "file" : "files") out of date") }
         if s.damagedCount > 0 { issues.append("\(s.damagedCount.formatted()) damaged") }
         if s.hashReadErrorCount > 0 { issues.append("\(s.hashReadErrorCount.formatted()) unreadable") }
         if s.hashMismatchCount > 0 { issues.append("\(s.hashMismatchCount.formatted()) checksum \(s.hashMismatchCount == 1 ? "mismatch" : "mismatches")") }
