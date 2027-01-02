@@ -224,7 +224,7 @@ struct Scenario {
         bytes[bytes.count - 5000] ^= 0xFF
         try bytes.write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, hashVerify: true) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: []) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
     }
 
@@ -233,8 +233,84 @@ struct Scenario {
         let item = try #require(s.reconcile(s.scan()).items.first)
         try SyntheticCR3.stub(of: Data(contentsOf: sessionCopy)).write(to: sessionCopy)
 
-        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, hashVerify: false) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item, cardID: s.card.id, backupDestinations: []) }
         #expect(FileManager.default.fileExists(atPath: cardCopy.path))
+    }
+
+    @Test("Card clearing requires a connected, verified backup (#136)")
+    func cardClearingRequiresVerifiedBackup() throws {
+        let fm = FileManager.default
+        var s = try Scenario()
+        let f1 = s.frame(hours: 0)
+        let f2 = s.frame(hours: 0.01)
+        let fTrash = s.frame(hours: 0.02)
+        _ = try s.putInSession(f1, name: "A_0001.CR3")
+        _ = try s.putInSession(f2, name: "A_0002.CR3")
+        _ = try s.putInSession(fTrash, folder: "Trash", name: "A_0003.CR3")
+        let card1 = try s.putOnCard(f1.data, name: "IMG_0001.CR3")
+        let card2 = try s.putOnCard(f2.data, name: "IMG_0002.CR3")
+        let cardTrash = try s.putOnCard(fTrash.data, name: "IMG_0003.CR3")
+
+        let support = s.root.appendingPathComponent("support")
+        let store = try IndexStore(directory: support)
+        let op = Operator(store: store, audit: AuditLog(directory: support))
+        let report = s.reconcile(s.scan())
+        let item1 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0001.CR3" })
+        let item2 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0002.CR3" })
+        let itemTrash = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0003.CR3" })
+        #expect(itemTrash.verdict == .trashed)
+
+        // 1. No backup configured: every frame (including Trash) stays on the card.
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: []) }
+        #expect(throws: ParityError.self) { try op.deleteFromCard(itemTrash, cardID: s.card.id, backupDestinations: []) }
+        #expect(fm.fileExists(atPath: card1.path))
+        #expect(fm.fileExists(atPath: cardTrash.path))
+
+        let sessionRef = SessionRef(url: s.session)
+
+        // 2. Unverified backup copy (file exists on drive, no verified hash record): stays on the card.
+        let backupRoot = s.root.appendingPathComponent("BackupA/\(sessionRef.name)", isDirectory: true)
+        try fm.createDirectory(at: backupRoot.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        let unverifiedCopy = backupRoot.appendingPathComponent("Capture/A_0001.CR3")
+        try f1.data.write(to: unverifiedCopy)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "BackupA", syncMode: .sync)
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest]) }
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 3. Sync ONLY f1 and fTrash (remove f2 temporarily or sync all then corrupt f2 on backup).
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+
+        // 4. Disconnected backup (non-existent folder / wrong volume UUID): keeps frame on card.
+        let disconnectedDest = BackupDestination(
+            primarySessionID: sessionRef.id,
+            backupURL: s.root.appendingPathComponent("MissingDrive/\(sessionRef.name)", isDirectory: true),
+            volumeName: "Missing",
+            syncMode: .sync
+        )
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [disconnectedDest]) }
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 5. Mismatched backup on f2 (corrupted bytes on backup drive): keeps f2 on card.
+        let backup2 = backupRoot.appendingPathComponent("Capture/A_0002.CR3")
+        var tampered = try Data(contentsOf: backup2)
+        tampered[tampered.count - 4096] ^= 0xFF
+        try tampered.write(to: backup2)
+        #expect(throws: ParityError.self) { try op.deleteFromCard(item2, cardID: s.card.id, backupDestinations: [dest]) }
+        #expect(fm.fileExists(atPath: card2.path))
+
+        // 6. Mixed selection: f1 (intact + verified backup) and fTrash (trashed + verified backup) clear;
+        //    f2 (mismatched backup) stays on the card.
+        var cleared: [String] = []
+        for item in [item1, item2, itemTrash] {
+            if (try? op.deleteFromCard(item, cardID: s.card.id, backupDestinations: [dest])) != nil {
+                cleared.append(item.file.cameraName)
+            }
+        }
+        #expect(Set(cleared) == Set(["IMG_0001.CR3", "IMG_0003.CR3"]))
+        #expect(!fm.fileExists(atPath: card1.path))
+        #expect(fm.fileExists(atPath: card2.path))
+        #expect(!fm.fileExists(atPath: cardTrash.path))
     }
 
     @Test func unmatchedDeleteRefusesFramesThatHaveASessionCopy() throws {

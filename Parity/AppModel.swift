@@ -2770,16 +2770,21 @@ final class AppModel {
         guard total > 0 else { return }
         card.phase = .working(label: "Clearing card", done: 0, total: total)
         card.lastRecoveredURLs = []
-        let hash = settings.hashBeforeDelete
+        let destinations = settings.backupDestinations
         Task {
             let done = await run(card, label: "Clearing card", items: toDelete) { op, item, id in
                 item.verdict == .missing
                     ? try op.deleteUnmatchedFromCard(item, cardID: id)
-                    : try op.deleteFromCard(item, cardID: id, hashVerify: hash)
+                    : try op.deleteFromCard(item, cardID: id, backupDestinations: destinations)
             }
-            card.lastResult = done.count == total
-                ? "Cleared \(done.count.formatted()) \(done.count == 1 ? "frame" : "frames") from \(card.ref.name)."
-                : "Cleared \(done.count.formatted()) of \(total.formatted()) frames from \(card.ref.name)."
+            let kept = total - done.count
+            if kept == 0 {
+                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name)."
+            } else if done.count == 0 {
+                card.lastResult = "Kept \(Fmt.plural(kept, "frame")) on \(card.ref.name) — no connected, verified backup."
+            } else {
+                card.lastResult = "Cleared \(Fmt.plural(done.count, "frame")) from \(card.ref.name); kept \(Fmt.plural(kept, "frame")) without a verified backup."
+            }
             if cards.contains(where: { $0.id == card.id }) {
                 scan(card, preserveErrors: true)
             }

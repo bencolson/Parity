@@ -215,12 +215,10 @@ struct VerificationSettingsView: View {
 
             Section {
                 Toggle("Allow clearing verified frames from cards", isOn: $settings.allowCardDeletion)
-                Toggle("Verify checksums before deleting", isOn: $settings.hashBeforeDelete)
-                    .disabled(!settings.allowCardDeletion)
             } header: {
                 Text("Card Clearing")
             } footer: {
-                Text("When card clearing is off, memory cards are read-only.")
+                Text("When card clearing is off, memory cards are read-only. Clearing always checks the session copy from disk and requires at least one connected, verified backup.")
             }
         }
         .formStyle(.grouped)
