@@ -218,7 +218,7 @@ struct Scenario {
         let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "BackupSetup", syncMode: .sync)
         let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
         #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
-        return (s, Operator(store: store, audit: AuditLog(directory: support)), sessionCopy, cardCopy, dest)
+        return (s, Operator(store: store, audit: AuditLog(directory: support), isSameDrive: { _, _ in false }), sessionCopy, cardCopy, dest)
     }
 
     @Test func keepsCardFileWhenSessionCopyDiffers() throws {
@@ -259,7 +259,7 @@ struct Scenario {
 
         let support = s.root.appendingPathComponent("support")
         let store = try IndexStore(directory: support)
-        let op = Operator(store: store, audit: AuditLog(directory: support))
+        let op = Operator(store: store, audit: AuditLog(directory: support), isSameDrive: { _, _ in false })
         let report = s.reconcile(s.scan())
         let item1 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0001.CR3" })
         let item2 = try #require(report.items.first { $0.file.url.lastPathComponent == "IMG_0002.CR3" })
@@ -317,6 +317,46 @@ struct Scenario {
         #expect(!fm.fileExists(atPath: card1.path))
         #expect(fm.fileExists(atPath: card2.path))
         #expect(!fm.fileExists(atPath: cardTrash.path))
+    }
+
+    @Test("Same-drive verified backup refuses by default and succeeds with explicit override (#136)")
+    func sameDriveBackupRefusedByDefaultAndAllowedWithOverride() throws {
+        let fm = FileManager.default
+        var s = try Scenario()
+        let f1 = s.frame(hours: 0)
+        _ = try s.putInSession(f1, name: "A_0001.CR3")
+        let card1 = try s.putOnCard(f1.data, name: "IMG_0001.CR3")
+
+        let support = s.root.appendingPathComponent("support")
+        let store = try IndexStore(directory: support)
+        let audit = AuditLog(directory: support)
+        // Scan before creating the backup copy under the same root so SessionLocator matches the master session.
+        let item1 = try #require(s.reconcile(s.scan()).items.first)
+        // Use the default Operator with the real BackupDiscovery.isOnSameDrive check:
+        // both session and backup live on the same temp volume.
+        let op = Operator(store: store, audit: audit)
+        let sessionRef = SessionRef(url: s.session)
+        let backupRoot = s.root.appendingPathComponent("SameDiskBackup/\(sessionRef.name)", isDirectory: true)
+        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+        let dest = BackupDestination(primarySessionID: sessionRef.id, backupURL: backupRoot, volumeName: "Macintosh HD", syncMode: .sync)
+        let plan = BackupPlanner.plan(primarySession: sessionRef, destination: dest, store: store, policy: BackupSyncPolicy(settleWindow: 0))
+        #expect(BackupSyncer.execute(plan: plan, store: store, audit: nil).succeeded)
+
+        // 1. Default: refuses with `.sameDriveBackupOnly` and keeps the frame on the card.
+        var caughtSameDrive = false
+        do {
+            _ = try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest])
+        } catch ParityError.sameDriveBackupOnly {
+            caughtSameDrive = true
+        }
+        #expect(caughtSameDrive, "Verified backup on the same physical drive must throw sameDriveBackupOnly by default")
+        #expect(fm.fileExists(atPath: card1.path))
+
+        // 2. Explicit user override: succeeds after full off-disk checksum verification and logs override.
+        _ = try op.deleteFromCard(item1, cardID: s.card.id, backupDestinations: [dest], allowSameDriveBackup: true)
+        #expect(!fm.fileExists(atPath: card1.path))
+        let auditText = try String(contentsOf: audit.url, encoding: .utf8)
+        #expect(auditText.contains("same-drive-override"))
     }
 
     @Test func unmatchedDeleteRefusesFramesThatHaveASessionCopy() throws {

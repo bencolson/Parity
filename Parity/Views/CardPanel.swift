@@ -468,7 +468,7 @@ struct CardPanel: View {
     }
 
     private func deleteMessage(verified: Int, skipped: Int) -> String {
-        var message = "Each matched frame is checked byte-for-byte against the session copy on disk and requires at least one connected, verified backup before it is removed. Matched frames without a verified backup stay on the card."
+        var message = "Each matched frame is checked byte-for-byte against the session copy on disk and requires at least one connected, verified backup on a separate drive before it is removed. Matched frames without a verified backup stay on the card."
         if skipped > 0 {
             let verb = skipped == 1 ? "exists" : "exist"
             message += "\n\n\(Fmt.plural(skipped, "skipped frame")) \(verb) only on this card and will be permanently deleted without a backup check."

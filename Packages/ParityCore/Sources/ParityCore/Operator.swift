@@ -39,10 +39,18 @@ public struct BackupRecoveryResult: Sendable, Hashable {
 public final class Operator: Sendable {
     public let store: IndexStore
     public let audit: AuditLog
+    private let isSameDrive: @Sendable (URL, URL) -> Bool
 
     public init(store: IndexStore, audit: AuditLog) {
         self.store = store
         self.audit = audit
+        self.isSameDrive = BackupDiscovery.isOnSameDrive
+    }
+
+    init(store: IndexStore, audit: AuditLog, isSameDrive: @escaping @Sendable (URL, URL) -> Bool) {
+        self.store = store
+        self.audit = audit
+        self.isSameDrive = isSameDrive
     }
 
     // MARK: Repair crxp stub in place
@@ -313,13 +321,16 @@ public final class Operator: Sendable {
 
     /// Deletes a card frame only after verifying, directly off disk (`F_NOCACHE`), that:
     /// 1. The matched session copy is still intact and byte-identical to the card file.
-    /// 2. At least one configured backup drive for that session is currently connected and holds
-    ///    a verified, unchanged copy of the same frame (matching its recorded checksum and file stamp).
+    /// 2. At least one configured backup drive on a different physical disk from the session is
+    ///    currently connected and holds a verified, unchanged copy of the same frame (matching its
+    ///    recorded checksum and file stamp). Pass `allowSameDriveBackup: true` only after an
+    ///    explicit user override when the only verified backup shares the session's physical disk.
     /// Applies equally to frames in Capture, Selects, and session Trash.
     public func deleteFromCard(
         _ item: CardItem,
         cardID: String,
-        backupDestinations: [BackupDestination]
+        backupDestinations: [BackupDestination],
+        allowSameDriveBackup: Bool = false
     ) throws -> OperationRecord {
         guard item.verdict == .intact || item.verdict == .trashed, let match = item.match, let key = item.file.key else {
             throw ParityError.preflight("\(item.file.cameraName) is not safely in a session")
@@ -340,12 +351,15 @@ public final class Operator: Sendable {
             match: match,
             key: key,
             expectedHash: cardHash,
-            destinations: backupDestinations
+            destinations: backupDestinations,
+            allowSameDriveBackup: allowSameDriveBackup
         )
 
         guard unlink(item.file.url.path) == 0 else { throw ParityError.io("Delete \(item.file.cameraName) from card", errno) }
-        log("delete-from-card", cardID: cardID, src: item.file.url, dst: match.url, key: key, hash: cardHash,
-            note: "verified-backup=\(verifiedBackup.destination.volumeName)")
+        let note = verifiedBackup.onSameDrive
+            ? "verified-backup=\(verifiedBackup.destination.volumeName); same-drive-override"
+            : "verified-backup=\(verifiedBackup.destination.volumeName)"
+        log("delete-from-card", cardID: cardID, src: item.file.url, dst: match.url, key: key, hash: cardHash, note: note)
         store.setResolution(Resolution(frameKey: key.description, action: .deletedFromCard, detail: cardID, at: Date()))
         return OperationRecord(action: .deletedFromCard, source: item.file.url, destination: match.url, xxh64: cardHash)
     }
@@ -355,8 +369,9 @@ public final class Operator: Sendable {
         match: SessionFile,
         key: FrameKey,
         expectedHash: UInt64,
-        destinations: [BackupDestination]
-    ) throws -> (destination: BackupDestination, url: URL) {
+        destinations: [BackupDestination],
+        allowSameDriveBackup: Bool
+    ) throws -> (destination: BackupDestination, url: URL, onSameDrive: Bool) {
         let sessionDests = destinations.filter { $0.primarySessionID == match.session.id }
         guard !sessionDests.isEmpty else {
             throw ParityError.preflight("\(item.file.cameraName) has no backup drive configured; file kept on card")
@@ -373,6 +388,7 @@ public final class Operator: Sendable {
         var sawDisconnectedVerified = false
         var sawUnverifiedCopy = false
         var sawMismatch = false
+        var sameDriveVerifiedVolumes: [String] = []
 
         for dest in sessionDests {
             let record = store.backupHashes(destinationID: dest.id)[keyStr]
@@ -393,7 +409,10 @@ public final class Operator: Sendable {
                 if record?.matched == true { sawDisconnectedVerified = true }
                 continue
             }
-            sawConnectedDrive = true
+            let onSameDrive = isSameDrive(dest.backupURL, match.session.url)
+            if !onSameDrive || allowSameDriveBackup {
+                sawConnectedDrive = true
+            }
 
             // Look for the backup copy at its mirrored relative path first, then via the sync manifest
             // (in case the frame was renamed or moved to Trash/Selects on the primary).
@@ -419,26 +438,35 @@ public final class Operator: Sendable {
                 }
                 let stampMatches = FileStamp.same(bStamp.mtime, record.backupMtime)
                     && (record.backupCtime.map { FileStamp.same(bStamp.ctime, $0) } ?? false)
+                let verified: Bool
                 if stampMatches, let storedHex = record.xxh64 {
-                    if storedHex == expectedHex {
-                        return (dest, candidate)
-                    } else {
-                        sawMismatch = true
-                        continue
-                    }
-                }
-                // Stamp changed or legacy record lacked ctime/hex: re-read the backup copy off disk.
-                if let liveHash = try? XXHash64.hashFile(candidate, noCache: true), liveHash == expectedHash {
+                    verified = (storedHex == expectedHex)
+                } else if let liveHash = try? XXHash64.hashFile(candidate, noCache: true), liveHash == expectedHash {
                     // Only treat a stale-stamp file as verified if the stored record itself matched and
                     // had no conflicting hash; otherwise a silent modification stays unverified/mismatched.
-                    if record.xxh64 == nil || record.xxh64 == expectedHex {
-                        return (dest, candidate)
+                    verified = (record.xxh64 == nil || record.xxh64 == expectedHex)
+                } else {
+                    verified = false
+                }
+                if verified {
+                    if !onSameDrive || allowSameDriveBackup {
+                        return (dest, candidate, onSameDrive)
                     }
+                    if !sameDriveVerifiedVolumes.contains(dest.volumeName) {
+                        sameDriveVerifiedVolumes.append(dest.volumeName)
+                    }
+                    break
                 }
                 sawMismatch = true
             }
         }
 
+        if !sameDriveVerifiedVolumes.isEmpty {
+            let names = sameDriveVerifiedVolumes.joined(separator: ", ")
+            throw ParityError.sameDriveBackupOnly(
+                "\(item.file.cameraName): the only verified backup is on the same drive as the session (\(names)); file kept on card"
+            )
+        }
         if !sawConnectedDrive {
             let reason = sawDisconnectedVerified
                 ? "backup drive isn't connected"

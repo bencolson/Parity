@@ -218,7 +218,7 @@ import Testing
         let syncRes = BackupSyncer.execute(plan: syncPlan, store: store, audit: nil)
         #expect(syncRes.succeeded)
 
-        _ = try op.deleteFromCard(del, cardID: fx.card.id, backupDestinations: [backupDest])
+        _ = try op.deleteFromCard(del, cardID: fx.card.id, backupDestinations: [backupDest], allowSameDriveBackup: true)
         #expect(!FileManager.default.fileExists(atPath: del.file.url.path))
         #expect(FileManager.default.fileExists(atPath: del.match!.url.path))
     }
