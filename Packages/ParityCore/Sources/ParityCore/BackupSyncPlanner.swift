@@ -35,6 +35,7 @@ public enum BackupPlanner {
         openCaptureOneSessionURL: URL? = nil,
         allowCreateDestinationRoot: Bool = false,
         destinationProfileOverride: BackupVolumeProfile? = nil,
+        availableDestinationBytesOverride: UInt64? = nil,
         now: Date = Date()
     ) -> BackupSyncPlan {
         let fm = FileManager.default
@@ -151,9 +152,6 @@ public enum BackupPlanner {
             warnings: &preflightWarnings
         ) {
             return fail(.permissionDenied(readErr), srcProfile: sourceProfile, profile: profile)
-        }
-        if !incompatiblePaths.isEmpty {
-            return fail(.incompatiblePaths(incompatiblePaths.sorted()), srcProfile: sourceProfile, profile: profile)
         }
 
         // 8. Scan destination tree (if it exists).
@@ -480,37 +478,81 @@ public enum BackupPlanner {
             ))
         }
 
-        copies.sort { $0.relativePath < $1.relativePath }
+        // Order copies so camera captures always back up ahead of sidecars and caches, newest first.
+        copies.sort(by: BackupSyncPlan.CopyItem.isHigherPriority)
         moves.sort { $0.toRelativePath < $1.toRelativePath }
         archives.sort { $0.relativePath < $1.relativePath }
-        skipped.sort { $0.relativePath < $1.relativePath }
 
         // Keep only stale temp files that do NOT belong to an active resumable copy.
         let staleToClean = staleTemps.filter { !activePartialPaths.contains($0.standardizedFileURL.path) }
 
         // 12. Block-rounded space calculation with safety headroom & pre-flight free-space check.
-        let totalCopyBytes = copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
-        var netNeeded: UInt64 = 0
-        for c in copies {
+        // When space is short for the full plan, keep the highest-priority / newest files that fit
+        // (captures first, newest first) and report the rest instead of copying nothing.
+        func copyNetBytes(_ c: BackupSyncPlan.CopyItem) -> UInt64 {
             let roundedRem = profile.roundedBlockSize(c.bytesRemaining)
             if c.isOverwrite && !policy.archiveReplacedFiles && !c.isSQLiteSessionDB {
                 let existingSize = dstEntries[canonicalKey(c.relativePath)]?.size ?? 0
                 let delta = c.sourceSize > existingSize ? profile.roundedBlockSize(c.sourceSize - existingSize) : 0
                 // Safe temp swap briefly needs the full new file size alongside the old copy.
-                netNeeded &+= max(roundedRem, delta)
-            } else {
-                netNeeded &+= roundedRem
+                return max(roundedRem, delta)
             }
+            return roundedRem
         }
-        let available = BackupVolumeCheck.availableCapacity(at: dstExists ? backupRoot : volumeURL)
+
+        var netNeeded: UInt64 = copies.reduce(UInt64(0)) { $0 &+ copyNetBytes($1) }
+        let available = availableDestinationBytesOverride ?? BackupVolumeCheck.availableCapacity(at: dstExists ? backupRoot : volumeURL)
         var issue: BackupPreflightIssue? = nil
+        var spaceSkippedCopies: [BackupSyncPlan.CopyItem] = []
         if let avail = available, netNeeded > 0 {
             let headroom = max(policy.spaceHeadroomBytes, UInt64(Double(netNeeded) * policy.spaceHeadroomRatio))
             let requiredWithHeadroom = netNeeded &+ headroom
             if requiredWithHeadroom > avail {
-                issue = .insufficientSpace(needed: requiredWithHeadroom, available: avail)
+                var fitting: [BackupSyncPlan.CopyItem] = []
+                var notFitting: [BackupSyncPlan.CopyItem] = []
+                var runningNet: UInt64 = 0
+                for c in copies {
+                    let cost = copyNetBytes(c)
+                    let candidateNet = runningNet &+ cost
+                    let candidateHeadroom = max(policy.spaceHeadroomBytes, UInt64(Double(candidateNet) * policy.spaceHeadroomRatio))
+                    if candidateNet &+ candidateHeadroom <= avail {
+                        fitting.append(c)
+                        runningNet = candidateNet
+                    } else {
+                        notFitting.append(c)
+                    }
+                }
+                if fitting.isEmpty {
+                    issue = .insufficientSpace(needed: requiredWithHeadroom, available: avail)
+                } else {
+                    copies = fitting
+                    spaceSkippedCopies = notFitting
+                    netNeeded = runningNet
+                    for nf in notFitting {
+                        skipped.append(.init(relativePath: nf.relativePath, reason: .insufficientSpace))
+                    }
+                    let fmt = ByteCountFormatter()
+                    fmt.countStyle = .file
+                    let skippedBytes = notFitting.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+                    preflightWarnings.append(
+                        "Low space on \(destination.volumeName): copying \(fitting.count.formatted()) \(fitting.count == 1 ? "file" : "files") that fit; \(notFitting.count.formatted()) \(notFitting.count == 1 ? "file" : "files") (\(fmt.string(fromByteCount: Int64(skippedBytes)))) couldn't fit."
+                    )
+                }
             }
         }
+        let sortedIncompatible = incompatiblePaths.sorted()
+        if issue == nil, !sortedIncompatible.isEmpty {
+            if copies.isEmpty && moves.isEmpty && archives.isEmpty {
+                issue = .incompatiblePaths(sortedIncompatible)
+            } else {
+                let first = sortedIncompatible[0]
+                let extra = sortedIncompatible.count > 1 ? " (+\(sortedIncompatible.count - 1) more)" : ""
+                preflightWarnings.append("Skipped \(sortedIncompatible.count.formatted()) incompatible \(sortedIncompatible.count == 1 ? "file" : "files"): \(first)\(extra)")
+            }
+        }
+        let totalCopyBytes = copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+        skipped.sort { $0.relativePath < $1.relativePath }
+
         if !profile.supportsExtendedAttributes {
             preflightWarnings.append("\(profile.filesystemType.uppercased()) does not support macOS extended attributes; Finder tags will be skipped.")
         }
@@ -521,7 +563,7 @@ public enum BackupPlanner {
             && archives.count >= policy.bulkRemovalMinCount
             && (Double(archives.count) / Double(dstCount)) >= policy.bulkRemovalThresholdRatio
 
-        return BackupSyncPlan(
+        var plan = BackupSyncPlan(
             destination: destination,
             primaryRoot: primaryRoot,
             backupRoot: backupRoot,
@@ -543,6 +585,9 @@ public enum BackupPlanner {
             requiresBulkRemovalConfirmation: bulkRemoval,
             plannedAt: now
         )
+        plan.incompatiblePaths = sortedIncompatible
+        plan.spaceSkippedCopies = spaceSkippedCopies
+        return plan
     }
 
     // MARK: Scanning helpers
@@ -662,6 +707,7 @@ public enum BackupPlanner {
             let inode = fileInode(url)
             if let reason = profile.validateEntry(relativePath: relPath, size: size) {
                 incompatiblePaths.append(reason)
+                skipped.append(.init(relativePath: relPath, reason: .incompatiblePath))
                 continue
             }
 
@@ -672,6 +718,7 @@ public enum BackupPlanner {
                         let ck = canonicalKey(relPath)
                         if let existing = entries[ck], existing.relativePath != relPath {
                             incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(relPath)'")
+                            skipped.append(.init(relativePath: relPath, reason: .incompatiblePath))
                             continue
                         }
                         entries[ck] = FileEntry(
@@ -695,6 +742,7 @@ public enum BackupPlanner {
             let ck = canonicalKey(relPath)
             if let existing = entries[ck], existing.relativePath != relPath {
                 incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(relPath)'")
+                skipped.append(.init(relativePath: relPath, reason: .incompatiblePath))
                 continue
             }
             entries[ck] = FileEntry(
@@ -748,6 +796,7 @@ public enum BackupPlanner {
                     let ck = canonicalKey(item.relativePath)
                     if let existing = entries[ck], existing.relativePath != item.relativePath {
                         incompatiblePaths.append("Case or Unicode path collision on destination: '\(existing.relativePath)' vs '\(item.relativePath)'")
+                        skipped.append(.init(relativePath: item.relativePath, reason: .incompatiblePath))
                         continue
                     }
                     entries[ck] = FileEntry(

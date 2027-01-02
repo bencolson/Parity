@@ -95,32 +95,80 @@ public enum BackupSyncer {
             result.finishedAt = Date()
             return result
         }
+        var heldForConfirmation = false
+        var heldBackupOnly = false
+        var heldBulkRemoval = false
         if let approval {
             if !approval.approves(inputPlan) {
-                result.confirmationBlocked = true
-                result.backupOnlyBlocked = inputPlan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(inputPlan)
-                result.bulkRemovalBlocked = inputPlan.requiresBulkRemovalConfirmation && !approval.approvesArchives(inputPlan)
-                result.finishedAt = Date()
-                return result
+                heldForConfirmation = true
+                heldBackupOnly = inputPlan.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(inputPlan)
+                heldBulkRemoval = inputPlan.requiresBulkRemovalConfirmation && !approval.approvesArchives(inputPlan)
             }
         } else {
             if inputPlan.requiresBackupOnlyConfirmation && !allowBackupOnlyArchive {
-                result.backupOnlyBlocked = true
-                result.confirmationBlocked = true
-                result.finishedAt = Date()
-                return result
+                heldBackupOnly = true
+                heldForConfirmation = true
             }
             if inputPlan.requiresBulkRemovalConfirmation && !allowBulkRemoval {
-                result.bulkRemovalBlocked = true
-                result.confirmationBlocked = true
-                result.finishedAt = Date()
-                return result
+                heldBulkRemoval = true
+                heldForConfirmation = true
             }
             if inputPlan.requiresSubstantialChangeConfirmation && !allowSubstantialChanges {
-                result.confirmationBlocked = true
-                result.finishedAt = Date()
-                return result
+                heldForConfirmation = true
             }
+        }
+        if heldForConfirmation {
+            // Brand-new files that don't exist on the backup yet still copy safely while
+            // overwrites, moves, archives, and deletions wait for explicit review.
+            if let additive = inputPlan.additiveOnlyPlan() {
+                var partial = run(
+                    plan: additive,
+                    store: store,
+                    audit: audit,
+                    allowBulkRemoval: false,
+                    allowBackupOnlyArchive: false,
+                    allowSubstantialChanges: false,
+                    approval: nil,
+                    gate: gate,
+                    shouldStop: shouldStop,
+                    writeSpeed: writeSpeed,
+                    priorCopyFailures: priorCopyFailures,
+                    throttleProgress: throttleProgress,
+                    progress: progress
+                )
+                partial.confirmationBlocked = true
+                partial.backupOnlyBlocked = heldBackupOnly
+                partial.bulkRemovalBlocked = heldBulkRemoval
+                return partial
+            }
+            result.confirmationBlocked = true
+            result.backupOnlyBlocked = heldBackupOnly
+            result.bulkRemovalBlocked = heldBulkRemoval
+            result.finishedAt = Date()
+            return result
+        }
+
+        // Record any non-fatal skipped items (low-space partial plan or incompatible filenames)
+        // so callers and logs report what couldn't copy alongside what did.
+        if !inputPlan.spaceSkippedCopies.isEmpty {
+            result.spaceSkippedCount = inputPlan.spaceSkippedCopies.count
+            result.spaceSkippedBytes = inputPlan.spaceSkippedCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+            let fmt = ByteCountFormatter()
+            fmt.countStyle = .file
+            audit?.append(.init(
+                action: "backup-warning",
+                destination: inputPlan.backupRoot.path,
+                note: "Low space: \(result.spaceSkippedCount) \(result.spaceSkippedCount == 1 ? "file" : "files") (\(fmt.string(fromByteCount: Int64(result.spaceSkippedBytes)))) couldn't fit"
+            ))
+        }
+        if !inputPlan.incompatiblePaths.isEmpty {
+            result.incompatibleSkippedCount = inputPlan.incompatiblePaths.count
+            result.incompatibleSkippedReasons = inputPlan.incompatiblePaths
+            audit?.append(.init(
+                action: "backup-warning",
+                destination: inputPlan.backupRoot.path,
+                note: "Skipped \(result.incompatibleSkippedCount) incompatible \(result.incompatibleSkippedCount == 1 ? "file" : "files"): \(inputPlan.incompatiblePaths.prefix(3).joined(separator: "; "))"
+            ))
         }
 
         // Backup copies rewritten with identical bytes but new dates (a Finder copy, a sync tool that
@@ -324,7 +372,7 @@ public enum BackupSyncer {
 
         // MARK: Phase 1 — Cycle-safe moves & renames
 
-        if !plan.moves.isEmpty {
+        if !plan.additiveOnly && !plan.moves.isEmpty {
             emit("Moving renamed files", nil)
             // Stage any move whose source is targeted by another move (breaks both cycles and upward/downward
             // rename chains regardless of execution order) or is a case-only rename.
@@ -587,76 +635,23 @@ public enum BackupSyncer {
             if shouldFlush { flushStoreBatches() }
         }
 
-        let sqliteCopies = plan.copies.filter(\.isSQLiteSessionDB)
-        let smallCopies = plan.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize < tuning.smallFileThresholdBytes }
-        let largeCopies = plan.copies.filter { !$0.isSQLiteSessionDB && $0.sourceSize >= tuning.smallFileThresholdBytes }
+        // Copies are sorted captures-first, newest-first (`CopyItem.isHigherPriority`).
+        // Run camera captures ahead of non-capture files, sidecars, caches, and `.cosessiondb`
+        // so an interrupted run always protects the newest captures first.
+        let orderedCopies = plan.copies.sorted(by: BackupSyncPlan.CopyItem.isHigherPriority)
+        let sqliteCopies = orderedCopies.filter(\.isSQLiteSessionDB)
+        let largeCaptureCopies = orderedCopies.filter { !$0.isSQLiteSessionDB && $0.isCaptureFile && $0.sourceSize >= tuning.smallFileThresholdBytes }
+        let smallCaptureCopies = orderedCopies.filter { !$0.isSQLiteSessionDB && $0.isCaptureFile && $0.sourceSize < tuning.smallFileThresholdBytes }
+        let largeOtherCopies = orderedCopies.filter { !$0.isSQLiteSessionDB && !$0.isCaptureFile && $0.sourceSize >= tuning.smallFileThresholdBytes }
+        let smallOtherCopies = orderedCopies.filter { !$0.isSQLiteSessionDB && !$0.isCaptureFile && $0.sourceSize < tuning.smallFileThresholdBytes }
         let canSameVolumeClone = plan.policy.allowSameVolumeClone
             && plan.sourceProfile.deviceID != 0
             && plan.sourceProfile.deviceID == plan.volumeProfile.deviceID
             && plan.volumeProfile.supportsClone
 
-        // 2a. SQLite `.cosessiondb` copies via live-safe online backup API.
-        for item in sqliteCopies {
-            if stopped() { result.interrupted = true; break }
-            emit("Copying session database", item.relativePath)
-            do {
-                try ensureInsideRoot(item.destinationURL, root: backupRoot)
-                try fm.createDirectory(at: item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let effectiveMtime = max(item.sourceMtime, effectiveWalMtime(for: item.sourceURL))
-                let historyKeep = plan.policy.archiveReplacedFiles ? plan.policy.sessionDatabaseHistoryCount : 0
-                let historyDir = backupRoot
-                    .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
-                    .appendingPathComponent(BackupExclusions.sessionDatabaseHistoryFolderName, isDirectory: true)
-                    .appendingPathComponent((item.relativePath as NSString).deletingLastPathComponent, isDirectory: true)
-                let ok = try copySQLiteSessionDB(
-                    from: item.sourceURL,
-                    to: item.destinationURL,
-                    profile: plan.volumeProfile,
-                    overrideMtime: effectiveMtime,
-                    historyDirectory: historyKeep > 0 ? historyDir : nil,
-                    historyKeep: historyKeep,
-                    gate: gate,
-                    shouldStop: shouldStop
-                )
-                if !ok.completed {
-                    result.interrupted = true
-                    break
-                }
-                if !ok.datesPreserved { result.datesNotPreserved = true }
-                if ok.metadataDegraded { result.metadataDegraded = true }
-                if ok.flushUnconfirmed { result.durabilityUnconfirmed = true }
-                if let archivedDir = ok.archivedHistoryDirectory {
-                    shared.lock.lock()
-                    shared.touchedParentDirs.insert(archivedDir.standardizedFileURL)
-                    shared.dirsAwaitingSync.insert(archivedDir.standardizedFileURL)
-                    shared.lock.unlock()
-                }
-                noteTouchedParent(item.relativePath, item.destinationURL)
-                ioErrors.recordSuccess()
-                result.copiedCount += 1
-                result.bytesCopied &+= item.sourceSize
-                addProgressBytes(item.bytesRemaining, "Copying session database", item.relativePath)
-                addProgressFiles(1)
-                shared.lock.lock()
-                shared.manifestBatch.append(BackupManifestRecord(
-                    relativePath: item.relativePath, size: item.sourceSize, mtime: effectiveMtime,
-                    xxh64: nil, primaryInode: item.sourceInode, frameKey: nil
-                ))
-                shared.lock.unlock()
-                audit?.append(.init(action: "backup-sqlite", source: item.sourceURL.path,
-                                    destination: item.destinationURL.path,
-                                    note: "dest=\(plan.destination.volumeName)"))
-            } catch {
-                if checkDisconnected(error) { result.disconnected = true; break }
-                result.errors.append(failure(item, error, plan: plan, audit: audit))
-                if recordDestinationFailure(error) { noteDriveFailingIfTripped(); break }
-            }
-        }
-        flushStoreBatches()
-
-        // 2b. Path B — Small-file worker pool (< 2 MiB) with cached I/O & batched F_BARRIERFSYNC.
-        if !result.interrupted && !result.disconnected && !result.driveFailing && !smallCopies.isEmpty {
-            emit("Copying small files", nil)
+        func runSmallCopies(_ smallCopies: [BackupSyncPlan.CopyItem], phaseLabel: String) {
+            guard !result.interrupted && !result.disconnected && !result.driveFailing && !smallCopies.isEmpty else { return }
+            emit(phaseLabel, nil)
             // Pre-create all needed parent directories once to avoid mkdir contention across workers.
             for dir in Set(smallCopies.map { $0.destinationURL.deletingLastPathComponent() }) {
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -719,7 +714,7 @@ public enum BackupSyncer {
                                 shouldStop: shouldStop
                             ) {
                             case .staged(let staged):
-                                addProgressBytes(item.sourceSize, "Copying small files", item.relativePath)
+                                addProgressBytes(item.sourceSize, phaseLabel, item.relativePath)
                                 box.lock.lock()
                                 box.staged.append((item, staged.tmpURL, staged.hash, staged.sourceMtime, staged.sourceStamp, staged.wasCloned))
                                 box.lock.unlock()
@@ -781,6 +776,7 @@ public enum BackupSyncer {
                                 resumeModeWasStride: false,
                                 sourceMtime: entry.sourceMtime,
                                 sourceStamp: entry.sourceStamp,
+                                refuseOverwrite: plan.additiveOnly,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         return try archiveFile(existingURL, entry.item.relativePath)
@@ -825,8 +821,8 @@ public enum BackupSyncer {
             flushStoreBatches()
         }
 
-        // 2c. Path C — Large-file AlignedSlabPool streaming + pipelined 1.5× verification.
-        if !result.interrupted && !result.disconnected && !result.driveFailing && !largeCopies.isEmpty {
+        func runLargeCopies(_ largeCopies: [BackupSyncPlan.CopyItem], phaseLabel: String) {
+            guard !result.interrupted && !result.disconnected && !result.driveFailing && !largeCopies.isEmpty else { return }
             let maxItemSize = largeCopies.map(\.sourceSize).max() ?? 0
             // Keep 4 MiB slabs for medium files (< 32 MiB) for crisp pause granularity; full 8–16 MiB slabs for big media.
             let activeSlabBytes = maxItemSize >= (32 << 20) ? tuning.slabBytes : min(tuning.slabBytes, 4 << 20)
@@ -850,7 +846,7 @@ public enum BackupSyncer {
 
             for item in largeCopies {
                 if stopped() { result.interrupted = true; break }
-                emit("Copying files", item.relativePath)
+                emit(phaseLabel, item.relativePath)
 
                 let maxAttempts = 1 + plan.policy.maxTransientRetries
                 var mutationRetried = false
@@ -887,6 +883,7 @@ public enum BackupSyncer {
                                         resumeModeWasZeroReread: false, resumeModeWasStride: false,
                                         sourceMtime: mtimeSeconds(cloneStat),
                                         sourceStamp: stampOf(cloneStat),
+                                        refuseOverwrite: plan.additiveOnly,
                                         archiveExisting: { existingURL in
                                             if plan.policy.archiveReplacedFiles { return try archiveFile(existingURL, item.relativePath) }
                                             return nil
@@ -916,7 +913,7 @@ public enum BackupSyncer {
                             shouldStop: shouldStop,
                             writeSpeed: writeSpeed,
                             onChunkBytes: { delta in
-                                addProgressBytes(delta, "Copying files", item.relativePath)
+                                addProgressBytes(delta, phaseLabel, item.relativePath)
                             }
                         )
                         switch stageOutcome {
@@ -946,6 +943,7 @@ public enum BackupSyncer {
                                 resumeModeWasStride: resumeMode == .strideRecovered,
                                 sourceMtime: sourceMtime,
                                 sourceStamp: sourceStamp,
+                                refuseOverwrite: plan.additiveOnly,
                                 archiveExisting: { existingURL in
                                     if plan.policy.archiveReplacedFiles {
                                         return try archiveFile(existingURL, item.relativePath)
@@ -983,7 +981,7 @@ public enum BackupSyncer {
                 if result.interrupted || result.disconnected || result.driveFailing { break }
             }
 
-            // Drain all pipelined verification & commit jobs before moving to Phase 3.
+            // Drain all pipelined verification & commit jobs before moving to the next tier.
             if submittedToVerifier && tuning.pipelineVerification {
                 emit(ThroughputEstimator.verifyingPhase, nil)
             }
@@ -998,6 +996,75 @@ public enum BackupSyncer {
             }
             flushStoreBatches()
         }
+
+        // 2a. Camera captures first (newest first), before sidecars, exports, caches, and `.cosessiondb`.
+        runLargeCopies(largeCaptureCopies, phaseLabel: "Copying captures")
+        runSmallCopies(smallCaptureCopies, phaseLabel: "Copying captures")
+
+        // 2b. Non-capture session files (exports/docs before sidecars before caches, newest first).
+        runLargeCopies(largeOtherCopies, phaseLabel: "Copying files")
+        runSmallCopies(smallOtherCopies, phaseLabel: "Copying files")
+
+        // 2c. SQLite `.cosessiondb` copies via live-safe online backup API.
+        for item in sqliteCopies {
+            if result.interrupted || result.disconnected || result.driveFailing { break }
+            if stopped() { result.interrupted = true; break }
+            if plan.additiveOnly && fm.fileExists(atPath: item.destinationURL.path) { continue }
+            emit("Copying session database", item.relativePath)
+            do {
+                try ensureInsideRoot(item.destinationURL, root: backupRoot)
+                try fm.createDirectory(at: item.destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let effectiveMtime = max(item.sourceMtime, effectiveWalMtime(for: item.sourceURL))
+                let historyKeep = plan.policy.archiveReplacedFiles ? plan.policy.sessionDatabaseHistoryCount : 0
+                let historyDir = backupRoot
+                    .appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true)
+                    .appendingPathComponent(BackupExclusions.sessionDatabaseHistoryFolderName, isDirectory: true)
+                    .appendingPathComponent((item.relativePath as NSString).deletingLastPathComponent, isDirectory: true)
+                let ok = try copySQLiteSessionDB(
+                    from: item.sourceURL,
+                    to: item.destinationURL,
+                    profile: plan.volumeProfile,
+                    overrideMtime: effectiveMtime,
+                    historyDirectory: historyKeep > 0 ? historyDir : nil,
+                    historyKeep: historyKeep,
+                    gate: gate,
+                    shouldStop: shouldStop
+                )
+                if !ok.completed {
+                    result.interrupted = true
+                    break
+                }
+                if !ok.datesPreserved { result.datesNotPreserved = true }
+                if ok.metadataDegraded { result.metadataDegraded = true }
+                if ok.flushUnconfirmed { result.durabilityUnconfirmed = true }
+                if let archivedDir = ok.archivedHistoryDirectory {
+                    shared.lock.lock()
+                    shared.touchedParentDirs.insert(archivedDir.standardizedFileURL)
+                    shared.dirsAwaitingSync.insert(archivedDir.standardizedFileURL)
+                    shared.lock.unlock()
+                }
+                noteTouchedParent(item.relativePath, item.destinationURL)
+                ioErrors.recordSuccess()
+                result.copiedCount += 1
+                result.bytesCopied &+= item.sourceSize
+                addProgressBytes(item.bytesRemaining, "Copying session database", item.relativePath)
+                addProgressFiles(1)
+                shared.lock.lock()
+                shared.manifestBatch.append(BackupManifestRecord(
+                    relativePath: item.relativePath, size: item.sourceSize, mtime: effectiveMtime,
+                    xxh64: nil, primaryInode: item.sourceInode, frameKey: nil
+                ))
+                shared.lock.unlock()
+                audit?.append(.init(action: "backup-sqlite", source: item.sourceURL.path,
+                                    destination: item.destinationURL.path,
+                                    note: "dest=\(plan.destination.volumeName)"))
+            } catch {
+                if checkDisconnected(error) { result.disconnected = true; break }
+                result.errors.append(failure(item, error, plan: plan, audit: audit))
+                if recordDestinationFailure(error) { noteDriveFailingIfTripped(); break }
+            }
+        }
+        flushStoreBatches()
 
         if result.interrupted || result.disconnected || result.driveFailing {
             return finishEarly()
@@ -1026,13 +1093,22 @@ public enum BackupSyncer {
         }
 
         var removedManifestPaths: [String] = []
-        if !plan.archives.isEmpty {
-            if priorCopyFailures || !result.errors.isEmpty || !result.changedDuringCopy.isEmpty {
+        if !plan.additiveOnly && !plan.archives.isEmpty {
+            if priorCopyFailures || !result.errors.isEmpty || !result.changedDuringCopy.isEmpty
+                || !plan.spaceSkippedCopies.isEmpty || !plan.incompatiblePaths.isEmpty {
                 result.cleanupPostponed = true
+                let reason: String
+                if !plan.spaceSkippedCopies.isEmpty {
+                    reason = "some files didn't fit on the backup drive"
+                } else if !plan.incompatiblePaths.isEmpty {
+                    reason = "some files were skipped due to incompatible names"
+                } else {
+                    reason = "copies did not finish cleanly"
+                }
                 audit?.append(.init(
                     action: "backup-warning",
                     destination: backupRoot.path,
-                    note: "Cleanup postponed: \(plan.archives.count) \(plan.archives.count == 1 ? "file" : "files") kept until copies finish cleanly"
+                    note: "Cleanup postponed: \(plan.archives.count) \(plan.archives.count == 1 ? "file" : "files") kept because \(reason)"
                 ))
             } else if !isPrimarySessionAvailable(checkMounts: true) {
                 result.cleanupPostponed = true

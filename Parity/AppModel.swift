@@ -1287,8 +1287,11 @@ final class AppModel {
             let runnable = planned.filter { p in
                 if p.preflightIssue != nil { return false }
                 let hadUnmetApproval = approvals[p.destination.id] != nil && validated[p.destination.id] == nil
-                if hadUnmetApproval { return false }
-                if p.requiresConfirmation && validated[p.destination.id] == nil { return false }
+                let isHeld = hadUnmetApproval || (p.requiresConfirmation && validated[p.destination.id] == nil)
+                if isHeld {
+                    // Brand-new files still copy safely while overwrites, moves, archives, and deletions wait.
+                    return p.additiveOnlyPlan() != nil
+                }
                 return p.hasWork
             }
 
@@ -1356,11 +1359,15 @@ final class AppModel {
 
         var newPlans: [String: BackupSyncPlan] = onlyDestinationID != nil ? pendingBackupPlans : [:]
         var permDenied = false
-        for p in plans {
+        for var p in plans {
             if case .permissionDenied = p.preflightIssue { permDenied = true }
             // Retain plans held for confirmation, whose supplied approval went stale, or blocked by a preflight issue.
             let hadUnmetApproval = approvals[p.destination.id] != nil && validatedApprovals[p.destination.id] == nil
             if hadUnmetApproval || (p.requiresConfirmation && validatedApprovals[p.destination.id] == nil) {
+                // Remove brand-new files that were just copied in additive-only mode so Trial Sync
+                // shows only the remaining held operations.
+                p.copies.removeAll { !$0.isOverwrite && FileManager.default.fileExists(atPath: $0.destinationURL.path) }
+                p.totalBytesToCopy = p.copies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
                 newPlans[p.destination.id] = p
             } else if p.preflightIssue != nil {
                 newPlans[p.destination.id] = p
@@ -1397,6 +1404,8 @@ final class AppModel {
         let datesCorrected = results.reduce(0) { $0 + $1.datesCorrectedCount }
         let errors = results.flatMap(\.errors)
         let changedDuringCopy = results.reduce(0) { $0 + $1.changedDuringCopy.count }
+        let spaceSkipped = results.reduce(0) { $0 + $1.spaceSkippedCount }
+        let incompatibleSkipped = results.reduce(0) { $0 + $1.incompatibleSkippedCount }
         let cleanupPostponed = results.contains(where: \.cleanupPostponed)
         let disconnected = results.contains(where: \.disconnected)
         let failingDrives = results.filter(\.driveFailing).map(\.destination.volumeName)
@@ -1421,11 +1430,19 @@ final class AppModel {
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if backupOnlyHeld {
-            backupSyncNotice = "Backup paused — captures exist only on backup storage"
+            if copied > 0 {
+                backupSyncNotice = "Backed up \(copied.formatted()) new \(copied == 1 ? "file" : "files") · other changes held (captures exist only on backup)"
+            } else {
+                backupSyncNotice = "Backup paused — captures exist only on backup storage"
+            }
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if confirmationHeld {
-            backupSyncNotice = "Backup paused for review — open Trial Sync to inspect changes"
+            if copied > 0 {
+                backupSyncNotice = "Backed up \(copied.formatted()) new \(copied == 1 ? "file" : "files") · overwrites/removals waiting for review in Trial Sync"
+            } else {
+                backupSyncNotice = "Backup paused for review — open Trial Sync to inspect changes"
+            }
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
         } else if !errors.isEmpty {
@@ -1433,7 +1450,7 @@ final class AppModel {
             backupSyncNotice = "Backup finished with \(errors.count.formatted()) \(errors.count == 1 ? "error" : "errors")\(suffix)"
             backupSyncNoticeIsWarning = true
             backupSyncNoticeAt = Date()
-        } else if hadChanges || changedDuringCopy > 0 || cleanupPostponed {
+        } else if hadChanges || changedDuringCopy > 0 || cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0 {
             var parts: [String] = []
             if copied > repaired { parts.append("\((copied - repaired).formatted()) copied") }
             if repaired > 0 { parts.append("\(repaired.formatted()) damaged \(repaired == 1 ? "copy" : "copies") replaced") }
@@ -1443,9 +1460,11 @@ final class AppModel {
             if deleted > 0 { parts.append("\(deleted.formatted()) deleted") }
             // Files that changed on the primary mid-copy were skipped, not backed up: say so.
             if changedDuringCopy > 0 { parts.append("\(changedDuringCopy.formatted()) changed during copy, will retry") }
+            if spaceSkipped > 0 { parts.append("\(spaceSkipped.formatted()) couldn't fit (low space)") }
+            if incompatibleSkipped > 0 { parts.append("\(incompatibleSkipped.formatted()) skipped (incompatible filename)") }
             if cleanupPostponed { parts.append("cleanup postponed") }
             backupSyncNotice = "Backup synced: " + parts.joined(separator: " · ")
-            backupSyncNoticeIsWarning = cleanupPostponed
+            backupSyncNoticeIsWarning = cleanupPostponed || spaceSkipped > 0 || incompatibleSkipped > 0
             backupSyncNoticeAt = Date()
         } else if let blockingIssue = results.compactMap(\.preflightIssue).first(where: { $0 != .driveNotConnected }) {
             backupSyncNotice = blockingIssue.message
@@ -1458,7 +1477,19 @@ final class AppModel {
             backupSyncNoticeAt = Date()
         }
         if backupSyncNoticeAt != previousNoticeAt {
-            backupSyncIssues = results.flatMap { r in r.errors.map { BackupIssue(volumeName: r.destination.volumeName, error: $0) } }
+            backupSyncIssues = results.flatMap { r in
+                var list = r.errors.map { BackupIssue(volumeName: r.destination.volumeName, error: $0) }
+                for reason in r.incompatibleSkippedReasons {
+                    list.append(BackupIssue(volumeName: r.destination.volumeName, error: reason))
+                }
+                if r.spaceSkippedCount > 0 {
+                    list.append(BackupIssue(
+                        volumeName: r.destination.volumeName,
+                        error: "\(r.spaceSkippedCount.formatted()) \(r.spaceSkippedCount == 1 ? "file" : "files") (\(Fmt.bytes(r.spaceSkippedBytes))) couldn't fit on drive"
+                    ))
+                }
+                return list
+            }
         }
 
         await refreshBackups(verifyHash: false)

@@ -35,8 +35,15 @@ extension BackupSyncer {
             }
         }
 
-        // Partition runnable vs blocked plans.
+        // Partition runnable vs blocked plans. Held plans with brand-new files still run in
+        // additive-only mode so new captures stream across all drives in one source read while
+        // held overwrites, moves, archives, and deletions wait for review.
+        struct HeldFlags {
+            var backupOnly: Bool
+            var bulkRemoval: Bool
+        }
         var resultsByID: [String: BackupSyncResult] = [:]
+        var heldAdditiveByID: [String: HeldFlags] = [:]
         var runnable: [BackupSyncPlan] = []
         for p in plans {
             let approval = approvalsByDestination[p.destination.id]
@@ -44,32 +51,41 @@ extension BackupSyncer {
                 var r = BackupSyncResult(destination: p.destination)
                 r.preflightIssue = issue
                 resultsByID[p.destination.id] = r
-            } else if let approval {
+                continue
+            }
+            var isHeld = false
+            var backupOnly = false
+            var bulkRemoval = false
+            if let approval {
                 if !approval.approves(p) {
+                    isHeld = true
+                    backupOnly = p.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(p)
+                    bulkRemoval = p.requiresBulkRemovalConfirmation && !approval.approvesArchives(p)
+                }
+            } else {
+                if p.requiresBackupOnlyConfirmation && !allowBackupOnlyArchiveFor.contains(p.destination.id) {
+                    isHeld = true
+                    backupOnly = true
+                }
+                if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
+                    isHeld = true
+                    bulkRemoval = true
+                }
+                if p.requiresSubstantialChangeConfirmation && !allowSubstantialChangesFor.contains(p.destination.id) {
+                    isHeld = true
+                }
+            }
+            if isHeld {
+                if let additive = p.additiveOnlyPlan() {
+                    runnable.append(additive)
+                    heldAdditiveByID[p.destination.id] = HeldFlags(backupOnly: backupOnly, bulkRemoval: bulkRemoval)
+                } else {
                     var r = BackupSyncResult(destination: p.destination)
                     r.confirmationBlocked = true
-                    r.backupOnlyBlocked = p.requiresBackupOnlyConfirmation && !approval.approvesBackupOnly(p)
-                    r.bulkRemovalBlocked = p.requiresBulkRemovalConfirmation && !approval.approvesArchives(p)
+                    r.backupOnlyBlocked = backupOnly
+                    r.bulkRemovalBlocked = bulkRemoval
                     resultsByID[p.destination.id] = r
-                } else if p.hasWork {
-                    runnable.append(p)
-                } else {
-                    resultsByID[p.destination.id] = BackupSyncResult(destination: p.destination)
                 }
-            } else if p.requiresBackupOnlyConfirmation && !allowBackupOnlyArchiveFor.contains(p.destination.id) {
-                var r = BackupSyncResult(destination: p.destination)
-                r.backupOnlyBlocked = true
-                r.confirmationBlocked = true
-                resultsByID[p.destination.id] = r
-            } else if p.requiresBulkRemovalConfirmation && !allowBulkRemovalFor.contains(p.destination.id) {
-                var r = BackupSyncResult(destination: p.destination)
-                r.bulkRemovalBlocked = true
-                r.confirmationBlocked = true
-                resultsByID[p.destination.id] = r
-            } else if p.requiresSubstantialChangeConfirmation && !allowSubstantialChangesFor.contains(p.destination.id) {
-                var r = BackupSyncResult(destination: p.destination)
-                r.confirmationBlocked = true
-                resultsByID[p.destination.id] = r
             } else if p.hasWork {
                 runnable.append(p)
             } else {
@@ -78,15 +94,21 @@ extension BackupSyncer {
         }
         guard runnable.count > 1 else {
             for p in runnable {
-                resultsByID[p.destination.id] = execute(
+                var r = execute(
                     plan: p, store: store, audit: audit,
                     allowBulkRemoval: allowBulkRemovalFor.contains(p.destination.id),
                     allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(p.destination.id),
                     allowSubstantialChanges: allowSubstantialChangesFor.contains(p.destination.id),
-                    approval: approvalsByDestination[p.destination.id],
+                    approval: p.additiveOnly ? nil : approvalsByDestination[p.destination.id],
                     gate: gate, shouldStop: shouldStop,
                     throttleProgress: throttleProgress, progress: progress
                 )
+                if let held = heldAdditiveByID[p.destination.id] {
+                    r.confirmationBlocked = true
+                    r.backupOnlyBlocked = held.backupOnly
+                    r.bulkRemovalBlocked = held.bulkRemoval
+                }
+                resultsByID[p.destination.id] = r
             }
             return plans.compactMap { resultsByID[$0.destination.id] }
         }
@@ -151,7 +173,10 @@ extension BackupSyncer {
 
             let sharedEntries = byRelPath
                 .filter { $0.value.count >= 2 }
-                .sorted { $0.key < $1.key }
+                .sorted { a, b in
+                    guard let ia = a.value.first?.item, let ib = b.value.first?.item else { return a.key < b.key }
+                    return BackupSyncPlan.CopyItem.isHigherPriority(ia, ib)
+                }
 
             guard !sharedEntries.isEmpty else { continue }
 
@@ -430,6 +455,7 @@ extension BackupSyncer {
                                 resumeModeWasStride: false,
                                 sourceMtime: readMtime,
                                 sourceStamp: readStamp,
+                                refuseOverwrite: lane.plan.additiveOnly,
                                 archiveExisting: { existingURL in
                                     guard lane.plan.policy.archiveReplacedFiles else { return nil }
                                     let target = uniqueArchiveURL(base: runArchiveRoot.appendingPathComponent(relPath))
@@ -570,7 +596,7 @@ extension BackupSyncer {
                         allowBulkRemoval: allowBulkRemovalFor.contains(id),
                         allowBackupOnlyArchive: allowBackupOnlyArchiveFor.contains(id),
                         allowSubstantialChanges: allowSubstantialChangesFor.contains(id),
-                        approval: approvalsByDestination[id],
+                        approval: p.additiveOnly ? nil : approvalsByDestination[id],
                         gate: gate, shouldStop: shouldStop, writeSpeed: fanoutSpeeds[id],
                         priorCopyFailures: !(tally?.errors.isEmpty ?? true),
                         throttleProgress: throttleProgress, progress: progress
@@ -616,7 +642,24 @@ extension BackupSyncer {
             remainderBox.lock.unlock()
         }
 
-        for (id, r) in remainderBox.map { resultsByID[id] = r }
+        for (id, var r) in remainderBox.map {
+            if let held = heldAdditiveByID[id] {
+                r.confirmationBlocked = true
+                r.backupOnlyBlocked = held.backupOnly
+                r.bulkRemovalBlocked = held.bulkRemoval
+            }
+            if let originalPlan = runnable.first(where: { $0.destination.id == id }) {
+                if r.spaceSkippedCount == 0 && !originalPlan.spaceSkippedCopies.isEmpty {
+                    r.spaceSkippedCount = originalPlan.spaceSkippedCopies.count
+                    r.spaceSkippedBytes = originalPlan.spaceSkippedCopies.reduce(UInt64(0)) { $0 &+ $1.bytesRemaining }
+                }
+                if r.incompatibleSkippedCount == 0 && !originalPlan.incompatiblePaths.isEmpty {
+                    r.incompatibleSkippedCount = originalPlan.incompatiblePaths.count
+                    r.incompatibleSkippedReasons = originalPlan.incompatiblePaths
+                }
+            }
+            resultsByID[id] = r
+        }
         return plans.compactMap { resultsByID[$0.destination.id] }
     }
 
