@@ -209,15 +209,31 @@ public enum BackupSyncer {
             audit?.append(.init(action: "backup-warning", destination: backupRoot.path, note: msg))
         }
 
-        // Thread-safe tracking of touched parent dirs and archive root (shared by small-file pool & pipelined verifier).
+        // Thread-safe tracking of touched parent dirs, archive root, and incremental commit batches
+        // (shared by small-file pool & pipelined large-file verifier).
         final class SyncSharedState: @unchecked Sendable {
             let lock = NSLock()
+            /// Serializes directory fsync + SQLite batch writes so no record is ever written before
+            /// its parent directory has finished flushing.
+            let flushLock = NSLock()
             var touchedParentDirs = Set<URL>()
             var touchedRelativeDirs = Set<String>()
             var archiveFolderUsed: URL?
             /// Directories changed (by a commit, move or archive) since they were last flushed.
             var dirsAwaitingSync = Set<URL>()
             var durabilityUnconfirmed = false
+            var manifestBatch: [BackupManifestRecord] = []
+            var hashBatch: [String: BackupHashRecord] = [:]
+            var fileCheckBatch: [String: BackupHashRecord] = [:]
+            var lastBatchFlushAt = Date()
+            var copiedCount = 0
+            var bytesCopied: UInt64 = 0
+            var clonedCount = 0
+            var repairedCount = 0
+            var resumedZeroRereadCount = 0
+            var strideRecoveredCount = 0
+            var datesNotPreserved = false
+            var metadataDegraded = false
         }
         let shared = SyncSharedState()
 
@@ -262,13 +278,15 @@ public enum BackupSyncer {
         /// Flushes every directory changed since the last call, so the renames and moves in them
         /// survive a power cut. Done before recording copies or moves in the index, so the index never
         /// says a copy is verified before its directory entry is on disk.
-        func syncAwaitingDirectories() {
+        let syncAwaitingDirectories: @Sendable () -> Void = {
+            shared.flushLock.lock()
+            defer { shared.flushLock.unlock() }
             shared.lock.lock()
             let dirs = shared.dirsAwaitingSync
             shared.dirsAwaitingSync.removeAll()
             shared.lock.unlock()
             var unconfirmed = false
-            for dir in dirs where fm.fileExists(atPath: dir.path) {
+            for dir in dirs where FileManager.default.fileExists(atPath: dir.path) {
                 if !AttributePreserver.fsyncDirectory(dir) { unconfirmed = true }
             }
             if unconfirmed {
@@ -276,14 +294,26 @@ public enum BackupSyncer {
             }
         }
 
+        func mergeSharedTallies() {
+            shared.lock.lock()
+            result.copiedCount += shared.copiedCount; shared.copiedCount = 0
+            result.bytesCopied &+= shared.bytesCopied; shared.bytesCopied = 0
+            result.clonedCount += shared.clonedCount; shared.clonedCount = 0
+            result.repairedCount += shared.repairedCount; shared.repairedCount = 0
+            result.resumedZeroRereadCount += shared.resumedZeroRereadCount; shared.resumedZeroRereadCount = 0
+            result.strideRecoveredCount += shared.strideRecoveredCount; shared.strideRecoveredCount = 0
+            if shared.datesNotPreserved { result.datesNotPreserved = true }
+            if shared.metadataDegraded { result.metadataDegraded = true }
+            if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
+            if result.archiveFolderURL == nil { result.archiveFolderURL = shared.archiveFolderUsed }
+            shared.lock.unlock()
+        }
+
         func finishEarly() -> BackupSyncResult {
             // Stopped (shooting resumed) or the drive went: flush what was committed so far, if the
             // drive is still there, rather than leaving it to the end-of-run flush that won't happen.
             if !result.disconnected { syncAwaitingDirectories() }
-            shared.lock.lock()
-            if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
-            if result.archiveFolderURL == nil { result.archiveFolderURL = shared.archiveFolderUsed }
-            shared.lock.unlock()
+            mergeSharedTallies()
             if result.durabilityUnconfirmed {
                 audit?.append(.init(action: "backup-warning", destination: backupRoot.path,
                                     note: "Destination filesystem didn't confirm writes were flushed to disk"))
@@ -488,48 +518,62 @@ public enum BackupSyncer {
         // Path B: Small-file concurrent cached worker pool (< 2 MiB) with batched F_BARRIERFSYNC
         // Path C: Large-file AlignedSlabPool streaming + pipelined 1.5× uncached verification
 
-        var manifestBatch: [BackupManifestRecord] = []
-        var hashBatch: [String: BackupHashRecord] = [:]
-        var fileCheckBatch: [String: BackupHashRecord] = [:]
-
-        func flushStoreBatches() {
-            syncAwaitingDirectories()
+        let destinationID = plan.destination.id
+        let flushStoreBatches: @Sendable () -> Void = {
+            shared.flushLock.lock()
+            defer { shared.flushLock.unlock() }
+            // Snapshot pending directories and records together under one lock so every record in this
+            // batch has its parent directory flushed BEFORE it is written to the index.
             shared.lock.lock()
-            let m = manifestBatch; manifestBatch.removeAll()
-            let h = hashBatch; hashBatch.removeAll()
-            let f = fileCheckBatch; fileCheckBatch.removeAll()
+            let dirs = shared.dirsAwaitingSync; shared.dirsAwaitingSync.removeAll()
+            let m = shared.manifestBatch; shared.manifestBatch.removeAll()
+            let h = shared.hashBatch; shared.hashBatch.removeAll()
+            let f = shared.fileCheckBatch; shared.fileCheckBatch.removeAll()
+            shared.lastBatchFlushAt = Date()
             shared.lock.unlock()
-            store?.recordBackupManifest(destinationID: plan.destination.id, m)
-            store?.recordBackupHashes(destinationID: plan.destination.id, h)
-            store?.recordBackupFileChecks(destinationID: plan.destination.id, f)
+
+            var unconfirmed = false
+            for dir in dirs where FileManager.default.fileExists(atPath: dir.path) {
+                if !AttributePreserver.fsyncDirectory(dir) { unconfirmed = true }
+            }
+            if unconfirmed {
+                shared.lock.lock(); shared.durabilityUnconfirmed = true; shared.lock.unlock()
+            }
+            if !m.isEmpty { store?.recordBackupManifest(destinationID: destinationID, m) }
+            if !h.isEmpty { store?.recordBackupHashes(destinationID: destinationID, h) }
+            if !f.isEmpty { store?.recordBackupFileChecks(destinationID: destinationID, f) }
         }
 
-        func recordCompletedCopy(_ c: PipelinedVerifier.CompletedCommit, wasCloned: Bool = false, countProgress: Bool = true) {
+        let recordCompletedCopy: @Sendable (PipelinedVerifier.CompletedCommit, Bool, Bool, Int) -> Void = { c, wasCloned, countProgress, batchLimit in
+            // Record the touched parent BEFORE queuing the manifest record so `flushStoreBatches`
+            // always flushes the file's directory before writing its index entry.
+            noteTouchedParent(c.item.relativePath, c.item.destinationURL)
+            let now = Date()
             shared.lock.lock()
             if c.flushUnconfirmed { shared.durabilityUnconfirmed = true }
-            if !c.datesPreserved { result.datesNotPreserved = true }
-            if c.metadataDegraded { result.metadataDegraded = true }
-            if c.resumeModeWasZeroReread { result.resumedZeroRereadCount += 1 }
-            if c.resumeModeWasStride { result.strideRecoveredCount += 1 }
-            if wasCloned { result.clonedCount += 1 }
-            if c.item.isRepair { result.repairedCount += 1 }
-            result.copiedCount += 1
-            result.bytesCopied &+= c.copiedBytes
-            manifestBatch.append(BackupManifestRecord(
+            if !c.datesPreserved { shared.datesNotPreserved = true }
+            if c.metadataDegraded { shared.metadataDegraded = true }
+            if c.resumeModeWasZeroReread { shared.resumedZeroRereadCount += 1 }
+            if c.resumeModeWasStride { shared.strideRecoveredCount += 1 }
+            if wasCloned { shared.clonedCount += 1 }
+            if c.item.isRepair { shared.repairedCount += 1 }
+            shared.copiedCount += 1
+            shared.bytesCopied &+= c.copiedBytes
+            shared.manifestBatch.append(BackupManifestRecord(
                 relativePath: c.item.relativePath, size: c.item.sourceSize, mtime: c.item.sourceMtime,
                 xxh64: c.hash.hex16, primaryInode: c.item.sourceInode, frameKey: c.item.frameKey
             ))
             if !tuning.skipsVerification, let record = verifiedCopyRecord(for: c.item, expectedSourceStamp: c.sourceStamp, xxh64: c.hash.hex16) {
                 if c.item.isCR3, let fk = c.item.frameKey {
-                    hashBatch[fk] = record
+                    shared.hashBatch[fk] = record
                 } else {
-                    fileCheckBatch[c.item.relativePath] = record
+                    shared.fileCheckBatch[c.item.relativePath] = record
                 }
             }
-            let shouldFlush = manifestBatch.count >= 20
+            let shouldFlush = shared.manifestBatch.count >= batchLimit
+                || now.timeIntervalSince(shared.lastBatchFlushAt) >= 5.0
             shared.lock.unlock()
 
-            noteTouchedParent(c.item.relativePath, c.item.destinationURL)
             if countProgress { addProgressFiles(1) }
             audit?.append(.init(
                 action: c.item.isRepair ? "backup-repair" : (wasCloned ? "backup-clone" : "backup-copy"),
@@ -593,10 +637,12 @@ public enum BackupSyncer {
                 result.bytesCopied &+= item.sourceSize
                 addProgressBytes(item.bytesRemaining, "Copying session database", item.relativePath)
                 addProgressFiles(1)
-                manifestBatch.append(BackupManifestRecord(
+                shared.lock.lock()
+                shared.manifestBatch.append(BackupManifestRecord(
                     relativePath: item.relativePath, size: item.sourceSize, mtime: effectiveMtime,
                     xxh64: nil, primaryInode: item.sourceInode, frameKey: nil
                 ))
+                shared.lock.unlock()
                 audit?.append(.init(action: "backup-sqlite", source: item.sourceURL.path,
                                     destination: item.destinationURL.path,
                                     note: "dest=\(plan.destination.volumeName)"))
@@ -765,7 +811,7 @@ public enum BackupSyncer {
                         }
                     }
                     for (committed, wasCloned) in cbox.completed {
-                        recordCompletedCopy(committed, wasCloned: wasCloned, countProgress: false)
+                        recordCompletedCopy(committed, wasCloned, false, 20)
                     }
                     if cbox.disconnected { result.disconnected = true }
                     if !cbox.errors.isEmpty { result.errors.append(contentsOf: cbox.errors) }
@@ -793,9 +839,11 @@ public enum BackupSyncer {
                 tuning: tuning,
                 destinationID: plan.destination.id,
                 store: store,
-                onComplete: { _ in
+                onComplete: { committed in
                     ioErrors.recordSuccess()
-                    addProgressFiles(1)
+                    // Record each large file as it finishes (flushing in small batches of 4 or every 5s)
+                    // so a crash or power cut during a long run loses at most a few files of bookkeeping.
+                    recordCompletedCopy(committed, false, true, 4)
                 }
             )
             var submittedToVerifier = false
@@ -848,7 +896,7 @@ public enum BackupSyncer {
                                         job, profile: plan.volumeProfile, tuning: tuning,
                                         destinationID: plan.destination.id, store: store
                                     ) {
-                                    case .success(let committed): recordCompletedCopy(committed, wasCloned: true)
+                                    case .success(let committed): recordCompletedCopy(committed, true, true, 4)
                                     case .failure(let err): throw err
                                     }
                                     break
@@ -940,9 +988,6 @@ public enum BackupSyncer {
                 emit(ThroughputEstimator.verifyingPhase, nil)
             }
             let verified = verifier.waitAll()
-            for committed in verified.completed {
-                recordCompletedCopy(committed, countProgress: false)
-            }
             for (item, error) in verified.errors {
                 if checkDisconnected(error) {
                     result.disconnected = true
@@ -1078,9 +1123,7 @@ public enum BackupSyncer {
             result.archiveFolderURL = shared.archiveFolderUsed
             shared.lock.unlock()
         }
-        shared.lock.lock()
-        if shared.durabilityUnconfirmed { result.durabilityUnconfirmed = true }
-        shared.lock.unlock()
+        mergeSharedTallies()
 
         if result.durabilityUnconfirmed {
             audit?.append(.init(action: "backup-warning", destination: backupRoot.path,

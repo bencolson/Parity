@@ -242,4 +242,93 @@ struct SyncDurabilityTests {
         #expect(fm.fileExists(atPath: backupURL.appendingPathComponent("Output/B.tif").path))
         #expect(fm.fileExists(atPath: backupURL.appendingPathComponent("Output/C.tif").path))
     }
+
+    @Test("Large files are recorded incrementally as batches finish, not only at end of run (#137)")
+    func largeFilesRecordedIncrementallyDuringRun() throws {
+        let tmp = try TempDir.make()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let primaryURL = tmp.appendingPathComponent("Primary/Shoot", isDirectory: true)
+        let backupURL = tmp.appendingPathComponent("Backup/Shoot", isDirectory: true)
+        let storeDir = tmp.appendingPathComponent("Store", isDirectory: true)
+        let store = try IndexStore(directory: storeDir)
+        let audit = AuditLog(directory: storeDir)
+        try fm.createDirectory(at: primaryURL.appendingPathComponent("Capture"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupURL, withIntermediateDirectories: true)
+
+        // Create 8 large CR3s (>= 2 MiB each so they take Path C) to cross the 4-file incremental batch threshold.
+        for i in 1...8 {
+            let cr3 = SyntheticCR3.make(.init(
+                dateTimeOriginal: String(format: "2026:11:01 10:00:%02d", i),
+                fileNumber: UInt32(4000000 + i),
+                payloadSize: (2 << 20) + 65_536,
+                seed: UInt64(i)
+            ))
+            try cr3.write(to: primaryURL.appendingPathComponent(String(format: "Capture/IMG_%04d.CR3", i)))
+        }
+
+        let session = SessionRef(url: primaryURL)
+        let dest = BackupDestination(primarySessionID: session.id, backupURL: backupURL, volumeName: "DriveA", syncMode: .sync)
+        let policy = BackupSyncPolicy(settleWindow: 0)
+        let plan = BackupPlanner.plan(primarySession: session, destination: dest, store: store, policy: policy)
+        #expect(plan.copies.count == 8)
+
+        // Track what is ALREADY persisted in SQLite while the run is still in progress (before waitAll).
+        final class Observer: @unchecked Sendable {
+            let lock = NSLock()
+            var maxManifestMidRun = 0
+            var maxHashesMidRun = 0
+            var shouldStopNow = false
+        }
+        let obs = Observer()
+
+        let partial = BackupSyncer.execute(
+            plan: plan, store: store, audit: audit,
+            shouldStop: {
+                obs.lock.lock()
+                defer { obs.lock.unlock() }
+                return obs.shouldStopNow
+            },
+            progress: { snap in
+                let mCount = store.backupManifest(destinationID: dest.id).count
+                let hCount = store.backupHashes(destinationID: dest.id).count
+                obs.lock.lock()
+                if mCount > obs.maxManifestMidRun { obs.maxManifestMidRun = mCount }
+                if hCount > obs.maxHashesMidRun { obs.maxHashesMidRun = hCount }
+                // Stop once at least the first batch of 4 has been persisted mid-run.
+                if mCount >= 4 && snap.filesDone < 8 { obs.shouldStopNow = true }
+                obs.lock.unlock()
+            }
+        )
+
+        #expect(obs.maxManifestMidRun >= 4, "First batch of large files must be persisted to the manifest before the run ends")
+        #expect(obs.maxHashesMidRun >= 4, "First batch of large files must have checksums recorded before the run ends")
+        #expect(partial.copiedCount >= 4)
+
+        // Reopen IndexStore fresh to prove records are durable in SQLite, and verify next plan only copies remaining files.
+        let reopened = try IndexStore(directory: storeDir)
+        let persistedManifest = reopened.backupManifest(destinationID: dest.id)
+        let persistedHashes = reopened.backupHashes(destinationID: dest.id)
+        #expect(persistedManifest.count == partial.copiedCount)
+        #expect(persistedHashes.count == partial.copiedCount)
+
+        // Audit log must record each copied file strictly once (no double counting).
+        let rawLines = (try String(contentsOf: audit.url, encoding: .utf8)).split(separator: "\n")
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        let logEntries = rawLines
+            .compactMap { try? dec.decode(AuditLog.Entry.self, from: Data($0.utf8)) }
+            .filter { $0.action == "backup-copy" }
+        #expect(logEntries.count == partial.copiedCount)
+        #expect(Set(logEntries.compactMap(\.destination)).count == partial.copiedCount)
+
+        // Next sync finishes the remaining files without recopying or rechecking the already-recorded ones.
+        let plan2 = BackupPlanner.plan(primarySession: session, destination: dest, store: reopened, policy: policy)
+        #expect(plan2.copies.count == 8 - partial.copiedCount)
+        let rest = BackupSyncer.execute(plan: plan2, store: reopened, audit: audit)
+        #expect(rest.succeeded)
+        #expect(partial.copiedCount + rest.copiedCount == 8)
+        #expect(reopened.backupManifest(destinationID: dest.id).count == 8)
+        #expect(reopened.backupHashes(destinationID: dest.id).count == 8)
+    }
 }
