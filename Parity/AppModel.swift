@@ -1242,114 +1242,141 @@ final class AppModel {
         }
     }
 
+    private var nominatingClientDriveIDs = Set<String>()
+
     func setBackupRole(_ dest: BackupDestination, role: BackupRole) {
         guard let idx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
         guard settings.backupDestinations[idx].role != role else { return }
 
-        if role == .client {
-            let eligibility = clientDriveEligibility(for: dest)
-            if case .ineligible(let reason) = eligibility {
-                Self.showBackupAlert("Can’t Nominate as Client Drive", reason)
-                return
-            }
-            let depCheck = canModifyRegularBackup(dest, actionDescription: "convert to a client drive")
-            if !depCheck.allowed, let reason = depCheck.reason {
-                Self.showBackupAlert("Regular Backup Required", reason)
-                return
-            }
-            settings.backupDestinations[idx].role = .client
-            settings.backupDestinations[idx].syncMode = .sync
-        } else {
+        if role == .regular {
             settings.backupDestinations[idx].role = .regular
-        }
-
-        let updated = settings.backupDestinations[idx]
-        backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
-        pendingBackupPlans[dest.id] = nil
-        backupSyncResults[dest.id] = nil
-        clientHandoverStatuses[dest.id] = nil
-
-        if role == .client {
-            let archivePath = updated.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
-            if FileManager.default.fileExists(atPath: archivePath) {
-                promptClientDriveArchiveCleanup(for: updated)
+            backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
+            clientHandoverStatuses[dest.id] = nil
+            Task {
+                await refreshBackups(verifyHash: false)
+                await previewBackupSync()
             }
+            return
         }
-        Task {
-            await refreshBackups(verifyHash: false)
-            await previewBackupSync()
-        }
-    }
 
-    /// When a drive nominated as a client drive already contains a `_Parity` archive folder, asks
-    /// before clearing it, listing what will go, how much space it frees, and any archived captures
-    /// that must stay because they have no verified copy elsewhere.
-    func promptClientDriveArchiveCleanup(for dest: BackupDestination) {
+        let eligibility = clientDriveEligibility(for: dest)
+        if case .ineligible(let reason) = eligibility {
+            Self.showBackupAlert("Can’t Nominate as Client Drive", reason)
+            return
+        }
+        let depCheck = canModifyRegularBackup(dest, actionDescription: "convert to a client drive")
+        if !depCheck.allowed, let reason = depCheck.reason {
+            Self.showBackupAlert("Regular Backup Required", reason)
+            return
+        }
+        guard nominatingClientDriveIDs.insert(dest.id).inserted else { return }
+
         let primaryRoot = URL(fileURLWithPath: dest.primarySessionID, isDirectory: true)
         let allDestinations = settings.backupDestinations
         let store = self.store
+        let archivePath = dest.backupURL.appendingPathComponent(BackupExclusions.archiveFolderName, isDirectory: true).path
+        let hasArchive = FileManager.default.fileExists(atPath: archivePath)
+
         Task {
-            let plan = await Task.detached(priority: .userInitiated) {
-                BackupArchiveReclaimer.planClientArchiveCleanup(
-                    primaryRoot: primaryRoot,
-                    destination: dest,
-                    allDestinations: allDestinations,
-                    store: store
-                )
-            }.value
+            defer { nominatingClientDriveIDs.remove(dest.id) }
+            let cleanupPlan: ArchiveReclaimPlan? = hasArchive
+                ? await Task.detached(priority: .userInitiated) {
+                    BackupArchiveReclaimer.planClientArchiveCleanup(
+                        primaryRoot: primaryRoot,
+                        destination: dest,
+                        allDestinations: allDestinations,
+                        store: store
+                    )
+                }.value
+                : nil
 
             let fmt = ByteCountFormatter()
             fmt.countStyle = .file
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Clear _Parity Archive on \(dest.volumeName)?"
+            alert.messageText = "Make \(dest.volumeName) a Client Drive?"
 
-            var lines: [String] = []
-            if plan.canReclaim {
-                let count = plan.entriesToRemove.count
-                let sizeText = fmt.string(fromByteCount: Int64(clamping: plan.reclaimableBytes))
-                lines.append("Client drives should not carry a _Parity folder. Clearing it will permanently remove \(count.formatted()) archived \(count == 1 ? "file" : "files") (including old versions, logs, and session database history), freeing \(sizeText).")
-            } else {
-                lines.append("\(dest.volumeName) still has a _Parity folder, and no files in it are eligible to delete right now.")
-            }
-            if plan.protectedCount > 0 {
-                let examples = plan.protectedPaths.prefix(5).joined(separator: "\n• ")
-                let extra = plan.protectedPaths.count > 5 ? "\n• (+\(plan.protectedPaths.count - 5) more)" : ""
-                lines.append("\(plan.protectedCount.formatted()) archived \(plan.protectedCount == 1 ? "capture has" : "captures have") no verified copy in the session or on a regular backup and will be kept:\n• \(examples)\(extra)\n\n\(dest.volumeName) won’t be shown as clean until those captures are resolved.")
-            }
-            alert.informativeText = lines.joined(separator: "\n\n")
+            var sections: [String] = [
+                """
+                A client drive is a clean deliverable copy ready to hand over:
+                • No _Parity archive or drive logs — deleted and edited files are permanently removed or replaced once a regular backup is up to date.
+                • Capture One previews and caches are included.
+                • The session’s Trash folder is excluded.
+                """
+            ]
 
-            if plan.canReclaim {
-                let clearBtn = alert.addButton(withTitle: "Clear _Parity Archive")
+            if let plan = cleanupPlan {
+                if plan.canReclaim {
+                    let count = plan.entriesToRemove.count
+                    let sizeText = fmt.string(fromByteCount: Int64(clamping: plan.reclaimableBytes))
+                    sections.append("Existing _Parity archive: \(count.formatted()) archived \(count == 1 ? "file" : "files") (\(sizeText)) — including old versions, logs, and session database history — can be cleared now.")
+                } else {
+                    sections.append("\(dest.volumeName) already has a _Parity folder, and none of its files are eligible to delete right now.")
+                }
+                if plan.protectedCount > 0 {
+                    let examples = plan.protectedPaths.prefix(5).joined(separator: "\n• ")
+                    let extra = plan.protectedPaths.count > 5 ? "\n• (+\(plan.protectedPaths.count - 5) more)" : ""
+                    sections.append("\(plan.protectedCount.formatted()) archived \(plan.protectedCount == 1 ? "capture has" : "captures have") no verified copy in the session or on a regular backup and will be kept:\n• \(examples)\(extra)\n\n\(dest.volumeName) won’t be shown as clean until those captures are resolved.")
+                }
+            }
+            alert.informativeText = sections.joined(separator: "\n\n")
+
+            let clearArchiveAvailable = cleanupPlan?.canReclaim == true
+            if clearArchiveAvailable {
+                let clearBtn = alert.addButton(withTitle: "Make Client Drive & Clear _Parity")
                 clearBtn.hasDestructiveAction = true
-                alert.addButton(withTitle: "Keep for Now")
+                alert.addButton(withTitle: "Make Client Drive (Keep _Parity)")
+                alert.addButton(withTitle: "Cancel")
             } else {
-                alert.addButton(withTitle: "OK")
+                alert.addButton(withTitle: "Make Client Drive")
+                alert.addButton(withTitle: "Cancel")
             }
 
             NSApp.activate(ignoringOtherApps: true)
-            guard plan.canReclaim, alert.runModal() == .alertFirstButtonReturn else { return }
-
-            let regulars = ClientDrivePolicy.qualifyingRegularBackups(for: dest, among: allDestinations)
-            let audit = AuditLog(directory: Self.supportDirectory)
-            let result = await Task.detached(priority: .userInitiated) {
-                BackupArchiveReclaimer.execute(plan: plan, audit: audit, store: store, regularBackups: regulars)
-            }.value
-
-            if !result.errors.isEmpty {
-                Self.showBackupAlert("Couldn’t Clear All of _Parity", result.errors.prefix(3).joined(separator: "\n"))
-            } else if result.skippedProtectedCount > 0 || result.skippedChangedCount > 0 {
-                let kept = result.skippedProtectedCount + result.skippedChangedCount
-                backupSyncNotice = "Cleared \(result.removedCount.formatted()) archived \(result.removedCount == 1 ? "file" : "files") on \(dest.volumeName) · \(kept.formatted()) kept for safety"
-                backupSyncNoticeIsWarning = true
-                backupSyncNoticeAt = Date()
+            let response = alert.runModal()
+            let confirmed: Bool
+            let shouldClearArchive: Bool
+            if clearArchiveAvailable {
+                confirmed = response == .alertFirstButtonReturn || response == .alertSecondButtonReturn
+                shouldClearArchive = response == .alertFirstButtonReturn
             } else {
-                let freed = fmt.string(fromByteCount: Int64(clamping: result.bytesFreed))
-                backupSyncNotice = "Cleared _Parity archive on \(dest.volumeName) (\(freed) freed)"
-                backupSyncNoticeIsWarning = false
-                backupSyncNoticeAt = Date()
+                confirmed = response == .alertFirstButtonReturn
+                shouldClearArchive = false
             }
+            guard confirmed else { return }
+
+            guard let liveIdx = settings.backupDestinations.firstIndex(where: { $0.id == dest.id }) else { return }
+            settings.backupDestinations[liveIdx].role = .client
+            settings.backupDestinations[liveIdx].syncMode = .sync
+            backupStatuses = backupStatuses.applyingLiveDestinations(settings.backupDestinations)
+            pendingBackupPlans[dest.id] = nil
+            backupSyncResults[dest.id] = nil
             clientHandoverStatuses[dest.id] = nil
+
+            if shouldClearArchive, let plan = cleanupPlan {
+                let regulars = ClientDrivePolicy.qualifyingRegularBackups(for: dest, among: settings.backupDestinations)
+                let audit = AuditLog(directory: Self.supportDirectory)
+                let result = await Task.detached(priority: .userInitiated) {
+                    BackupArchiveReclaimer.execute(plan: plan, audit: audit, store: store, regularBackups: regulars)
+                }.value
+
+                if !result.errors.isEmpty {
+                    Self.showBackupAlert("Couldn’t Clear All of _Parity", result.errors.prefix(3).joined(separator: "\n"))
+                } else if result.skippedProtectedCount > 0 || result.skippedChangedCount > 0 {
+                    let kept = result.skippedProtectedCount + result.skippedChangedCount
+                    backupSyncNotice = "Cleared \(result.removedCount.formatted()) archived \(result.removedCount == 1 ? "file" : "files") on \(dest.volumeName) · \(kept.formatted()) kept for safety"
+                    backupSyncNoticeIsWarning = true
+                    backupSyncNoticeAt = Date()
+                } else {
+                    let freed = fmt.string(fromByteCount: Int64(clamping: result.bytesFreed))
+                    backupSyncNotice = "Cleared _Parity archive on \(dest.volumeName) (\(freed) freed)"
+                    backupSyncNoticeIsWarning = false
+                    backupSyncNoticeAt = Date()
+                }
+            }
+
             await refreshBackups(verifyHash: false)
             await previewBackupSync()
         }
