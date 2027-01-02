@@ -550,6 +550,11 @@ struct MenuPanel: View {
                     if index > 0 { Divider().padding(.leading, 32) }
                     let plan = model.pendingBackupPlans[status.destination.id]
                     let working = model.isDestinationWorking(status.destination.id)
+                    let liveDest = model.settings.backupDestinations.first(where: { $0.id == status.destination.id }) ?? status.destination
+                    let isClient = liveDest.isClientDrive
+                    let eligibility = model.clientDriveEligibility(for: liveDest)
+                    let convertCheck = model.canModifyRegularBackup(liveDest, actionDescription: "convert to a client drive")
+                    let clientToggleDisabled = !isClient && (status.isWholeDrive || !eligibility.isEligible || !convertCheck.allowed)
                     HStack(alignment: .center, spacing: 8) {
                         Image(systemName: backupSymbol(status, plan: plan, isWorking: working))
                             .font(.callout)
@@ -557,7 +562,6 @@ struct MenuPanel: View {
                             .symbolRenderingMode(.hierarchical)
                             .frame(width: 16)
                         VStack(alignment: .leading, spacing: 1) {
-                            let isClient = status.liveRole(in: model.settings.backupDestinations) == .client
                             HStack(spacing: 6) {
                                 Text(status.destination.volumeName)
                                     .font(.callout)
@@ -565,10 +569,10 @@ struct MenuPanel: View {
                                 if isClient {
                                     Text("Client Drive")
                                         .font(.caption2.weight(.medium))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(Color.pink)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                        .background(Color.pink.opacity(0.14), in: Capsule())
                                 } else if status.liveSyncMode(in: model.settings.backupDestinations) == .sync {
                                     Text("Sync")
                                         .font(.caption2.weight(.medium))
@@ -735,6 +739,21 @@ struct MenuPanel: View {
                             }
                         }
                         Spacer(minLength: 4)
+                        Button {
+                            model.setBackupRole(liveDest, role: isClient ? .regular : .client)
+                        } label: {
+                            ClientDriveGiftIcon(active: isClient, disabled: clientToggleDisabled)
+                                .font(.callout)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(clientToggleDisabled)
+                        .help(
+                            isClient
+                                ? "Client Drive active — click to switch back to a regular backup"
+                                : (status.isWholeDrive
+                                   ? "Select a session folder instead of the whole drive before nominating as a Client Drive."
+                                   : (eligibility.reason ?? convertCheck.reason ?? "Nominate as Client Drive (clean copy, no _Parity archive, previews included)"))
+                        )
                         if status.isConnected {
                             if model.hasBackupArchive(for: status.destination) {
                                 Button {

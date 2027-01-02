@@ -170,17 +170,21 @@ struct TrialSyncView: View {
     private func summaryHeader(_ plan: BackupSyncPlan) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: plan.destination.isClientDrive ? "shippingbox.fill" : "externaldrive.fill")
-                    .foregroundStyle(plan.preflightIssue != nil || plan.requiresBackupOnlyConfirmation ? Color.red : plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                if plan.destination.isClientDrive {
+                    ClientDriveGiftIcon(active: true)
+                } else {
+                    Image(systemName: "externaldrive.fill")
+                        .foregroundStyle(plan.preflightIssue != nil || plan.requiresBackupOnlyConfirmation ? Color.red : plan.requiresConfirmation ? Color.orange : Color.accentColor)
+                }
                 Text(plan.destination.volumeName)
                     .font(.headline)
                 if plan.destination.isClientDrive {
                     Text("Client Drive")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Color.pink)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .background(Color.pink.opacity(0.14), in: Capsule())
                 }
                 Text(plan.volumeProfile.filesystemType.uppercased())
                     .font(.caption2.weight(.semibold))

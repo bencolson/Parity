@@ -87,18 +87,22 @@ struct BackupSettingsView: View {
                     let toggleDisabled = !dest.isClientDrive && (!eligibility.isEligible || !convertCheck.allowed)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            Image(systemName: dest.isClientDrive ? "shippingbox" : "externaldrive")
-                                .foregroundStyle(dest.isClientDrive ? Color.accentColor : .secondary)
+                            if dest.isClientDrive {
+                                ClientDriveGiftIcon(active: true)
+                            } else {
+                                Image(systemName: "externaldrive")
+                                    .foregroundStyle(.secondary)
+                            }
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 6) {
                                     Text(dest.volumeName)
                                     if dest.isClientDrive {
                                         Text("Client Drive")
                                             .font(.caption2.weight(.medium))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(Color.pink)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .background(Color.pink.opacity(0.14), in: Capsule())
                                     }
                                 }
                                 Text(dest.backupURL.path)
